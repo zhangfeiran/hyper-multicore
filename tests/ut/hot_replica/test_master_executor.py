@@ -20,6 +20,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from hyper_multicore.modules.mega_moe.hot_replica.bf16 import bank as bank_module
 from hyper_multicore.modules.mega_moe.hot_replica.bf16 import pipeline as pipeline_module, resources as mega_moe_adapter
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.resources import _get_mega_bank
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.pipeline import (
@@ -261,3 +262,18 @@ def test_replica_copy_streams_are_reused_across_rotating_peers() -> None:
     assert wait_credit.call_count == 6
     assert [call.args[0] for call in npu.stream.call_args_list] == [lanes[0], lanes[1], lanes[0]] * 2
     assert [call.args[2] for call in put.call_args_list] == [peer for peer in range(1, 7) for _ in range(4)]
+
+
+def test_fp32_band_binding_passes_queue_and_replay_snapshot():
+    """Preserve PR64 band gradients and guest reuse with the optional W13 queue."""
+    pool = Mock(statistics={})
+    binding = ExpertWeightBinding(pool, object(), "EOI", execution_mode=ReplicaExecutionMode.FP32_BAND)
+    weights, gradients = (object(), object()), (object(), object())
+    ordinary = torch.zeros(128, dtype=torch.uint8)
+    queue = 64, torch.ones(4, dtype=torch.uint8)
+    with patch.object(bank_module, "_ordered_transfers", return_value=nullcontext()):
+        binding.acquire(weights, backward=True)
+    pool.pipeline.begin.assert_called_once_with(weights, binding, True, replay_snapshot=None)
+    assert binding.uses_fp32_bands
+    binding.runtime(ordinary, gradients, cube_queue=queue)
+    pool.pipeline.runtime.assert_called_once_with(ordinary, binding, gradients, bf16_partials=False, cube_queue=queue)

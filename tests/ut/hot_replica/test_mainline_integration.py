@@ -291,3 +291,39 @@ def test_a3_wide_receive_limit_uses_the_same_plan_as_auto(batch_experts):
         assert (placed.receive_capacity, placed.borrowed_capacity) == (auto.receive_capacity, auto.borrowed_capacity)
         for field in ("virtual_ids", "counts_by_source", "copies"):
             torch.testing.assert_close(getattr(placed, field), getattr(auto, field))
+
+
+@pytest.mark.parametrize("case", ["reuse", "changed_probs", "changed_output", "mixed_policy"])
+def test_a3_deferred_vote_is_independent_of_route_and_guest_flags(monkeypatch, case):
+    """Require every rank to agree on the saved R inputs before deferring the launch."""
+    monkeypatch.setattr(torch.npu, "current_stream", lambda _device: "stream")
+    hidden, probs, ids = torch.ones(1, 4), torch.ones(1, 2), torch.tensor([[0, 1]], dtype=torch.int32)
+    counts = torch.ones(2, dtype=torch.int32)
+    spec = SimpleNamespace(ep_size=2, ep_group=object(), num_experts=2)
+    meta = route.PreparedTopKRoute(hidden, ids, counts, counts, object(), indexed_dispatch_offsets=ids)
+    tape = replay.ReplayCheckpoint(lambda: 0, defer_forward_copies=True, defer_expert_recompute=True)
+    owner = object()
+    mask = route._CHECKPOINT_MASK | 15
+    with tape.scope(False):
+        record, _ = replay.route_record(owner)
+        invocation._record_checkpoint_route(meta, record, counts, ids, mask)
+        record.guest_weight_snapshot = object()
+        record.deferred_output, record.deferred_probabilities = hidden, probs
+        record.deferred_versions = hidden._version, probs._version
+
+    def _gather(out, flag, **_kwargs):
+        out.copy_(flag.expand_as(out))
+        if case == "mixed_policy":
+            out[1] &= ~(replay._DEFERRED_REPLAY_VALID | replay._DEFERRED_REPLAY_REQUESTED)
+
+    monkeypatch.setattr(replay.dist, "all_gather_into_tensor", _gather)
+    if case == "changed_output":
+        hidden.add_(1)
+    if case == "changed_probs":
+        probs = probs + 1
+    expected = nullcontext() if case == "reuse" else pytest.raises(RuntimeError, match="Deferred expert recompute")
+    with tape.scope(True), expected:
+        restored, _ = replay.route_record(owner)
+        assert replay.agree_replay(restored, hidden, ids, probs, counts, spec, mask)
+        assert restored.allow_guest_restore and not restored.allow_activation
+        assert restored.replay_count_fence is None
