@@ -155,7 +155,9 @@ def _record_checkpoint_route(route, record, counts, ids, mask):
         return route
     record.supplied_counts = counts.detach().clone() if counts is not None else None
     saved_counts = record.supplied_counts if route.tokens_per_expert is counts else route.tokens_per_expert
-    mapping = route.unpermute_mapping if route.indexed_dispatch_offsets is not None else None
+    keep_mapping = (route.indexed_dispatch_offsets is not None
+                    or (record.defer_expert_recompute and record.owner.workspace.a3_fused_recompute))
+    mapping = route.unpermute_mapping if keep_mapping else None
     record.route = replace(route, routed_tokens=None, unpermute_mapping=mapping,
                            tokens_per_expert=saved_counts, count_fence=None)
     record.ids = ids.detach().clone()
