@@ -80,11 +80,13 @@ def prepare_expert_invocation(
     record, replay = None, False
     try:
         if placement is not None:
-            record, replay = route_record(resources)
+            defer_reentrant = getattr(resources.workspace, "a3_fused_recompute", False) and counts is None
+            record, replay = route_record(resources, defer_reentrant=defer_reentrant)
             if record is not None or replay:
                 mask |= _CHECKPOINT_MASK
             if replay:
-                if agree_replay(record, hidden, ids, probs, counts, resources.spec, mask):
+                if agree_replay(record, hidden, ids, probs, counts, resources.spec, mask,
+                                defer_reentrant=defer_reentrant):
                     placement.statistics["route_replays"] += 1
                     yield _restore_checkpoint_route(record, hidden, ids, resources, prepare_workspace, tensor_dump)
                     return
@@ -95,8 +97,7 @@ def prepare_expert_invocation(
         if planner is not None:
             options["select_placement"] = partial(placement.select, planner=planner)
             options["placement_wire_cache"] = placement.wire_cache
-            if (record is not None and not replay and counts is None and mask & 1
-                    and placement.indexed_push and not tensor_dump):
+            if counts is None and placement.indexed_push and not tensor_dump:
                 options["indexed_placement"] = True
         if resources.spec.auto_tokens:
             options["prepare_workspace"] = prepare_workspace

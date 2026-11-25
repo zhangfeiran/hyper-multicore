@@ -1047,7 +1047,7 @@ def _read_indexed_count_in_parallel(ids, spec, workspace, mask, launch_stream, s
     with torch.npu.stream(count_stream):
         fence = a3_indexed.CountFence.before_gather(workspace, count_stream, launch_stream=launch_stream)
         payload, inverse, order = a3_indexed.ordered_count(
-            ids, mask | (a3_indexed.COUNT_FENCE_BIT if fence is not None else 0))
+            ids, spec.num_experts, mask | (a3_indexed.COUNT_FENCE_BIT if fence is not None else 0))
         workspace.wait_for_reuse(stream=count_stream)
         gathered, work = _start_dynamic_gather(payload, spec)
         if work is not None:
@@ -1129,7 +1129,7 @@ def _prepare_dynamic_route(
         if source_ready is None:
             count_fence = a3_indexed.CountFence.before_gather(workspace, route_stream)
             payload, inverse, logical_order = a3_indexed.ordered_count(
-                topk_ids, autograd_mask | (a3_indexed.COUNT_FENCE_BIT if count_fence is not None else 0))
+                topk_ids, spec.num_experts, autograd_mask | (a3_indexed.COUNT_FENCE_BIT if count_fence is not None else 0))
         else:
             payload, inverse, logical_order, count_fence, gathered, snapshot = _read_indexed_count_in_parallel(
                 topk_ids, spec, workspace, autograd_mask, route_stream, source_ready, placement_wire_cache)
@@ -1174,6 +1174,11 @@ def _prepare_placed_route(hidden, ids, spec, workspace, permuted, counts, gather
     if placement_wire_cache is not None:
         if snapshot is None:
             snapshot = placement_wire_cache.read(gathered, spec, stream)
+        # Keep every rank on the same launch ABI, even when a peer is empty
+        # or exceeds the local ordered-count kernel's token bound.
+        if logical_order is not None and not all(
+                0 < slots <= a3_indexed.MAX_INDEXED_TOKENS * spec.top_k for slots in snapshot.source_rows):
+            logical_order = count_fence = None
         summary = snapshot.summary
         host_rows = None
         metadata = None
@@ -1197,6 +1202,11 @@ def _prepare_placed_route(hidden, ids, spec, workspace, permuted, counts, gather
         if placement_wire_cache is not None:
             metadata = snapshot.ordinary_metadata(spec, hidden)
         prepare_workspace(summary.plan_tokens, summary.maximum)
+        if logical_order is not None:
+            route = _finalize_dynamic_route(
+                (hidden, inverse), counts, summary, host_rows, metadata, None, gathered, spec,
+                workspace, hidden.device, hidden.shape[0])
+            return _bind_indexed_dispatch(route, logical_order, spec, workspace, count_fence, snapshot)
         permuted = _materialize_route_permutation(hidden, ids, spec, workspace, permuted)
         return _finalize_dynamic_route(
             permuted, counts, summary, host_rows, metadata, None, gathered, spec,
@@ -1221,6 +1231,11 @@ def _prepare_placed_route(hidden, ids, spec, workspace, permuted, counts, gather
     if logical_order is None:
         return route
     ordered = logical_order.index_select(0, placement.physical_to_logical)
+    return _bind_indexed_dispatch(route, ordered, spec, workspace, count_fence, snapshot)
+
+
+def _bind_indexed_dispatch(route, ordered, spec, workspace, count_fence, snapshot):
+    """Bind the same hidden-row launch format for the home and replica routes."""
     offsets = a3_indexed.pack_dispatch_offsets(route.metadata.for_kernel(spec.hidden_size).dispatch_src_off, ordered)
     # A heap restart replaces symmetric counters on all ranks and invalidates the early fence.
     if (count_fence is None or not count_fence.matches(workspace)

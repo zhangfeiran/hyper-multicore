@@ -125,7 +125,7 @@ def test_existing_bank_growth_respects_hard_receive_limit(mandatory):
     home = SimpleNamespace(tensor_dump=False, weight_binding=None)
     owner = SimpleNamespace(
         spec=spec, workspace=object(), prepare_auto_workspace=prepare,
-        placement=SimpleNamespace(select=Mock(return_value=binding), wire_cache=None,
+        placement=SimpleNamespace(select=Mock(return_value=binding), wire_cache=None, indexed_push=False,
                                   statistics={"heap_rejections": 0, "placements": 0}),
     )
 

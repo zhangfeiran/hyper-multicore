@@ -78,3 +78,39 @@ def test_placed_route_reuses_count_fence_only_for_same_allocation(all_ready, reb
     torch.testing.assert_close(result.indexed_dispatch_offsets[:4], native_offsets)
     torch.testing.assert_close(result.indexed_dispatch_offsets[4:].view(torch.int32),
                                order[placement.physical_to_logical])
+
+
+def test_odd_slot_count_keeps_logical_rows_outside_padding():
+    offsets = torch.tensor([0, 512, 1536], dtype=torch.int64)
+    rows = torch.tensor([4, 1, 2, 4, 0], dtype=torch.int32)
+    packed = a3_indexed.pack_dispatch_offsets(offsets, rows)
+    torch.testing.assert_close(packed[:offsets.numel()], offsets)
+    torch.testing.assert_close(packed[offsets.numel():].view(torch.int32)[:rows.numel()], rows)
+    assert packed.numel() == offsets.numel() + 3
+
+
+@pytest.mark.parametrize("peer_tokens", [0, 2, a3_indexed.MAX_INDEXED_TOKENS + 1])
+def test_home_route_indexed_eligibility_is_group_wide(monkeypatch, peer_tokens):
+    """A peer outside the indexed kernel bounds must move the entire EP group back to ordinary Push."""
+    spec = MegaMoeSpec(128, 16, 4, 4, 2, 1.0, 128, 2, None, 0, 24, auto_tokens=True)
+    hidden = torch.zeros(2, 16)
+    ids = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
+    inverse = torch.arange(4, dtype=torch.int32)
+    order = inverse // 2
+    permuted = hidden.repeat_interleave(2, dim=0)
+    monkeypatch.setattr(route, "_permute_topk_input", lambda *_: (permuted, inverse))
+    gathered = torch.tensor([[0, 2, 15, 1, 1, 1, 1], [0, peer_tokens, 15, peer_tokens, peer_tokens, 0, 0]],
+                            dtype=torch.int32)
+    use_indexed = peer_tokens == 2
+
+    def home(*_args, **kwargs):
+        assert kwargs["indexed"] is use_indexed
+        return None
+
+    result = route._prepare_placed_route(
+        hidden, ids, spec, None, None, gathered[0, 3:], gathered, None, None, lambda *_: None, home,
+        placement_wire_cache=route.PlacementWireCache(), inverse=inverse, logical_order=order,
+    )
+    assert (result.indexed_dispatch_offsets is not None) == use_indexed
+    assert result.routed_tokens is (hidden if use_indexed else permuted)
+    torch.testing.assert_close(result.unpermute_mapping, inverse)
