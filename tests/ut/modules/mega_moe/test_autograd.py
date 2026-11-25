@@ -214,6 +214,7 @@ class TestMegaMoeFunction(unittest.TestCase):
         context = Mock()
         context.weight_binding = None
         context.has_unpermute = False
+        context.defer_forward_copies = False
         context.needs_input_grad = (False,) * 9
         gradient = torch.ones(1)
         context.plan.spec.dispatch_mode = "push"
@@ -295,7 +296,7 @@ class TestMegaMoeFunction(unittest.TestCase):
                 """Bind the test inputs to the current prepared route."""
                 prepared = SimpleNamespace(
                     routed_tokens=values.detach().repeat_interleave(2, dim=0),
-                    metadata=route, unpermute_mapping=mapping,
+                    metadata=route, unpermute_mapping=mapping, indexed_dispatch_offsets=None,
                 )
                 return function_module.execute_mega_moe_with_permutation(
                     values, ids, first, second, prepared, plan, workspace,

@@ -30,6 +30,7 @@ import weakref
 import torch
 import torch.distributed as dist
 
+from hyper_multicore.modules.mega_moe import a3_indexed
 from hyper_multicore.modules.mega_moe.route import (
     _INVALID_COUNTS_MASK, _INVALID_ROUTE_INPUT_MASK, _INVALID_TOPK_MASK,
     _reject_invalid_route_inputs, _validate_supplied_counts, _validate_topk_inputs,
@@ -50,6 +51,10 @@ class ReplayRecord:
     input_versions: tuple[int, int] | None = None
     activation: Any = None
     allow_activation: bool = False
+    guest_snapshot_bytes: int = 0
+    guest_weight_snapshot: Any = None
+    allow_guest_restore: bool = False
+    replay_count_fence: a3_indexed.CountFence | None = None
 
 
 @dataclass
@@ -59,11 +64,14 @@ class _CheckpointScope:
     same_parameters: bool
     non_reentrant: bool = False
     cursor: int = 0
+    defer_forward_copies: bool = False
+    guest_snapshot_bytes: int = 0
 
 
 _ACTIVE: ContextVar[_CheckpointScope | None] = ContextVar("hmc_hot_replica_checkpoint", default=None)
 _REPLAY_ACTIVATION_MASK = 1 << 7
 _REPLAY_MATCH_MASK = 1 << 8
+_REPLAY_GUEST_MASK = 1 << 14
 _REPLAY_SCOPES: ContextVar[tuple[AbstractContextManager, ...]] = ContextVar("hmc_replay_scopes", default=())
 
 
@@ -92,9 +100,16 @@ class _ReplayContext(AbstractContextManager):
 class ReplayCheckpoint:
     """Hold one checkpoint invocation's tape across original and replay contexts."""
 
-    def __init__(self, parameter_version: Callable[[], Any]) -> None:
-        """Register the caller's logical parameter version lookup."""
+    def __init__(
+        self, parameter_version: Callable[[], Any], *, defer_forward_copies: bool = False,
+        guest_snapshot_bytes: int = 0,
+    ) -> None:
+        """Optionally defer workspace copies or retain guest weights in a non-reentrant checkpoint."""
+        if type(guest_snapshot_bytes) is not int or guest_snapshot_bytes < 0:
+            raise ValueError("guest_snapshot_bytes must be a nonnegative integer")
         self.parameter_version = parameter_version
+        self.defer_forward_copies = defer_forward_copies
+        self.guest_snapshot_bytes = guest_snapshot_bytes
         self.records: list[ReplayRecord] = []
         self.forward_version = None
         self.started = False
@@ -106,6 +121,10 @@ class ReplayCheckpoint:
     @contextmanager
     def scope(self, replay: bool, *, non_reentrant: bool = False) -> Iterator[None]:
         """Enter the tape before running any operator of the checkpointed block."""
+        if self.defer_forward_copies or self.guest_snapshot_bytes:
+            if not torch.is_grad_enabled():
+                raise RuntimeError("Copy deferral and guest snapshots require a grad-enabled non-reentrant checkpoint")
+            non_reentrant = True
         version = self.parameter_version()
         if not replay:
             if self.started:
@@ -115,12 +134,30 @@ class ReplayCheckpoint:
         state = _CheckpointScope(
             self.records, replay, version is not None and version == self.forward_version,
             non_reentrant=non_reentrant,
+            defer_forward_copies=self.defer_forward_copies,
+            guest_snapshot_bytes=self.guest_snapshot_bytes,
         )
         token = _ACTIVE.set(state)
         try:
             yield
         finally:
             _ACTIVE.reset(token)
+
+
+def forward_copy_phase() -> bool | None:
+    """Return the opted-in replay flag independently of route reuse."""
+    scope = _ACTIVE.get()
+    return scope.replay if scope is not None and scope.defer_forward_copies else None
+
+
+def guest_weight_replay(record: ReplayRecord | None) -> tuple[ReplayRecord, bool] | None:
+    """Use the original call's budget or its collectively approved snapshot."""
+    scope = _ACTIVE.get()
+    if record is None or not record.guest_snapshot_bytes or scope is None:
+        return None
+    if scope.replay and not record.allow_guest_restore:
+        return None
+    return record, scope.replay
 
 
 def wrap_checkpoint(
@@ -156,7 +193,7 @@ def route_record(owner: Any) -> tuple[ReplayRecord | None, bool]:
     if scope is None:
         return None, False
     if not scope.replay:
-        record = ReplayRecord(owner)
+        record = ReplayRecord(owner, guest_snapshot_bytes=scope.guest_snapshot_bytes if scope.same_parameters else 0)
         scope.records.append(record)
         return record, False
     index = scope.cursor
@@ -184,15 +221,22 @@ def agree_replay(
         except (TypeError, ValueError):
             mask |= _INVALID_COUNTS_MASK
     invalid = mask & _INVALID_ROUTE_INPUT_MASK
+    replay_fence = None
     with torch.no_grad():
         if not invalid and _can_replay(record, ids, counts, mask, scope):
             flag = _replay_vote(record, hidden, ids, probs, counts, mask)
+            if record.guest_weight_snapshot is not None:
+                flag += _REPLAY_GUEST_MASK
+            if record.route.indexed_dispatch_offsets is not None:
+                replay_fence = a3_indexed.CountFence.before_gather(record.owner.workspace, record.stream)
+                if replay_fence is not None:
+                    flag += a3_indexed.REPLAY_FENCE_BIT
         else:
             flag = torch.full((1,), invalid, dtype=torch.int32, device=hidden.device)
         gathered = flag.new_empty(spec.ep_size)
         dist.all_gather_into_tensor(gathered, flag.contiguous(), group=spec.ep_group)
         flags = gathered.tolist()
-    route_mask = ~_REPLAY_ACTIVATION_MASK
+    route_mask = ~(_REPLAY_ACTIVATION_MASK | _REPLAY_GUEST_MASK | a3_indexed.REPLAY_FENCE_BIT)
     first = flags[0] & route_mask
     reuse = bool(first & _REPLAY_MATCH_MASK) and not first & _INVALID_ROUTE_INPUT_MASK and all(
         (value & route_mask) == first for value in flags)
@@ -203,6 +247,9 @@ def agree_replay(
                                "on all EP ranks")
     if record is not None:
         record.allow_activation = reuse and all(value & _REPLAY_ACTIVATION_MASK for value in flags)
+        record.allow_guest_restore = reuse and all(value & _REPLAY_GUEST_MASK for value in flags)
+        if reuse and all(value & a3_indexed.REPLAY_FENCE_BIT for value in flags):
+            record.replay_count_fence = replay_fence
     return reuse
 
 

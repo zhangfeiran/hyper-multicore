@@ -4,6 +4,7 @@
 #include <c10/core/DeviceGuard.h>
 #include <torch/extension.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
+#include <torch_npu/csrc/core/npu/NPUCachingAllocator.h>
 #include <torch_npu/csrc/framework/OpCommand.h>
 #include "shmem.h"   // NOLINT(build/include_subdir)
 #include "csrc/launch.h"
@@ -59,7 +60,35 @@ static void prefetch(torch::Tensor home, torch::Tensor slots, torch::Tensor copi
     at_npu::native::OpCommand::RunOpApi("HyperMulticoreHotReplicaPrefetch", run);
 }
 
+static std::tuple<at::Tensor, at::Tensor, at::Tensor> ordered_route(
+    const at::Tensor& ids, int64_t experts, int64_t mask) {
+    TORCH_CHECK(ids.device().type() == c10::DeviceType::PrivateUse1 && ids.dim() == 2 &&
+                (ids.scalar_type() == at::kInt || ids.scalar_type() == at::kLong) &&
+                experts >= 1 && experts <= 512 && ids.size(1) >= 1 && ids.size(1) <= 8 &&
+                ids.size(1) <= experts && ids.size(0) > 0 && ids.size(0) <= 16384 &&
+                mask >= 0 && mask <= INT32_MAX, "Invalid ordered replica route");
+    c10::DeviceGuard guard(ids.device());
+    auto source = ids.contiguous();
+    const auto options = ids.options().dtype(at::kInt);
+    // 32 blocks, one invalid-ID sentinel and an eight-element DMA alignment.
+    auto partials = at::empty({32, (experts + 8) / 8 * 8}, options);
+    auto payload = at::empty({experts + 3}, options);
+    auto inverse = at::empty({ids.numel()}, options);
+    auto order = at::empty({ids.numel()}, options);
+    const auto stream = c10_npu::getCurrentNPUStream();
+    const auto handle = stream.stream(false);
+    c10_npu::NPUCachingAllocator::recordStream(source.storage().data_ptr(), stream);
+    auto run = [=]() -> int {
+        return launch_a3_ordered_replica_route_v2(
+            handle, source.data_ptr(), partials.data_ptr(), payload.data_ptr(), inverse.data_ptr(),
+            order.data_ptr(), source.size(0), mask, source.element_size(), experts, source.size(1));
+    };
+    at_npu::native::OpCommand::RunOpApi("HmcA3OrderedReplicaRoute", run);
+    return {payload, inverse, order};
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
+    module.def("ordered_route", &ordered_route);
     module.def("prefetch", &prefetch, pybind11::arg("home"), pybind11::arg("slots"),
                pybind11::arg("copies"), pybind11::arg("rank"), pybind11::arg("ranks"),
                pybind11::arg("blocks"),

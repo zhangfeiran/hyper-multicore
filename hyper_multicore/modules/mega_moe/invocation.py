@@ -95,6 +95,9 @@ def prepare_expert_invocation(
         if planner is not None:
             options["select_placement"] = partial(placement.select, planner=planner)
             options["placement_wire_cache"] = placement.wire_cache
+            if (record is not None and not replay and counts is None and mask & 1
+                    and placement.indexed_push and not tensor_dump):
+                options["indexed_placement"] = True
         if resources.spec.auto_tokens:
             options["prepare_workspace"] = prepare_workspace
         elif pull:
@@ -130,6 +133,8 @@ def _restore_checkpoint_route(record, hidden, ids, resources, prepare_workspace,
     if tensor_dump:
         record.allow_activation = False
     resources.workspace.wait_for_reuse()
+    if route.indexed_dispatch_offsets is not None:
+        return replace(route, routed_tokens=hidden, count_fence=record.replay_count_fence)
     if not record.allow_activation:
         with torch.inference_mode(False), torch.no_grad():
             if resources.spec.dispatch_mode == "pull":
@@ -147,7 +152,9 @@ def _record_checkpoint_route(route, record, counts, ids, mask):
         return route
     record.supplied_counts = counts.detach().clone() if counts is not None else None
     saved_counts = record.supplied_counts if route.tokens_per_expert is counts else route.tokens_per_expert
-    record.route = replace(route, routed_tokens=None, unpermute_mapping=None, tokens_per_expert=saved_counts)
+    mapping = route.unpermute_mapping if route.indexed_dispatch_offsets is not None else None
+    record.route = replace(route, routed_tokens=None, unpermute_mapping=mapping,
+                           tokens_per_expert=saved_counts, count_fence=None)
     record.ids = ids.detach().clone()
     record.stream = torch.npu.current_stream(ids.device)
     record.autograd_mask = mask

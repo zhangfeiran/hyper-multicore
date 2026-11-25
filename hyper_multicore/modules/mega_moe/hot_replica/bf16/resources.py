@@ -25,6 +25,7 @@ import numpy as np
 import torch
 
 from hyper_multicore import _collective
+from hyper_multicore.modules.mega_moe import a3_indexed
 
 from hyper_multicore.modules.mega_moe.heap_manager import _HeapCapacityError, _WorkspaceLayout
 from hyper_multicore.modules.mega_moe.route import (
@@ -47,6 +48,22 @@ if TYPE_CHECKING:
     from hyper_multicore.modules.mega_moe.route import _RouteSummary
 
 
+def _indexed_maps(slots: np.ndarray, counts: np.ndarray) -> np.ndarray:
+    """Lower contiguous logical runs into both physical row maps."""
+    lengths = counts[slots]
+    active = lengths != 0
+    slots, lengths = slots[active], lengths[active]
+    starts = lengths.cumsum(dtype=np.int32) - lengths
+    offsets = counts.cumsum(dtype=np.int32) - counts
+    logical_starts = np.zeros_like(offsets)
+    logical_starts[slots] = starts
+    positions = np.arange(int(lengths.sum()), dtype=np.int32)
+    maps = np.empty((2, positions.size), dtype=np.int32)
+    np.add(positions, np.repeat(offsets[slots] - starts, lengths), out=maps[0])
+    np.add(positions, np.repeat(logical_starts - offsets, counts), out=maps[1])
+    return maps
+
+
 @dataclass(frozen=True)
 class _Geometry:
     """Cached routing tables and capacity shared by calls with equal source counts."""
@@ -62,8 +79,16 @@ class _Geometry:
     owner_rows: tuple[int, ...]
     published_slots: int
 
-    def lower(self, hidden: torch.Tensor, ids: torch.Tensor, inverse: torch.Tensor | None) -> _LoweredPlacement:
+    def lower(self, hidden: torch.Tensor, ids: torch.Tensor, inverse: torch.Tensor | None,
+              *, indexed: bool = False) -> _LoweredPlacement:
         """Remap this call's original Top-K order against the cached geometry."""
+        if indexed:
+            logical_to_physical, physical_to_logical = self.sorted_ids.unbind(0)
+            return _LoweredPlacement(
+                None, self.counts, self.copies, self.width, self.peak, self.local,
+                self.published_slots, self.owners, self.owner_rows, self.metadata,
+                logical_to_physical.index_select(0, inverse.reshape(-1)), physical_to_logical,
+            )
         remapped = remap_expert_ids(hidden, ids, self.sorted_ids, inverse)
         return _LoweredPlacement(
             remapped, self.counts, self.copies, self.width, self.peak, self.local,
@@ -73,7 +98,7 @@ class _Geometry:
 
 def render_geometry(
     plan: ExpertExecutionPlan, spec: MegaMoeSpec, device: torch.device, maximum: int,
-    *, borrowed: int | None = None, prepare_metadata: bool = True,
+    *, borrowed: int | None = None, prepare_metadata: bool = True, indexed: bool = False,
 ) -> _Geometry:
     """Pack count rows and only active guest columns in the common route format."""
     config = plan.config
@@ -90,7 +115,7 @@ def render_geometry(
     table = table[:, :, :width].copy().reshape(ranks, -1)
     logical = np.asarray(plan.slot_to_logical, dtype=np.int32)[:, :width].reshape(-1)
     slots = np.argsort(logical, kind="stable").astype(np.int32, copy=False)
-    sorted_ids = np.repeat(slots, table[rank, slots])
+    sorted_ids = _indexed_maps(slots, table[rank]) if indexed else np.repeat(slots, table[rank, slots])
     items = (sorted_ids, table, np.asarray(owners, dtype=np.int32))
     ids, counts, copies = (_upload_route_tensor(torch.from_numpy(item), device) for item in items)
     receive = plan.destination_loads
@@ -98,7 +123,7 @@ def render_geometry(
     if prepare_metadata:
         metadata = _host_count_metadata(table, spec, max(1, receive[rank]), device)
         metadata = replace(metadata, plan_tokens=max(128, ((maximum + 127) // 128) * 128),
-                           local_num_tokens=len(sorted_ids) // spec.top_k)
+                           local_num_tokens=int(table[rank].sum()) // spec.top_k)
     published = max((slot + 1 for slot, expert in enumerate(owners[rank]) if expert >= 0), default=0)
     return _Geometry(ids, counts, copies, owners, borrowed, max(receive), receive[rank], metadata,
                      plan.destination_counts[rank][:home], published)
@@ -124,6 +149,7 @@ class BoundedPlacement:
         self, hidden: torch.Tensor, ids: torch.Tensor, counts: torch.Tensor, source_rows: list[int],
         inverse: torch.Tensor | None, prices: ReplicaCost, snapshot: PlacementWire | None = None,
         *, planner: HotReplicaPlanner, host_rows: list[list[int]] | None = None, limit: int | None = None,
+        indexed: bool = False,
     ) -> _LoweredPlacement | None:
         """Choose and materialize one plan for the agreed counts and receive budget."""
         spec = self.spec
@@ -134,14 +160,14 @@ class BoundedPlacement:
         else:
             wire = counts.cpu().numpy()
         stream = torch.npu.current_stream(hidden.device) if hidden.device.type == "npu" else None
-        key = (prices, hidden.device, stream, torch.is_inference_mode_enabled(), limit)
+        key = (prices, hidden.device, stream, torch.is_inference_mode_enabled(), limit, indexed)
         if self.key != key or not np.array_equal(self.snapshot, wire):
             plan = planner._search(wire, self.config, self.nodes, prices, limit)  # pylint: disable=protected-access
             geometry = None if plan is None else render_geometry(
-                plan, spec, hidden.device, max(source_rows) // spec.top_k, prepare_metadata=not spec.batch_experts,
+                plan, spec, hidden.device, max(source_rows) // spec.top_k, prepare_metadata=not spec.batch_experts, indexed=indexed,
             )
             self.key, self.snapshot, self.geometry = key, wire.copy(), geometry
-        return None if self.geometry is None else self.geometry.lower(hidden, ids, inverse)
+        return None if self.geometry is None else self.geometry.lower(hidden, ids, inverse, indexed=indexed)
 
 
 _SHARED_BANKS = weakref.WeakKeyDictionary()
@@ -224,6 +250,8 @@ class PlacementResources:
                                         nodes=rank_nodes)
                         if supported else None)
         self.wire_cache = PlacementWireCache.for_spec(spec) if supported else None
+        self.indexed_push = self.wire_cache is not None and a3_indexed.qualify(
+            spec, specification.get("indexed_push", False), rank_nodes)
         self.dedicated_bank = specification.get("replica_bank") == "dedicated"
         self.pipeline_enabled = False
         if can_split_weights:
@@ -249,6 +277,7 @@ class PlacementResources:
         planner: BasePlanner,
         host_rows: list[list[int]] | None = None,
         snapshot: PlacementWire | None = None,
+        indexed: bool = False,
     ) -> ExpertWeightBinding | None:
         """Choose a virtual route only after the existing count exchange validates it."""
         self.statistics["invocations"] += 1
@@ -270,7 +299,7 @@ class PlacementResources:
                 return None
             placement = self.bounded.select(
                 hidden, ids, gathered[:, 3:], source_rows, inverse, prices, snapshot,
-                planner=planner, host_rows=host_rows, limit=limit,
+                planner=planner, host_rows=host_rows, limit=limit, indexed=indexed,
             )
         mandatory = limit is not None and summary.maximum > limit
         return self.bind(hidden, placement, tokens=summary.plan_tokens,

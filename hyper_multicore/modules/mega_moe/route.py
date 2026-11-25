@@ -31,6 +31,7 @@ from hyper_multicore._device import device_ub_bytes
 from hyper_multicore._loader import load_torch_npu
 from hyper_multicore.torch import ops as multicore_ops
 
+from . import a3_indexed
 from .heap_manager import _HeapCapacityError
 from .spec import MegaMoeSpec, _align_capacity
 
@@ -114,6 +115,8 @@ class PreparedTopKRoute:
     weight_binding: Any = field(default=None, repr=False, compare=False)
     checkpoint_record: Any = field(default=None, repr=False, compare=False)
     tensor_dump: bool = False
+    indexed_dispatch_offsets: torch.Tensor | None = field(default=None, repr=False, compare=False)
+    count_fence: a3_indexed.CountFence | None = field(default=None, repr=False, compare=False)
 
 
 _record_metadata_stream = RouteMetadata.record_stream
@@ -614,6 +617,7 @@ def prepare_topk_route(
     prepare_workspace: Callable[..., None] | None = None,
     select_placement: Callable | None = None,
     placement_wire_cache: PlacementWireCache | None = None,
+    indexed_placement: bool = False,
 ) -> PreparedTopKRoute:
     """Overlap Top-K permutation with count exchange and build route metadata.
 
@@ -629,6 +633,7 @@ def prepare_topk_route(
         prepare_workspace: Capacity and lease callback.
         select_placement: Optional callback to select and materialize a replica layout.
         placement_wire_cache: Optional count readback cache owned by placement.
+        indexed_placement: Use the ordered-count kernel for a supported checkpoint.
 
     Returns:
         Permuted tokens and exact native route metadata.
@@ -644,7 +649,7 @@ def prepare_topk_route(
     if spec.dynamic_tokens:
         return _prepare_dynamic_route(hidden_states, topk_ids, flat_ids, spec, tokens_per_expert,
                                       workspace, autograd_mask, prepare_workspace, select_placement,
-                                      placement_wire_cache)
+                                      placement_wire_cache, indexed_placement)
     permuted = None
     if _can_fuse_count(hidden_states, spec, tokens_per_expert):
         permuted, counts = _permute_and_count(hidden_states, topk_ids, spec)
@@ -717,7 +722,8 @@ def _reject_invalid_route_inputs(flags: list[int]) -> None:
 def _validate_route_flags(rows: list[list[int]]) -> None:
     """Check route participation before reusing geometry or selecting a protocol."""
     flags = rows[0][2]
-    if flags & _INVALID_ROUTE_INPUT_MASK or any(row[2] != flags for row in rows):
+    if flags & _INVALID_ROUTE_INPUT_MASK or any(
+            (row[2] ^ flags) & ~a3_indexed.COUNT_FENCE_BIT for row in rows):
         _reject_invalid_route_inputs([row[2] for row in rows])
         if any((row[2] ^ flags) & _TENSOR_DUMP_MASK for row in rows):
             raise RuntimeError("MegaMoe Tensor Dump mode differs across EP ranks")
@@ -1030,6 +1036,31 @@ def _start_dynamic_gather(payload: torch.Tensor, spec: MegaMoeSpec) -> tuple[tor
     return gathered, work
 
 
+def _read_indexed_count_in_parallel(ids, spec, workspace, mask, launch_stream, source_ready, wire_cache):
+    """Read exact counts on a side stream while the main stream materializes weights."""
+    with workspace.lock:
+        if workspace.indexed_count_stream is None:
+            workspace.indexed_count_stream = torch.npu.Stream(device=ids.device)
+        count_stream = workspace.indexed_count_stream
+    count_stream.wait_event(source_ready)
+    ids.record_stream(count_stream)
+    with torch.npu.stream(count_stream):
+        fence = a3_indexed.CountFence.before_gather(workspace, count_stream, launch_stream=launch_stream)
+        payload, inverse, order = a3_indexed.ordered_count(
+            ids, mask | (a3_indexed.COUNT_FENCE_BIT if fence is not None else 0))
+        workspace.wait_for_reuse(stream=count_stream)
+        gathered, work = _start_dynamic_gather(payload, spec)
+        if work is not None:
+            work.wait()
+        snapshot = wire_cache.read(gathered, spec, count_stream)
+        complete = torch.npu.Event()
+        complete.record(count_stream)
+    launch_stream.wait_event(complete)
+    for tensor in (payload, inverse, order, gathered):
+        tensor.record_stream(launch_stream)
+    return payload, inverse, order, fence, gathered, snapshot
+
+
 def _resolve_dynamic_permutation(
     hidden_states: torch.Tensor, topk_ids: torch.Tensor, spec: MegaMoeSpec,
     workspace: MegaMoeWorkspace | None, permuted: tuple | None, invalid: bool,
@@ -1082,6 +1113,7 @@ def _prepare_dynamic_route(
     prepare_workspace: Callable[..., None] | None = None,
     select_placement: Callable | None = None,
     placement_wire_cache: PlacementWireCache | None = None,
+    indexed_placement: bool = False,
 ) -> PreparedTopKRoute:
     """Exchange variable-length metadata without adding a token-count collective."""
     # Invalid dynamic ranks must still enter the original collective before failing.
@@ -1090,24 +1122,38 @@ def _prepare_dynamic_route(
                     else tokens <= spec.max_local_num_tokens)
     route_stream = (torch.npu.current_stream(hidden_states.device)
                     if workspace is not None and hidden_states.device.type == "npu" else None)
-    permuted, inverse = None, None
-    if within_limit and _can_fuse_count(hidden_states, spec, supplied_counts):
-        if select_placement is None:
-            permuted, supplied_counts = _permute_and_count(hidden_states, topk_ids, spec)
+    permuted = inverse = logical_order = count_fence = snapshot = None
+    gathered = work = None
+    if indexed_placement and within_limit and 0 < tokens <= a3_indexed.MAX_INDEXED_TOKENS:
+        source_ready = a3_indexed.take_source_ready(topk_ids)
+        if source_ready is None:
+            count_fence = a3_indexed.CountFence.before_gather(workspace, route_stream)
+            payload, inverse, logical_order = a3_indexed.ordered_count(
+                topk_ids, autograd_mask | (a3_indexed.COUNT_FENCE_BIT if count_fence is not None else 0))
         else:
-            inverse, supplied_counts = _count_and_inverse(hidden_states, topk_ids, spec)
-    counts, payload, invalid = _dynamic_route_payload(
-        hidden_states, flat_ids, spec, supplied_counts, autograd_mask, workspace, stream=route_stream)
-    if workspace is not None and spec.dispatch_mode != "pull":
-        workspace.wait_for_reuse(stream=route_stream)
-    gathered, work = _start_dynamic_gather(payload, spec)
+            payload, inverse, logical_order, count_fence, gathered, snapshot = _read_indexed_count_in_parallel(
+                topk_ids, spec, workspace, autograd_mask, route_stream, source_ready, placement_wire_cache)
+        counts, invalid = payload[3:], False
+    else:
+        if within_limit and _can_fuse_count(hidden_states, spec, supplied_counts):
+            if select_placement is None:
+                permuted, supplied_counts = _permute_and_count(hidden_states, topk_ids, spec)
+            else:
+                inverse, supplied_counts = _count_and_inverse(hidden_states, topk_ids, spec)
+        counts, payload, invalid = _dynamic_route_payload(
+            hidden_states, flat_ids, spec, supplied_counts, autograd_mask, workspace, stream=route_stream)
+    if gathered is None:
+        if workspace is not None and spec.dispatch_mode != "pull":
+            workspace.wait_for_reuse(stream=route_stream)
+        gathered, work = _start_dynamic_gather(payload, spec)
     # Ordinary storage remains valid if count agreement triggers a SHMEM restart.
     if permuted is None and inverse is None:
         permuted = _stage_dynamic_permutation(hidden_states, topk_ids, spec, invalid, workspace)
     if select_placement is not None:
         return _prepare_placed_route(hidden_states, topk_ids, spec, workspace, permuted,
                                      counts, gathered, work, route_stream, prepare_workspace,
-                                     select_placement, autograd_mask, placement_wire_cache, inverse=inverse)
+                                     select_placement, autograd_mask, placement_wire_cache, inverse=inverse,
+                                     logical_order=logical_order, count_fence=count_fence, snapshot=snapshot)
     permuted, summary, host_rows, metadata, work = _resolve_dynamic_permutation(
         hidden_states, topk_ids, spec, workspace, permuted, invalid, route_stream,
         prepare_workspace, gathered, work)
@@ -1118,19 +1164,21 @@ def _prepare_dynamic_route(
 
 def _prepare_placed_route(hidden, ids, spec, workspace, permuted, counts, gathered,
                           work, stream, prepare_workspace, select_placement, autograd_mask=0,
-                          placement_wire_cache=None, *, inverse=None):
+                          placement_wire_cache=None, *, inverse=None, logical_order=None,
+                          count_fence=None, snapshot=None):
     """Select a per-call route between count validation and capacity commitment."""
     if work is not None:
         work.wait()
     if permuted is not None:
         inverse = permuted[1]
     if placement_wire_cache is not None:
-        snapshot = placement_wire_cache.read(gathered, spec, stream)
+        if snapshot is None:
+            snapshot = placement_wire_cache.read(gathered, spec, stream)
         summary = snapshot.summary
         host_rows = None
         metadata = None
         selected = select_placement(hidden, ids, gathered, summary, snapshot.source_rows,
-                                    inverse, autograd_mask, snapshot=snapshot)
+                                    inverse, autograd_mask, snapshot=snapshot, indexed=logical_order is not None)
     else:
         source_rows = []
         summary, host_rows, metadata = _read_cached_route(
@@ -1162,11 +1210,23 @@ def _prepare_placed_route(hidden, ids, spec, workspace, permuted, counts, gather
     virtual_table = gathered if metadata is not None else torch.cat((gathered[:, :3], table.to(gathered.dtype)), dim=1)
     local_load = placement.local_receive_capacity
     virtual_summary = _RouteSummary(max(1, local_load), summary.plan_tokens, placement.receive_capacity)
-    virtual_tokens = _materialize_route_permutation(hidden, placement.virtual_ids, virtual_spec, workspace)
+    if logical_order is not None:
+        virtual_tokens = hidden, placement.physical_inverse
+    else:
+        virtual_tokens = _materialize_route_permutation(hidden, placement.virtual_ids, virtual_spec, workspace)
     route = _finalize_dynamic_route(
         virtual_tokens, virtual_counts, virtual_summary, None, metadata, None, virtual_table,
         virtual_spec, workspace, hidden.device, hidden.shape[0])
-    return replace(route, weight_binding=binding, tensor_dump=bool(autograd_mask & _TENSOR_DUMP_MASK))
+    route = replace(route, weight_binding=binding, tensor_dump=bool(autograd_mask & _TENSOR_DUMP_MASK))
+    if logical_order is None:
+        return route
+    ordered = logical_order.index_select(0, placement.physical_to_logical)
+    offsets = a3_indexed.pack_dispatch_offsets(route.metadata.for_kernel(spec.hidden_size).dispatch_src_off, ordered)
+    # A heap restart replaces symmetric counters on all ranks and invalidates the early fence.
+    if (count_fence is None or not count_fence.matches(workspace)
+            or not (snapshot.wire[:, 2] & a3_indexed.COUNT_FENCE_BIT).all()):
+        count_fence = None
+    return replace(route, indexed_dispatch_offsets=offsets, count_fence=count_fence)
 
 
 class _EmptyTopKOutput(torch.autograd.Function):  # pylint: disable=abstract-method,arguments-differ

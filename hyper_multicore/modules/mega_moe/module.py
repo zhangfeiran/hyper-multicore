@@ -32,6 +32,7 @@ from hyper_multicore.modules.mega_moe.numerics import (
 from hyper_multicore.experimental import MegaMoeTuningOptions
 
 from ..module import MulticoreModule
+from . import a3_indexed
 from .backends import get_backend
 from .backends.bf16.graph import forward_fx as _forward_fx
 from .backends.bf16.graph import register_executor as _register_fx_executor
@@ -112,6 +113,7 @@ def _placement_options(planner, replica_bank, precision, ep_size, num_experts):
     """Resolve the placement contract used for resource compatibility and EP agreement."""
     options = {
         "hot_replica": planner is not None,
+        "indexed_push": type(planner) is HotReplicaPlanner and a3_indexed.requested(),
         "planner_key": None,
         "replica_bank": replica_bank,
         "replica_slots_per_rank": None,
