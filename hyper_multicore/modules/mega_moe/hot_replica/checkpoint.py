@@ -55,6 +55,10 @@ class ReplayRecord:
     guest_weight_snapshot: Any = None
     allow_guest_restore: bool = False
     replay_count_fence: a3_indexed.CountFence | None = None
+    defer_expert_recompute: bool = False
+    deferred_output: torch.Tensor | None = None
+    deferred_probabilities: torch.Tensor | None = None
+    deferred_versions: tuple[int, int] | None = None
 
 
 @dataclass
@@ -66,12 +70,15 @@ class _CheckpointScope:
     cursor: int = 0
     defer_forward_copies: bool = False
     guest_snapshot_bytes: int = 0
+    defer_expert_recompute: bool = False
 
 
 _ACTIVE: ContextVar[_CheckpointScope | None] = ContextVar("hmc_hot_replica_checkpoint", default=None)
 _REPLAY_ACTIVATION_MASK = 1 << 7
 _REPLAY_MATCH_MASK = 1 << 8
 _REPLAY_GUEST_MASK = 1 << 14
+_DEFERRED_REPLAY_VALID = 1 << 15
+_DEFERRED_REPLAY_REQUESTED = 1 << 16
 _REPLAY_SCOPES: ContextVar[tuple[AbstractContextManager, ...]] = ContextVar("hmc_replay_scopes", default=())
 
 
@@ -102,14 +109,17 @@ class ReplayCheckpoint:
 
     def __init__(
         self, parameter_version: Callable[[], Any], *, defer_forward_copies: bool = False,
-        guest_snapshot_bytes: int = 0,
+        guest_snapshot_bytes: int = 0, defer_expert_recompute: bool = False,
     ) -> None:
         """Optionally defer workspace copies or retain guest weights in a non-reentrant checkpoint."""
         if type(guest_snapshot_bytes) is not int or guest_snapshot_bytes < 0:
             raise ValueError("guest_snapshot_bytes must be a nonnegative integer")
+        if defer_expert_recompute and not defer_forward_copies:
+            raise ValueError("Deferred expert recompute requires non-reentrant checkpoint copy deferral")
         self.parameter_version = parameter_version
         self.defer_forward_copies = defer_forward_copies
         self.guest_snapshot_bytes = guest_snapshot_bytes
+        self.defer_expert_recompute = defer_expert_recompute
         self.records: list[ReplayRecord] = []
         self.forward_version = None
         self.started = False
@@ -136,6 +146,7 @@ class ReplayCheckpoint:
             non_reentrant=non_reentrant,
             defer_forward_copies=self.defer_forward_copies,
             guest_snapshot_bytes=self.guest_snapshot_bytes,
+            defer_expert_recompute=self.defer_expert_recompute,
         )
         token = _ACTIVE.set(state)
         try:
@@ -193,7 +204,10 @@ def route_record(owner: Any) -> tuple[ReplayRecord | None, bool]:
     if scope is None:
         return None, False
     if not scope.replay:
-        record = ReplayRecord(owner, guest_snapshot_bytes=scope.guest_snapshot_bytes if scope.same_parameters else 0)
+        record = ReplayRecord(
+            owner, guest_snapshot_bytes=scope.guest_snapshot_bytes if scope.same_parameters else 0,
+            defer_expert_recompute=scope.defer_expert_recompute,
+        )
         scope.records.append(record)
         return record, False
     index = scope.cursor
@@ -222,17 +236,30 @@ def agree_replay(
             mask |= _INVALID_COUNTS_MASK
     invalid = mask & _INVALID_ROUTE_INPUT_MASK
     replay_fence = None
+    deferred = scope.defer_expert_recompute
+    if record is not None:
+        record.replay_count_fence = None
     with torch.no_grad():
-        if not invalid and _can_replay(record, ids, counts, mask, scope):
+        valid = not invalid and _can_replay(record, ids, counts, mask, scope)
+        if valid:
             flag = _replay_vote(record, hidden, ids, probs, counts, mask)
             if record.guest_weight_snapshot is not None:
                 flag += _REPLAY_GUEST_MASK
-            if record.route.indexed_dispatch_offsets is not None:
+            if not deferred and record.route.indexed_dispatch_offsets is not None:
                 replay_fence = a3_indexed.CountFence.before_gather(record.owner.workspace, record.stream)
                 if replay_fence is not None:
                     flag += a3_indexed.REPLAY_FENCE_BIT
         else:
             flag = torch.full((1,), invalid, dtype=torch.int32, device=hidden.device)
+        if deferred:
+            flag += _DEFERRED_REPLAY_REQUESTED
+            if valid:
+                output, saved_probs = record.deferred_output, record.deferred_probabilities
+                if (output is not None and saved_probs is not None and output.shape == hidden.shape
+                        and output.dtype == hidden.dtype and saved_probs.shape == probs.shape
+                        and saved_probs.dtype == probs.dtype
+                        and record.deferred_versions == (output._version, saved_probs._version)):
+                    flag += (saved_probs == probs).all().to(torch.int32).reshape(1) * _DEFERRED_REPLAY_VALID
         gathered = flag.new_empty(spec.ep_size)
         dist.all_gather_into_tensor(gathered, flag.contiguous(), group=spec.ep_group)
         flags = gathered.tolist()
@@ -240,6 +267,9 @@ def agree_replay(
     first = flags[0] & route_mask
     reuse = bool(first & _REPLAY_MATCH_MASK) and not first & _INVALID_ROUTE_INPUT_MASK and all(
         (value & route_mask) == first for value in flags)
+    if any(value & _DEFERRED_REPLAY_REQUESTED for value in flags):
+        if not reuse or not all(value & _DEFERRED_REPLAY_VALID for value in flags):
+            raise RuntimeError("Deferred expert recompute requires matching route, probabilities, output and weights")
     if not reuse:
         _reject_invalid_route_inputs(flags)
         if scope.non_reentrant:

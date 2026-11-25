@@ -284,7 +284,7 @@ class ReplicaPipeline:
 
     def runtime(
         self, base: torch.Tensor, binding: Any, gradients: tuple[torch.Tensor, ...] | None = None,
-        *, bf16_partials: bool = False,
+        *, bf16_partials: bool = False, cube_queue: tuple[int, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Encode the current projection addresses after the ordinary queue table."""
         gradients_address = 0
@@ -297,7 +297,11 @@ class ReplicaPipeline:
         marker = offset | (_LAUNCH_EXTENSION_VERSION << 32)
         encoded = _words_tensor((marker, *words), self.pool.device, padding)
         header = RuntimeConfigC.extension_offset.offset
-        return torch.cat((base[:header], encoded[padding:padding + 8], base[header + 8:],
+        chunks = (base[header + 8:],)
+        if cube_queue is not None:
+            start, replacement = cube_queue
+            chunks = (base[header + 8:start], replacement, base[start + replacement.numel():])
+        return torch.cat((base[:header], encoded[padding:padding + 8], *chunks,
                           encoded[:padding], encoded[padding + 8:]))
 
     def _projection_gradient_record(

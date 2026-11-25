@@ -20,6 +20,7 @@ __aicore__ inline void PublishReplicaEpoch(GM_ADDR address, int32_t epoch) {
   AscendC::PipeBarrier<PIPE_ALL>();
 }
 
+template <uint64_t PollCycles = kA3EpochPollCycles>
 __aicore__ inline void WaitReplicaEpoch(uint64_t address, uint64_t epoch) {
   const auto word = reinterpret_cast<const __gm__ volatile int32_t *>(address);
   AscendC::GlobalTensor<int32_t> flag;
@@ -31,7 +32,7 @@ __aicore__ inline void WaitReplicaEpoch(uint64_t address, uint64_t epoch) {
     // Keep waiting lanes from continuously invalidating cache lines while a
     // peer SDMA write or producer tile is in flight.
     const uint64_t now = AscendC::GetSystemCycle();
-    if (now - refreshed >= kA3EpochPollCycles) {
+    if (now - refreshed >= PollCycles) {
       AscendC::DataCacheCleanAndInvalid<int32_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
                                         AscendC::DcciDst::CACHELINE_OUT>(flag);
       refreshed = now;

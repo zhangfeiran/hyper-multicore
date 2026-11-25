@@ -63,6 +63,10 @@ def forward(
                 options["checkpoint_replay"] = checkpoint_replay
             else:
                 checkpoint_replay = None
+        if record is not None and record.defer_expert_recompute:
+            if checkpoint_replay is None:
+                raise RuntimeError("Deferred expert recompute requires non-reentrant A3 BF16 EOI MTE Push")
+            options["deferred_recompute"] = record
         if binding is not None and binding.fused and resources.spec.architecture == 2201:
             replay_weights = guest_weight_replay(record)
             if replay_weights is not None:
@@ -72,7 +76,7 @@ def forward(
             hidden_flat, topk_ids, *weights, route, plan, resources.workspace,
             topk_weights=topk_weights if integrated_unpermute else None,
             workspace_claimed=pull, **options)
-        if route.indexed_dispatch_offsets is not None:
+        if route.indexed_dispatch_offsets is not None and not (record and record.defer_expert_recompute and checkpoint_replay):
             stats = resources.placement.statistics
             stats["indexed_push_calls"] = stats.get("indexed_push_calls", 0) + 1
             if route.count_fence is not None:

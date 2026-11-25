@@ -373,6 +373,11 @@ class ExpertWeightBinding:
         return self.mode is not ReplicaExecutionMode.STAGED
 
     @property
+    def uses_fp32_bands(self) -> bool:
+        """Whether this binding writes and merges FP32 replica partials."""
+        return self.mode is ReplicaExecutionMode.FP32_BAND
+
+    @property
     def owns_returns(self) -> bool:
         """Report whether this rank merges remote partial gradients."""
         return self.fused and bool(self.edges[2])
@@ -401,13 +406,16 @@ class ExpertWeightBinding:
                 self.pool.release()
             raise
 
-    def runtime(self, ordinary: torch.Tensor, gradients: tuple[torch.Tensor, ...] | None = None) -> torch.Tensor | None:
+    def runtime(
+        self, ordinary: torch.Tensor, gradients: tuple[torch.Tensor, ...] | None = None,
+        *, cube_queue: tuple[int, torch.Tensor] | None = None,
+    ) -> torch.Tensor | None:
         """Select split weights and optional in-kernel dW for this launch."""
         if not self.fused:
             return None
         return self.pool.pipeline.runtime(
             ordinary, self, gradients,
-            bf16_partials=self.mode is ReplicaExecutionMode.BF16_BAND,
+            bf16_partials=self.mode is ReplicaExecutionMode.BF16_BAND, cube_queue=cube_queue,
         )
 
     def capture_snapshot(self, weights: tuple[torch.Tensor, ...], *, maximum_bytes: int | None = None):

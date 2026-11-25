@@ -32,7 +32,7 @@ from hyper_multicore.modules.mega_moe.numerics import (
 from hyper_multicore.experimental import MegaMoeTuningOptions
 
 from ..module import MulticoreModule
-from . import a3_indexed
+from . import a3_indexed, a3_recompute
 from .backends import get_backend
 from .backends.bf16.graph import forward_fx as _forward_fx
 from .backends.bf16.graph import register_executor as _register_fx_executor
@@ -234,6 +234,7 @@ class MegaMoeExperts(MulticoreModule):
             "lowering": scheduler.lowering,
         }
         specification["auto_tokens"] = True
+        specification["a3_recompute"] = a3_recompute.requested(specification)
         specification = self._resolve_specification(specification)
         compatibility_key = tuple(
             id(value) if name == "ep_group" else value for name, value in specification.items())

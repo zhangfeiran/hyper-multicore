@@ -132,6 +132,8 @@ def _restore_checkpoint_route(record, hidden, ids, resources, prepare_workspace,
     _reject_active_replica_dump(route)
     if tensor_dump:
         record.allow_activation = False
+    if record.defer_expert_recompute:
+        return route
     resources.workspace.wait_for_reuse()
     if route.indexed_dispatch_offsets is not None:
         return replace(route, routed_tokens=hidden, count_fence=record.replay_count_fence)
