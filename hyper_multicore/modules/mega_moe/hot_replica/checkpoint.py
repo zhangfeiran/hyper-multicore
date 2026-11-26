@@ -181,7 +181,6 @@ def guest_weight_replay(record: ReplayRecord | None) -> tuple[ReplayRecord, bool
 
 def wrap_checkpoint(
     function: Callable[..., Any], parameter_version: Callable[[], Any], *, prepare_replay: bool = False,
-    defer_expert_recompute: bool = False,
 ) -> Callable[..., Any]:
     """Wrap one checkpoint call with state scoped to its original and replay forwards.
 
@@ -189,9 +188,10 @@ def wrap_checkpoint(
     sharded module. A changed version disables weight and activation reuse.
     The consumer restores saved guest weights after route agreement.
     The legacy ``prepare_replay`` argument is accepted for compatibility.
+    Use ReplayCheckpoint directly for non-reentrant copy and expert recompute deferral.
     """
     del prepare_replay
-    tape = ReplayCheckpoint(parameter_version, defer_expert_recompute=defer_expert_recompute)
+    tape = ReplayCheckpoint(parameter_version)
 
     @wraps(function)
     def wrapped(*args: Any, **kwargs: Any) -> Any:
