@@ -148,6 +148,8 @@ def build_framework(python: Path, identity: dict, common: Path, sdks: dict[str, 
                              run.commands, link_env)
                 planner = common / MANIFEST.HOT_REPLICA_HOST_PLANNER
                 paths[replica_target[1]] = MANIFEST.hot_replica_bf16_paths(identifier, backend)
+                if backend == "arch35":
+                    paths[replica_target[1]]["kernel_pipeline"] = MANIFEST.A5_BF16_KERNEL_PIPELINE_VERSION
         with run.commands.scope("Load"):
             load_backend(python, payload, common, sdk, backend, run, selected_env, identifier, planner)
         validate_elf(output / "hyper_multicore_shmem_torch.so", identity["host_arch"], run.commands, selected_env)
@@ -439,7 +441,8 @@ def build_shared_host_planner(
     python: Path, host_arch: str, args: argparse.Namespace, run: BuildContext, common: Path,
 ) -> None:
     """Build the Python ABI extension once for the entire wheel."""
-    if "ascend910_93" not in args.soc_list.split(","):
+    selected = set(args.soc_list.split(","))
+    if not any(soc in selected for soc, _ in MANIFEST.HOT_REPLICA_BF16_TARGETS.values()):
         return
     planner = common / MANIFEST.HOT_REPLICA_HOST_PLANNER
     env = adapter_environment(python, isolated=run.isolated)

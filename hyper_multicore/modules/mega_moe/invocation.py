@@ -51,7 +51,7 @@ def prepare_expert_invocation(
     hidden: torch.Tensor, ids: torch.Tensor, probs: torch.Tensor,
     counts: torch.Tensor | None, weights: tuple[torch.Tensor, torch.Tensor],
     resources: "_MegaMoeExecutionResources", *, weight_error: bool = False,
-    planner: "BasePlanner | None" = None,
+    planner: "BasePlanner | None" = None, training: bool = True,
 ) -> Iterator[PreparedTopKRoute]:
     """Converge input errors on the existing route collective before physical binding.
 
@@ -77,6 +77,14 @@ def prepare_expert_invocation(
         if pull:
             leased_workspace = resources.workspace
 
+    mx_placement = placement is not None and getattr(resources.spec, "precision", "bf16") == "mxfp8"
+    if mx_placement:
+        with torch.inference_mode(False), torch.no_grad():
+            route = placement.prepare_route(hidden, ids, probs, counts, mask, training=training)
+        if tensor_dump:
+            _reject_active_replica_dump(route)
+        yield route
+        return
     record, replay = None, False
     try:
         if placement is not None:

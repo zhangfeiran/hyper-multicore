@@ -22,13 +22,15 @@ experts = MegaMoeExperts(
 
 | 特性 | A2 | A3 | A5 |
 | --- | --- | --- | --- |
-| BF16 HotReplica · Push / MTE | 不支持 | 支持 | 不支持 |
-| BF16 HotReplica · Pull / MTE | 不支持 | 支持（需支持实际行数 GET 制品） | 不支持 |
-| EIO / EOI 权重布局 | — | 支持 | — |
-| BF16 / FP32 partial dW | — | 支持（需对应融合协议） | — |
-| MXFP8 / UDMA / `forward_fx` | 不支持 | 不支持 | 不支持 |
+| BF16 Push | — | MTE | UDMA 或 MTE，副本核内传输要求双向 MTE |
+| BF16 Pull | — | MTE，需支持实际行数 GET 的制品 | UDMA 融合，MTE 支持 staged 无梯度前向 |
+| BF16 EIO / EOI 权重布局 | — | EIO / EOI | EIO / EOI，融合执行还受布局与形状约束 |
+| BF16 训练 partial dW | — | BF16 或 FP32，需对应融合协议 | FP32，归并后转换为参数梯度 dtype |
+| MXFP8 | — | — | EIO Push，32 Cube，内置 Planner |
 
-要求显式 EP 组（至少 2 rank）、各 rank 有效配置一致、芯片标识 `ascend910_93`，且活跃训练副本必须具备所选精度的融合梯度回传协议（不允许仅 staged 权重预取）。
+要求显式 EP 组（至少 2 rank）、各 rank 有效配置一致，以及芯片对应的融合梯度回传制品。A5 BF16 为 `ascend950`，执行器按当前 SHMEM heap 核验 owner 与 guest 之间的双向 MTE 可达性。A3 BF16 为 `ascend910_93`。活跃副本使用普通 `forward` 入口。
+
+A5 MXFP8 使用 `MegaMoeNumericsOptions(partial_weight_grad_dtype="float32")`，FP32 原属参数、TN 累加和公开 dW 使用 FP32。运行时设置 `HCCL_OP_EXPANSION_MODE=AICPU_CacheDisable`、`HYPER_MULTICORE_SHMEM_DATA_ENGINE=mte_udma`，UDMA QP 数支持 8、16、32。内部切点按 64 行对齐，显式接收硬限继续生效。重算拉取当前列轴权重，反向使用当前行轴权重。
 
 ## 接口说明
 
@@ -53,7 +55,7 @@ experts = MegaMoeExperts(
 | `MegaMoeTuningOptions.expert_placement` | `None`（默认）关闭，或传入 `HotReplicaPlanner` / 自定义 `BasePlanner`。 |
 | `MegaMoeTuningOptions.replica_bank` | `"shared"`（默认）串行借用兼容副本缓冲区；`"dedicated"` 独占缓冲区（须同时设置 planner）。 |
 | `MegaMoeTuningOptions.dispatch_mode` | `"push"` 源端写入或 `"pull"` 目标端读取；结果合并均使用 PUT。 |
-| `MegaMoeNumericsOptions.partial_weight_grad_dtype` | `None` / `"native"` 使用 BF16 partial；`"float32"` 使用 FP32 partial，适用于所有被拆分专家。 |
+| `MegaMoeNumericsOptions.partial_weight_grad_dtype` | A3 的 `None` / `"native"` 使用 BF16 partial，`"float32"` 使用 FP32 partial。A5 活跃训练副本使用 FP32 partial。 |
 
 其他数值与调度选项见 [MegaMoE 接口](mega_moe.md#接口说明)。融合副本步使用逐专家任务，不使用同阶段专家批处理以保留独立投影就绪依赖。
 

@@ -33,16 +33,16 @@ flowchart TD
 ## 放置模型与成本决策
 
 - **逻辑与物理映射**：设 EP=P、总专家 E、每 rank 原属 L=E/P。每个逻辑专家有唯一 owner；guest 槽仅为临时物理执行位。对每个 source 与逻辑专家，分配到 owner 及 guest 槽的行数之和须等于 `C[s, e]`。槽上限、空槽零行、逐位置逻辑身份守恒与全组一致均为硬约束。
-- **成本模型**：内置 BF16 planner 将计算（训练按 18·H·I、前向按 6·H·I 换算）、固定启用开销与副本传输换算为等效 GEMM 行数：
+- **成本模型**。内置策略将计算、固定启用开销与副本传输换算为等效 GEMM 行数。A3 BF16 的训练和前向分别用 18·H·I 和 6·H·I，A5 按精度和执行路径使用各自的系数。
 
 ```text
-delta = (candidate_peak_rows - home_peak_rows) * compute_cost + setup_cost + transfer_cost
+delta = (candidate_peak_rows - home_peak_rows) * compute_cost + setup_cost + transfer_cost + matrix_copy_cost
 transfer_cost = sum(max(owner_price * peak_sent, guest_price * peak_received) for each phase)
 ```
 
 其中 `peak_sent`/`peak_received` 为乘以跨节点倍率后的副本边权峰值，系数来自既定 BF16 校准。自动策略先判断理想均衡能否偿付启用开销，再比较原属、单槽与多槽候选；显式 `receive_capacity_percent` 超限时优先满足硬上限，必要时触发容量修复搜索。
 
-- **搜索与物化**：内置策略依据原属峰值与拓扑边权构造离散水填目标及均值/硬上限候选，执行前缀搜索比较全组峰值与传输开销，代价相近时依次比较物理槽宽度、边权、移动数与峰值。配额依源本地性与固定顺序逐 source 生成；Native Host（C++）与 Python 保持一致规划语义。
+- **搜索与物化**。内置策略依据原属峰值、可达边和拓扑代价构造离散水位目标及均值、硬上限候选，再比较各搜索前缀的全组峰值与传输开销。BF16 配额优先利用源本地性。MXFP8 的内部区间按 64 行切分，并按原始 source 顺序物化。Native Host（C++）与 Python 使用一致的搜索和配额合同。
 
 ## MegaMoE 执行适配
 
@@ -66,7 +66,7 @@ flowchart LR
 
 ## 后端实现说明与源码索引
 
-当前交付 A3 BF16 MTE Push/Pull（不含 A5/MXFP8/UDMA/FX）。bank 以 BF16 专家记录为容量单位：BF16 partial 分配 `2L`、FP32 partial 分配 `3L` 量级（必要时补齐对齐），两种协议 guest 上限均为 `L`。副本 Pull 按实际有效行数切分 GET（空分片亦发完成事件，连续分片达 4 MiB 用 32 KiB 块）；上游版本见 [依赖锁](../../hyper_multicore/_build/dependencies.lock.json)。
+A3 BF16 MTE Push/Pull 的 bank 以 BF16 专家记录为容量单位。BF16 partial 分配约 `2L`，FP32 partial 分配约 `3L`，两种协议的 guest 上限均为 `L`。副本 Pull 按有效行数切分 GET。A5 BF16 核内路径沿可直接映射的 MTE 边预取并归并 FP32 partial。A5 MXFP8 Push 用同一规划器选择 K64 区间，按投影进行权重 P2P，FP32 梯度回传使用独立的 UDMA helper 队列。 [依赖锁](../../hyper_multicore/_build/dependencies.lock.json)
 
 | 职责 | 当前入口 |
 | --- | --- |

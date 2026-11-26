@@ -737,7 +737,7 @@ def _validate_dynamic_rows(rows: list[list[int]], spec: MegaMoeSpec) -> None:
 def _dynamic_summary(payload: torch.Tensor, spec: MegaMoeSpec, source_rows: list | None = None) -> _RouteSummary:
     """Use one Host summary for shape, participation, receive limits, and schedule."""
     counts = payload[:, 3:]
-    # Each column belongs to one expert. Reduce over every source before checking for empty experts.
+    # Each column belongs to one expert. Reduce every source before checking for empty experts.
     expert_loads = counts.sum(0).reshape(spec.ep_size, spec.local_experts)
     summary = torch.cat((payload[:, :3], counts.sum(1, keepdim=True),
                          counts.amin(1, keepdim=True), counts.amax(1, keepdim=True),
@@ -780,6 +780,28 @@ def _read_dynamic_route(
     if source_rows is not None:
         source_rows.extend(sum(row[3:]) for row in raw)
     return summary, raw
+
+
+def _read_packed_dynamic_route(
+    payload: torch.Tensor, spec: MegaMoeSpec, tokens: int, source_rows: list[int] | None = None,
+) -> tuple[_RouteSummary, RouteMetadata] | None:
+    """Submit invocation-owned offsets before reading the one collective summary."""
+    if (spec.architecture != 3510 or spec.precision != "mxfp8"
+            or spec.ep_size * spec.num_experts <= _HOST_ROUTE_MAX_COUNTS):
+        return None
+    ub = _packed_route_ub(payload, spec, header=3)
+    if ub is None:
+        return None
+    offsets, sizes, summary = multicore_ops.route_offsets_and_summary(
+        payload, spec.rank_id, ub, spec.hidden_size)
+    if summary is None:
+        return None
+    rows = summary.tolist()
+    result = _summarize_dynamic_rows(rows, spec, all_experts_active=rows[spec.rank_id][7] > 0)
+    if source_rows is not None:
+        source_rows.extend(row[3] for row in rows)
+    metadata = _unpack_route_offsets(offsets, sizes, spec, result.capacity)
+    return result, metadata.with_active_experts(result.all_experts_active, tokens, result.plan_tokens)
 
 
 def _summarize_host_route(raw: list[list[int]], spec: MegaMoeSpec) -> _RouteSummary:
@@ -1042,8 +1064,12 @@ def _resolve_dynamic_permutation(
         if work is not None:
             work.wait()
             work = None
-        summary, host_rows, metadata = _read_cached_route(
-            gathered, spec, workspace, hidden_states.device, stream=route_stream)
+        packed = _read_packed_dynamic_route(gathered, spec, hidden_states.shape[0])
+        if packed is None:
+            summary, host_rows, metadata = _read_cached_route(
+                gathered, spec, workspace, hidden_states.device, stream=route_stream)
+        else:
+            summary, metadata = packed
         if prepare_workspace is None:
             raise RuntimeError("Automatic MegaMoe routes require workspace capacity preparation")
         prepare_workspace(summary.plan_tokens, summary.maximum)

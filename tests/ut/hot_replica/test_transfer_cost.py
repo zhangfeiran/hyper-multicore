@@ -18,10 +18,13 @@ from dataclasses import replace
 
 import pytest
 
+from hyper_multicore.modules.mega_moe.hot_replica.planner.aligned import materialize_aligned_moves
 from hyper_multicore.modules.mega_moe.hot_replica.planner.api import PlacementRequest
 from hyper_multicore.modules.mega_moe.hot_replica.planner.plan import ExpertReplicaConfig
 from hyper_multicore.modules.mega_moe.hot_replica.planner.hot_replica import HotReplicaPlanner, as_placement
-from hyper_multicore.modules.mega_moe.hot_replica.planner.receive import ReplicaCost, bf16_cost, select_replica_plan
+from hyper_multicore.modules.mega_moe.hot_replica.planner.receive import (
+    ReplicaCapacityError, ReplicaCost, SourceQuota, bf16_cost, select_replica_plan,
+)
 
 
 def test_cost_charges_the_busy_owner_and_guest_in_each_stage():
@@ -95,6 +98,40 @@ def test_equal_replica_cost_prefers_fewer_cross_node_token_rows():
     neutral.validate()
 
 
+@pytest.mark.parametrize(("arch", "precision", "engine", "charge_whole_copies", "minimum_rows"), [
+    (2201, "bf16", "mte", False, 1),
+    (3510, "bf16", "udma", True, 1),
+    (3510, "mxfp8", "udma", False, 8192),
+])
+def test_training_auto_uses_the_backend_coefficients(arch, precision, engine, charge_whole_copies, minimum_rows):
+    """Select the backend coefficients in the common score and preserve the explicit limit."""
+    planner = HotReplicaPlanner()
+    prices, limit, _ = planner._policy(5120, 1792, 32 if arch == 3510 else 24, True, engine,
+                                       60000, 32768 * 16, 16, architecture=arch, precision=precision)
+    assert (prices.matrix_copy > 0) == charge_whole_copies
+    assert prices.minimum_replica_rows == minimum_rows
+    assert limit is None
+    hard = HotReplicaPlanner(receive_capacity_percent=102)
+    hard_prices, limit, _ = hard._policy(5120, 1792, 32 if arch == 3510 else 24, True, engine,
+                                         60000, 32768 * 16, 16, architecture=arch, precision=precision)
+    assert hard_prices.matrix_copy == 0
+    assert limit == 33424
+
+
+def test_matrix_copy_charge_can_reject_an_optional_plan_but_respects_a_hard_limit():
+    """Charge every additional matrix without discarding a required placement."""
+    counts = ((4096, 0, 0, 0),) * 4
+    config = ExpertReplicaConfig(4, 4, 1)
+    assert select_replica_plan(counts, config, prices=ReplicaCost()) is not None
+    # The water-filling target can choose one move splitting the expert in half.
+    # Its 8192 rows of relief cannot pay an optional copy priced at 9000 rows.
+    prices = ReplicaCost(matrix_copy=9000.)
+    assert select_replica_plan(counts, config, prices=prices) is None
+    required = select_replica_plan(counts, config, prices=prices, limit=4096)
+    required.validate()
+    assert max(required.destination_loads) == 4096
+
+
 def test_automatic_budget_can_choose_a_separate_single_slot_trajectory():
     """A full-budget trajectory can miss a cheaper physical width at the same exposed cost."""
     counts = (
@@ -137,3 +174,62 @@ def test_automatic_waterfill_handles_heavy_and_moderate_skew_across_scales():
             assert planner.plan(req) == as_placement(plan)
         if check_owner0:
             assert {e // 3 for r in plan.slot_to_logical for e in r[3:] if e >= 0} == {0}
+
+
+def test_multi_slot_search_preserves_a_required_wide_layout():
+    """Failure of the one-slot budget cannot veto a feasible wider placement."""
+    counts = ((10, 10, 10, 0, 0, 0),) * 2
+    prices = ReplicaCost(setup=1e4, matrix_copy=1e4, search_single_slot=True)
+    with pytest.raises(ReplicaCapacityError):
+        select_replica_plan(counts, ExpertReplicaConfig(6, 2, 1), prices=prices, limit=30)
+    plan = select_replica_plan(counts, ExpertReplicaConfig(6, 2, 3), prices=prices, limit=30)
+    assert plan.compact_borrowed_width == 2
+    assert plan.destination_loads == (30, 30)
+    plan.validate()
+
+
+def test_materialized_admission_keeps_hard_capacity_requests():
+    """Apply measured admission only after materializing an optional placement."""
+    counts = ((4096, 0, 0, 0),) * 4
+    config = ExpertReplicaConfig(4, 4, 1)
+    prices = ReplicaCost(admission=ReplicaCost(setup=14000.))
+    assert select_replica_plan(counts, config, prices=prices) is None
+    assert max(select_replica_plan(counts, config, prices=prices, limit=4096).destination_loads) == 4096
+
+
+def test_aligned_plan_intersects_original_source_rows_and_preserves_the_tail():
+    """Lower K64 cuts using global expert row order even across source ranks."""
+    plan = select_replica_plan(
+        ((150, 0), (43, 0)), ExpertReplicaConfig(2, 2, 1), quantum=64, limit=129,
+        source_quota=SourceQuota.RANK_ORDER, materialize=materialize_aligned_moves,
+    )
+    assert plan.intervals == ((0, 128), (0, 0), (0, 0), (128, 193))
+    assert plan.dispatch_counts == ((128, 0, 0, 22), (0, 0, 0, 43))
+    plan.validate()
+
+
+def test_search_and_capacity_repair_respect_peer_edges():
+    """An unreachable edge cannot satisfy an explicit receive limit."""
+    counts = ((64, 0), (64, 0))
+    config = ExpertReplicaConfig(2, 2, 1)
+    edges = ((True, False), (False, True))
+    assert select_replica_plan(counts, config, peer_edges=edges) is None
+    with pytest.raises(ReplicaCapacityError):
+        select_replica_plan(counts, config, peer_edges=edges, limit=64)
+
+
+def test_measured_admission_uses_the_same_cost_and_keeps_the_qualified_scope(monkeypatch):
+    """Retain the measured admission price for the matching training transport."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", "16")
+    nodes = (0,) * 8 + (1,) * 8
+    planner = HotReplicaPlanner()
+    args = (3072, 1152, 32, True, "udma", 49152, 32768 * 16, 16)
+    scope = {"architecture": 3510, "precision": "mxfp8", "rank_nodes": nodes}
+    price, _, _ = planner._policy(*args, **scope)
+    guard = price.admission
+    assert guard is not None
+    assert guard.transfer(4, 1) + guard.setup > 49152 - 32768
+    assert guard.transfer(1, 1) + guard.setup < 49152 - 32768
+    assert HotReplicaPlanner(cross_node_cost=1.)._policy(*args, **scope)[0].admission is None
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", "8")
+    assert planner._policy(*args, **scope)[0].admission is None

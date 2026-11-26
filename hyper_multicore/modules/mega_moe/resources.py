@@ -15,17 +15,21 @@
 """Precision-independent workspace, lease and distributed resource ownership."""
 from collections.abc import Mapping
 from dataclasses import replace
+import os
 from pathlib import Path
 import socket
 from typing import Any
 import torch
 import torch.distributed as dist
 from hyper_multicore import _collective, shmem
-from hyper_multicore._loader import load_torch_npu, query_npu_arch
+from hyper_multicore._loader import load_torch_npu, query_npu_arch, validate_native_compatibility
+from hyper_multicore._native_manifest import A5_BF16_KERNEL_PIPELINE_VERSION
 from . import transport as moe_transport
 from .heap_manager import _get_heap_manager, _workspace_layout
 from .hot_replica.bf16.native import load_replica_capabilities
 from .hot_replica.bf16.resources import PlacementResources
+from .hot_replica.mx_adapter import MXPlacementResources
+from .hot_replica.planner.receive import load_replica_planner
 from .spec import MegaMoeSpec, bind_mega_moe_spec
 from .workspace import MegaMoeWorkspace, _workspace_event_experts
 
@@ -45,13 +49,59 @@ def _require_a3(tensor, *, dispatch_mode: str = "push") -> bool:
     return bool(capabilities.get("bf16_replica_partials", False))
 
 
+def _require_a5_bf16(tensor):
+    """Validate the selected Ascend950 BF16 bank and its device pipeline."""
+    if tensor.device.type != "npu" or tensor.dtype != torch.bfloat16:
+        raise ValueError("BF16 HotReplica requires BF16 input on Ascend950")
+    selected = validate_native_compatibility()
+    artifacts = selected["variant"].get("hot_replica_bf16_arch35")
+    if not artifacts or artifacts.get("soc") != "ascend950":
+        raise RuntimeError("The selected Torch/PTA adapter has no Ascend950 BF16 HotReplica artifacts")
+    for key in ("bridge", "kernels"):
+        if not (selected["root"] / artifacts[key]).is_file():
+            raise RuntimeError(f"Selected Ascend950 BF16 HotReplica artifact is missing: {key}")
+    if "planner" in artifacts:
+        load_replica_planner(selected["root"] / artifacts["planner"])
+    return artifacts.get("kernel_pipeline") == A5_BF16_KERNEL_PIPELINE_VERSION
+
+
+def _require_mx(tensor, cube_cores):
+    """Validate aligned-planner artifacts and sparse weight transport before SHMEM."""
+    if tensor.device.type != "npu" or tensor.dtype != torch.bfloat16:
+        raise ValueError("MXFP8 HotReplica requires BF16 input on Ascend950")
+    load_torch_npu()
+    index = tensor.device.index
+    if index is None:
+        index = torch.npu.current_device()
+    if query_npu_arch(index) != 3510:
+        raise ValueError("MXFP8 HotReplica requires Ascend950")
+    from .schedule import MX_GRADIENT_CUBE_CORES  # pylint: disable=import-outside-toplevel
+
+    if cube_cores != MX_GRADIENT_CUBE_CORES:
+        raise ValueError(f"MXFP8 HotReplica requires {MX_GRADIENT_CUBE_CORES} Cube cores, got {cube_cores}")
+    if os.environ.get("HCCL_OP_EXPANSION_MODE") != "AICPU_CacheDisable":
+        raise ValueError("MXFP8 HotReplica prefetch requires HCCL_OP_EXPANSION_MODE=AICPU_CacheDisable")
+    selected = validate_native_compatibility()
+    artifacts = selected["variant"].get("hot_replica_bf16_arch35", {})
+    if "planner" not in artifacts:
+        raise RuntimeError("The selected Torch/PTA adapter has no Ascend950 HotReplica planner")
+    load_replica_planner(selected["root"] / artifacts["planner"])
+
+
 def require_capability(
-    tensor: torch.Tensor, group: torch.distributed.ProcessGroup, *, dispatch_mode: str = "push",
+    tensor: torch.Tensor, group: torch.distributed.ProcessGroup, *,
+    dispatch_mode: str = "push", architecture: int = 2201, mx_cube_cores: int | None = None,
 ) -> tuple[bool, tuple[int, ...]]:
     """Agree on the device artifacts and node labels before planning any route."""
-    local_error, bf16_partials = None, False
+    local_error = None
+    fused_support = False
     try:
-        bf16_partials = _require_a3(tensor, dispatch_mode=dispatch_mode)
+        if mx_cube_cores is not None:
+            _require_mx(tensor, mx_cube_cores)
+        elif architecture == 3510:
+            fused_support = _require_a5_bf16(tensor)
+        else:
+            fused_support = _require_a3(tensor, dispatch_mode=dispatch_mode)
     except Exception as error:  # pylint: disable=broad-exception-caught
         local_error = error
     try:
@@ -60,7 +110,7 @@ def require_capability(
         node = ""
     failure = None if local_error is None else _collective.failure_report(local_error)
     reports = _collective.exchange(
-        (bf16_partials, node or socket.gethostname(), failure), group=group,
+        (fused_support, node or socket.gethostname(), failure), group=group,
         failure_prefix="HotReplica capability failed while converging ranks",
     )
     capabilities, nodes, failures = zip(*reports)
@@ -69,6 +119,7 @@ def require_capability(
         raise RuntimeError(f"HotReplica capability failed on {details}") from local_error
     labels = {node: rank for rank, node in enumerate(dict.fromkeys(nodes))}
     return all(capabilities), tuple(labels[node] for node in nodes)
+
 
 class _MegaMoeExecutionResources:
     """Own one shape-bound plan and workspace in the shared SHMEM lifecycle."""
@@ -92,12 +143,14 @@ class _MegaMoeExecutionResources:
             self._validate_distributed_configuration(active_specifications)
         # Agree on optional stages before any HotReplica-only collective.
         placement = specification.get("hot_replica", False)
-        replica_bf16_partials = False
+        mx_placement = placement and self.spec.precision == "mxfp8"
+        fused_support = False
         rank_nodes = ()
         if placement:
-            replica_bf16_partials, rank_nodes = require_capability(
+            fused_support, rank_nodes = require_capability(
                 tensor, specification["ep_group"],
-                dispatch_mode=self.spec.dispatch_mode,
+                dispatch_mode=self.spec.dispatch_mode, architecture=self.spec.architecture,
+                mx_cube_cores=self.spec.num_cube_cores if mx_placement else None,
             )
             if self.spec.architecture == 2201 and self.spec.dispatch_mode == "pull":
                 self.spec = replace(self.spec, compact_pull=True)
@@ -117,7 +170,7 @@ class _MegaMoeExecutionResources:
             def construct() -> None:
                 """Build and bind local resources before converging construction results."""
                 transport = self.spec.transport_engine
-                if transport in (None, "udma"):
+                if transport in (None, "udma") or mx_placement:
                     config = shmem.debug_state()["config"]
                     active_udma = config["data_engine"] == "mte_udma"
                     if transport == "udma" and not active_udma:
@@ -125,6 +178,8 @@ class _MegaMoeExecutionResources:
                     if transport is None:
                         transport = "udma" if active_udma else "mte"
                         self.spec = replace(self.spec, transport_engine=transport)
+                    if mx_placement and (transport != "udma" or config["udma_qp_num"] not in (8, 16, 32)):
+                        raise ValueError("MXFP8 HotReplica requires mte_udma and 8, 16 or 32 UDMA QPs")
                 if transport == "udma":
                     moe_transport.require_queue_backend()
                 self.plan = self._initial_plan(tensor)
@@ -148,9 +203,18 @@ class _MegaMoeExecutionResources:
         self._closed = False
         self._workspace_closed = False
         self.placement = None
-        if placement:
+        if mx_placement:
+            self.placement = MXPlacementResources(
+                self, replica_slots_per_rank=specification.get("replica_slots_per_rank"),
+                dedicated_bank=specification.get("replica_bank") == "dedicated",
+                cross_node_cost=specification.get("cross_node_cost"),
+                receive_capacity_percent=specification.get("receive_capacity_percent"), rank_nodes=rank_nodes,
+            )
+        elif placement:
             self.placement = PlacementResources(
-                self, specification, shared, bf16_partials=replica_bf16_partials, rank_nodes=rank_nodes,
+                self, specification, shared, rank_nodes=rank_nodes,
+                bf16_partials=fused_support and self.spec.architecture == 2201,
+                a5_pipeline=fused_support and self.spec.architecture == 3510,
             )
 
     def _route_spec(self, experts: int | None) -> MegaMoeSpec:
@@ -223,9 +287,11 @@ class _MegaMoeExecutionResources:
                   "ep_size", "auto_tokens",
                   "precision", "transport_engine", "ready_depth", "schedule_policy", "lowering",
                   "batch_experts", "nominal_schedule", "hot_replica", "planner_key", "replica_bank")
-        # BF16 is the sole supported dtype; the literal tags also identify the protocol.
+        # Both backends exchange BF16 hidden rows. The literal tags identify the route protocol.
         manifest = ("dynamic_tokens_v3", "bfloat16", self.spec.expert_weight_layout, self.spec.architecture,
                     tuple(tuple(spec.get(key) for key in fields) for spec in specifications))
+        if self.spec.architecture == 3510:
+            manifest = (*manifest, os.environ.get("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", "1"))
         # Resource groups must have the same order as their symmetric allocations.
         manifests = [None] * self.spec.ep_size
         dist.all_gather_object(manifests, manifest, group=self.spec.ep_group)

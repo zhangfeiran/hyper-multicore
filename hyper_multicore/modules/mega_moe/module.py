@@ -108,7 +108,9 @@ def _resolve_expert_options(precision, activation, numerics_options, tuning_opti
     return numerics, tuning, scheduler, activation_parameters
 
 
-def _placement_options(planner, replica_bank, precision, ep_size, num_experts):
+def _placement_options(
+    planner, replica_bank, precision, ep_size, num_experts, dispatch_mode, partial_weight_grad_dtype,
+):
     """Resolve the placement contract used for resource compatibility and EP agreement."""
     options = {
         "hot_replica": planner is not None,
@@ -120,8 +122,13 @@ def _placement_options(planner, replica_bank, precision, ep_size, num_experts):
     }
     if planner is None:
         return options
-    if precision != "bf16":
-        raise ValueError("HotReplica requires BF16 precision")
+    if precision == "mxfp8":
+        if dispatch_mode != "push" or type(planner) is not HotReplicaPlanner:
+            raise ValueError("MXFP8 HotReplica requires Push and the built-in planner")
+        if partial_weight_grad_dtype != "float32":
+            raise ValueError("MXFP8 HotReplica requires float32 partial weight gradients")
+    elif precision != "bf16":
+        raise ValueError("HotReplica requires BF16 or MXFP8 precision")
     if ep_size <= 1:
         raise ValueError("HotReplica requires an explicit EP group with more than one rank")
     if isinstance(planner, HotReplicaPlanner):
@@ -187,9 +194,10 @@ class MegaMoeExperts(MulticoreModule):
                 None uses after-FC2 probability weighting and native partial dW.
             tuning_options: Public experimental tuning controls, imported from
                 ``hyper_multicore.experimental``. None selects the default policy.
-                Options are validated and copied into the instance configuration;
-                An expert_placement planner enables A3 BF16 MTE Push or Pull on a
-                multi-rank EP group. Pull requires a wheel with runtime-row GET support.
+                Options are validated and copied into the instance configuration.
+                An expert_placement planner enables A3/A5 BF16 or A5 MXFP8 Push
+                expert replicas on a multi-rank EP group. A3 BF16 Pull requires
+                a wheel with runtime-row GET support.
 
         Numerical choices and tuning options are fixed for this instance.
         Construct another executor to change them.
@@ -205,7 +213,10 @@ class MegaMoeExperts(MulticoreModule):
         if tuning.replica_bank == "dedicated" and planner is None:
             raise ValueError("A dedicated replica bank requires expert_placement")
         ep_size = _resolve_ep_size(ep_group)
-        placement_options = _placement_options(planner, tuning.replica_bank, precision, ep_size, num_experts)
+        placement_options = _placement_options(
+            planner, tuning.replica_bank, precision, ep_size, num_experts,
+            tuning.dispatch_mode, numerics.partial_weight_grad_dtype,
+        )
         specification = {
             "local_num_tokens": _COMMUNICATION_SPLIT,
             "hidden_size": hidden_size,
@@ -396,6 +407,8 @@ class MegaMoeExperts(MulticoreModule):
         if self.precision == "mxfp8":
             try:
                 self._backend.validate_weights(self, expert_weights, hidden_states)
+                if self._planner is not None and (weight1.dtype != torch.float32 or weight2.dtype != torch.float32):
+                    raise ValueError("MXFP8 HotReplica requires FP32 expert roots for FP32 parameter gradients")
             except (AttributeError, TypeError, ValueError, RuntimeError) as error:
                 raise _InvalidExpertWeights(str(error)) from error
             if self._resource_group.resources is None:
@@ -527,7 +540,7 @@ class MegaMoeExperts(MulticoreModule):
         resources = self._get_execution_resources(hidden_flat)
         with prepare_expert_invocation(
             hidden_flat, topk_ids, topk_weights, tokens_per_expert, weights, resources,
-            weight_error=weight_error, planner=self._planner,
+            weight_error=weight_error, planner=self._planner, training=self.training,
         ) as route:
             yield hidden_flat, resources, route
 

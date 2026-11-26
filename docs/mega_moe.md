@@ -324,6 +324,7 @@ d_a = BF16(FP32(d_fc2_input) * p)
 设置后 MegaMoE 按该大小建立固定堆。路由和新增资源仍可在堆内调整布局。若本次布局的最小容量超过上限，
 执行器在申请或重建前报错，并报告所需字节数与配置值。未设置时，MegaMoE 根据实际布局选择堆大小并按需增长。
 堆分配失败或无法安全重启时同样会报错。
+Ascend950 MXFP8 Push 仅需扩大接收区且当前堆满足新布局时，执行器可在堆内更新接收区。
 容量策略和失败恢复见 [SHMEM runtime restart](shmem.md#runtime-restart)。
 
 ### 资源共享与关闭
@@ -409,6 +410,10 @@ experts = MegaMoeExperts(
 同一个 EP 组的对应层必须使用一致的有效配置，同一个 workspace 不能切换通信模式。
 参数、checkpoint 与优化器状态由外层模型管理，接入方式见
 [Checkpoint 与参数归属](../examples/README.md#checkpoint与参数归属)。
+
+### Ascend950 MXFP8 路由摘要
+
+普通路由可在 offset 算子有空闲 AIV 时同时生成摘要，其余调用使用通用张量归约。
 
 ### 调度选项
 

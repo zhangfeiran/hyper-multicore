@@ -24,13 +24,20 @@ struct PrefixMove {
   double sent, received, charge;
 };
 
+inline int64_t AlignedTailCut(int64_t end, int64_t excess, int64_t room, int quantum) {
+  const auto cut = std::max<int64_t>(0, end - std::min(excess, room));
+  if (quantum == 1) return cut;
+  const auto low = cut / quantum * quantum;
+  return (end - low <= room && cut - low <= quantum / 2) ? low : std::min(end, low + quantum);
+}
+
 inline PrefixMove FindBestPrefixMove(
-    int owner, int home, int slots, int64_t target, double multiplier, const PhasePrices& phases,
-    const std::vector<int64_t>& remaining, const std::vector<int64_t>& loads,
+    int owner, int home, int slots, int quantum, int64_t target, double multiplier, const PhasePrices& phases,
+    int minimum_rows, double matrix_copy, const std::vector<int64_t>& remaining, const std::vector<int64_t>& loads,
     const std::vector<int64_t>& nodes, const std::vector<std::vector<int64_t>>& counts,
-    const std::vector<int>& occupied, const std::vector<std::vector<bool>>& guests,
-    const std::vector<double>& sent, const std::vector<double>& received,
-    double max_sent, double max_received) {
+    const std::vector<std::vector<bool>>& peers, const std::vector<int>& occupied,
+    const std::vector<std::vector<bool>>& guests, const std::vector<double>& sent,
+    const std::vector<double>& received, double max_sent, double max_received) {
   const int ranks = loads.size();
   const auto excess = loads[owner] - target;
   using Key = std::tuple<double, double, int64_t, bool, int64_t, int, int>;
@@ -39,18 +46,18 @@ inline PrefixMove FindBestPrefixMove(
   selected.guest = -1;
   for (int guest = 0; guest < ranks; ++guest) {
     const auto load = loads[guest], room = target - load;
-    if (room <= 0 || occupied[guest] >= slots) continue;
+    if (room <= 0 || occupied[guest] >= slots || (!peers.empty() && !peers[owner][guest])) continue;
     const double charge = nodes[owner] == nodes[guest] ? 1.0 : multiplier;
     const double outgoing = std::max(max_sent, sent[owner] + charge);
     const double incoming = std::max(max_received, received[guest] + charge);
-    const auto transfer = TransferCost(outgoing, incoming, phases);
+    const auto transfer = TransferCost(outgoing, incoming, phases) + matrix_copy * charge;
     if (selected.guest >= 0 && std::min(room, (loads[owner] - load) / 2) - transfer < std::get<0>(best)) continue;
     for (int e = owner * home; e < (owner + 1) * home; ++e) {
       const auto end = remaining[e];
       if (end == 0 || guests[guest][e]) continue;
-      const auto start = std::max<int64_t>(0, end - std::min(excess, room));
+      const auto start = AlignedTailCut(end, excess, room, quantum);
       const auto moved = end - start;
-      if (moved <= 0) continue;
+      if (moved < minimum_rows) continue;
       const auto relief = loads[owner] - std::max(loads[owner] - moved, load + moved);
       Key key(relief - transfer, -charge, std::min(moved, counts[guest][e]), start == 0, -load, -guest, -e);
       if (selected.guest < 0 || key > best) {
@@ -66,8 +73,9 @@ inline PrefixMove FindBestPrefixMove(
 // repair use the same score and materializer in receive.py for all execution paths.
 inline std::vector<PrefixMove> SearchPrefixes(
     std::vector<int64_t> remaining, std::vector<int64_t> loads, const std::vector<int64_t>& nodes,
-    const std::vector<std::vector<int64_t>>& counts, int slots, int64_t target,
-    double multiplier, const PhasePrices& phases) {
+    const std::vector<std::vector<int64_t>>& counts, int slots, int quantum, int64_t target,
+    double multiplier, const PhasePrices& phases, int minimum_rows, double matrix_copy,
+    const std::vector<std::vector<bool>>& peers) {
   const int ranks = loads.size();
   const int home = remaining.size() / ranks;
   std::vector<int> occupied(ranks);
@@ -82,8 +90,9 @@ inline std::vector<PrefixMove> SearchPrefixes(
   while (!donors.empty()) {
     const int owner = -donors.top().second;
     donors.pop();
-    auto selected = FindBestPrefixMove(owner, home, slots, target, multiplier, phases, remaining, loads,
-                                       nodes, counts, occupied, guests, sent, received, max_sent, max_received);
+    auto selected = FindBestPrefixMove(owner, home, slots, quantum, target, multiplier, phases, minimum_rows,
+                                       matrix_copy, remaining, loads, nodes, counts, peers, occupied, guests,
+                                       sent, received, max_sent, max_received);
     if (selected.guest < 0) continue;
     const auto moved = selected.last - selected.first;
     const auto guest = selected.guest;

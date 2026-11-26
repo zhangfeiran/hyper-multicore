@@ -22,7 +22,7 @@ import numpy as np
 
 from .api import BasePlanner, ExpertPlacement, PlacementRequest
 from .plan import ExpertExecutionPlan, ExpertReplicaConfig
-from .receive import ReplicaCost, bf16_cost, receive_limit, select_replica_plan
+from .receive import ReplicaCost, receive_limit, replica_cost, select_replica_plan
 
 
 class HotReplicaPlanner(BasePlanner):
@@ -95,18 +95,20 @@ class HotReplicaPlanner(BasePlanner):
 
     def _search(
         self, counts: np.ndarray, config: ExpertReplicaConfig, nodes: tuple[int, ...],
-        prices: ReplicaCost, limit: int | None,
+        prices: ReplicaCost, limit: int | None, *, peer_edges: tuple = (),
     ) -> ExpertExecutionPlan | None:
         """Search one admitted route with this planner's topology and cost policy."""
         return select_replica_plan(counts, config, nodes=nodes, prices=prices, limit=limit,
-                                   cross_node_cost=self.cross_node_cost)
+                                   cross_node_cost=self.cross_node_cost, peer_edges=peer_edges)
 
     def _policy(self, hidden_size, intermediate_size, cube_cores, training, transport_engine,
-                peak, total, ranks):
+                peak, total, ranks, *, architecture=2201, precision="bf16", rank_nodes=()):
         """Use one cost, capacity and home-admission rule for both planner callers."""
-        prices = bf16_cost(
-            hidden_size, intermediate_size, cube_cores, training, transport_engine=transport_engine,
-            search_single_slot=self.receive_capacity_percent == "auto",
+        defaults = self.replica_slots_per_rank is None and self.cross_node_cost is None
+        prices = replica_cost(
+            architecture, precision, transport_engine, training, self.receive_capacity_percent == "auto",
+            hidden_size, intermediate_size, cube_cores, peak,
+            rank_nodes=rank_nodes if defaults else (),
         )
         limit = receive_limit(self.receive_capacity_percent, total, ranks)
         return prices, limit, prices.keep_home(peak, total, ranks, limit=limit)
@@ -132,6 +134,7 @@ class HotReplicaPlanner(BasePlanner):
         prices, limit, keep_home = self._policy(
             request.hidden_size, request.intermediate_size, request.cube_cores, request.training,
             request.transport_engine, peak, total, ranks,
+            architecture=request.architecture, rank_nodes=request.rank_nodes,
         )
         if keep_home:
             return None
