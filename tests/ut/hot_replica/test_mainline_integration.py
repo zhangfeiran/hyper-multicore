@@ -327,3 +327,39 @@ def test_a3_deferred_vote_is_independent_of_route_and_guest_flags(monkeypatch, c
         assert replay.agree_replay(restored, hidden, ids, probs, counts, spec, mask)
         assert restored.allow_guest_restore and not restored.allow_activation
         assert restored.replay_count_fence is None
+
+
+def test_push_geometry_history_reuses_exact_counts_across_layers(monkeypatch):
+    """Reuse by count content while separating receive budgets and indexed lowering."""
+    monkeypatch.setenv("HMC_A3_PUSH_GEOMETRY_HISTORY", "1")
+    monkeypatch.setattr(placement_module, "_PUSH_GEOMETRY_CACHE_ENTRIES", 2)
+    monkeypatch.setattr(placement_module, "_PUSH_GEOMETRY_CACHE_BYTES", 128)
+    spec = SimpleNamespace(num_experts=4, ep_size=2, local_experts=2, top_k=1,
+                           batch_experts=False, dispatch_mode="push", architecture=2201)
+    placement = placement_module.BoundedPlacement(spec)
+    planner = HotReplicaPlanner()
+    hidden = torch.empty(2, 1)
+    ids = torch.empty(2, 1, dtype=torch.int32)
+    first = torch.tensor([[2, 0, 0, 0], [2, 0, 0, 0]], dtype=torch.int32)
+    second = torch.tensor([[0, 2, 0, 0], [0, 2, 0, 0]], dtype=torch.int32)
+    geometries = [Mock(**{"storage_bytes.return_value": 32}) for _ in range(5)]
+
+    def select(counts, *, limit=4, indexed=True):
+        return placement.select(hidden, ids, counts, [2, 2], None, placement_module.ReplicaCost(),
+                                planner=planner, limit=limit, indexed=indexed)
+
+    with (
+        patch.object(planner, "_search", return_value=object()) as build,
+        patch.object(placement_module, "render_geometry", side_effect=geometries) as render,
+    ):
+        assert select(first) is geometries[0].lower.return_value
+        assert select(second) is geometries[1].lower.return_value
+        assert select(first.clone()) is geometries[0].lower.return_value
+        assert select(first, indexed=False) is geometries[2].lower.return_value
+        assert select(first, limit=8) is geometries[3].lower.return_value
+        assert select(second) is geometries[4].lower.return_value
+    assert build.call_count == 5
+    assert [call.kwargs["indexed"] for call in render.call_args_list] == [True, True, False, True, True]
+    assert placement._history_bytes == 128
+    placement.clear()
+    assert not placement._push_history and placement._history_bytes == 0

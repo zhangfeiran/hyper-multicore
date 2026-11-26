@@ -16,7 +16,9 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass, replace
+import os
 from hashlib import sha256
 import weakref
 from typing import Any, TYPE_CHECKING
@@ -43,6 +45,9 @@ from ..planner.plan import ExpertExecutionPlan, ExpertReplicaConfig
 from ..planner.receive import ReplicaCost, receive_limit
 from .bank import ExpertWeightBinding, ReplicaExecutionMode, SharedExpertPool
 from .pipeline import ReplicaPipeline, fused_replica_slots, supports_bounded_placement, supports_pipeline
+
+_PUSH_GEOMETRY_CACHE_ENTRIES = 16
+_PUSH_GEOMETRY_CACHE_BYTES = 8 * 1024 * 1024
 
 if TYPE_CHECKING:
     from hyper_multicore.modules.mega_moe.route import _RouteSummary
@@ -78,6 +83,14 @@ class _Geometry:
     metadata: RouteMetadata | None
     owner_rows: tuple[int, ...]
     published_slots: int
+
+    def storage_bytes(self) -> int:
+        """Count resident device tables, including the shared metadata buffer."""
+        size = sum(tensor.numel() * tensor.element_size() for tensor in (self.sorted_ids, self.counts, self.copies))
+        if self.metadata is not None:
+            # The row and element descriptors share one packed allocation.
+            size += self.metadata.group_list.untyped_storage().nbytes()
+        return size
 
     def lower(self, hidden: torch.Tensor, ids: torch.Tensor, inverse: torch.Tensor | None,
               *, indexed: bool = False) -> _LoweredPlacement:
@@ -130,7 +143,7 @@ def render_geometry(
 
 
 class BoundedPlacement:
-    """Cache the last immutable geometry for one execution resource."""
+    """Cache immutable routing geometry within one execution resource."""
 
     def __init__(self, spec: MegaMoeSpec, *, replica_slots_per_rank: int | None = None,
                  nodes: tuple[int, ...] = ()) -> None:
@@ -140,10 +153,17 @@ class BoundedPlacement:
         self.config = ExpertReplicaConfig(spec.num_experts, spec.ep_size, slots)
         self.nodes = nodes
         self.snapshot = self.key = self.geometry = None
+        history = (spec.architecture == 2201 and spec.dispatch_mode == "push"
+                   and os.environ.get("HMC_A3_PUSH_GEOMETRY_HISTORY") == "1")
+        self._push_history = OrderedDict() if history else None
+        self._history_bytes = 0
 
     def clear(self) -> None:
         """Release cached device tensors owned by the last rendered geometry."""
         self.key = self.snapshot = self.geometry = None
+        if self._push_history is not None:
+            self._push_history.clear()
+        self._history_bytes = 0
 
     def select(
         self, hidden: torch.Tensor, ids: torch.Tensor, counts: torch.Tensor, source_rows: list[int],
@@ -162,12 +182,33 @@ class BoundedPlacement:
         stream = torch.npu.current_stream(hidden.device) if hidden.device.type == "npu" else None
         key = (prices, hidden.device, stream, torch.is_inference_mode_enabled(), limit, indexed)
         if self.key != key or not np.array_equal(self.snapshot, wire):
-            plan = planner._search(wire, self.config, self.nodes, prices, limit)  # pylint: disable=protected-access
-            geometry = None if plan is None else render_geometry(
-                plan, spec, hidden.device, max(source_rows) // spec.top_k, prepare_metadata=not spec.batch_experts, indexed=indexed,
-            )
+            history = self._push_history
+            history_key = (key, wire.tobytes()) if history is not None else None
+            cached = history.get(history_key) if history is not None else None
+            if cached is not None:
+                geometry, _ = cached
+                history.move_to_end(history_key)
+            else:
+                plan = planner._search(wire, self.config, self.nodes, prices, limit)  # pylint: disable=protected-access
+                geometry = None if plan is None else render_geometry(
+                    plan, spec, hidden.device, max(source_rows) // spec.top_k, prepare_metadata=not spec.batch_experts, indexed=indexed,
+                )
+                if history is not None:
+                    self._remember_push_geometry(history_key, geometry)
             self.key, self.snapshot, self.geometry = key, wire.copy(), geometry
         return None if self.geometry is None else self.geometry.lower(hidden, ids, inverse, indexed=indexed)
+
+    def _remember_push_geometry(self, key, geometry):
+        """Keep exact counts and reusable tensors across interleaved layers."""
+        size = len(key[1]) + (0 if geometry is None else geometry.storage_bytes())
+        if size > _PUSH_GEOMETRY_CACHE_BYTES:
+            return
+        history = self._push_history
+        while len(history) >= _PUSH_GEOMETRY_CACHE_ENTRIES or self._history_bytes + size > _PUSH_GEOMETRY_CACHE_BYTES:
+            _, (_, evicted) = history.popitem(last=False)
+            self._history_bytes -= evicted
+        history[key] = geometry, size
+        self._history_bytes += size
 
 
 _SHARED_BANKS = weakref.WeakKeyDictionary()
