@@ -52,6 +52,14 @@ Git checkout 和源码包随附构建所需的全部第三方 Git 源码。目�
 
 ## 安装与验证
 
+### 安装 post8 A3 离线包
+
+`106B-2.7.1.post8` 的离线包适用于 Linux aarch64、CPython 3.11 和 `ascend910_93`。
+包内提供 HyperMulticore wheel、Torch 2.7.1+cpu、TorchNPU 2.7.1.post8、锁定的 Python 依赖及可重编的源码包。
+目标机需准备 CANN 9.1.0、兼容驱动和 glibc 2.34 或更新版本。
+下载归档后，按包内 `README.md` 完成 SHA256 校验和离线安装。
+[下载 post8 A3 离线包](https://github.com/zhangfeiran/hyper-multicore/releases/tag/106B-2.7.1.post8-offline-a3-9ffc4d30)
+
 ### 安装已有 wheel
 
 先激活目标运行环境，准备 Linux、匹配 wheel 的 Python ABI/CPU 架构、Torch/TorchNpu，以及兼容的 CANN/驱动。
