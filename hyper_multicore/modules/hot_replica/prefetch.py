@@ -68,13 +68,29 @@ def _gather_to_host(payload, spec, control):
     return PendingWire(payload, gathered, work, host, ready)
 
 
+def start_replay_vote(record, hidden, ids, probs, counts, resources, mask):
+    """Stage the existing vote and preserve the checkpoint mode's replay contract."""
+    from .checkpoint import local_replay_vote, resolve_replay_vote
+
+    flag = local_replay_vote(record, hidden, ids, probs, counts, resources.spec, mask)
+    control = _control_stream(resources, hidden.device)
+    with torch.npu.stream(control):
+        flag.record_stream(control)
+        pending = _gather_to_host(flag, resources.spec, control)
+
+    def finish():
+        pending.ready.synchronize()
+        return resolve_replay_vote(record, pending.host.flatten().tolist())
+
+    return finish
+
+
 def start_wire(hidden, ids, probs, counts, resources, mask):
     """Queue the histogram, EP gather and pinned D2H behind the router's producer."""
     spec = resources.spec
     control = _control_stream(resources, hidden.device)
     with torch.npu.stream(control), torch.inference_mode(False), torch.no_grad():
-        _validate_topk_inputs(hidden, ids, probs)
-        flat = ids.reshape(-1)
+        flat = _validate_topk_inputs(hidden, ids, probs)
         mask = _route_input_mask(counts, spec, flat.device, mask)
         ids.record_stream(control)
         if counts is not None and not mask & _INVALID_COUNTS_MASK:
