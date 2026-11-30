@@ -99,7 +99,7 @@ class ReplicaPipeline:
         self.storage = None
         self.epoch = 0
         self.resident = None
-        self.streams = []
+        self.streams = {}
 
     @property
     def signal_words(self):
@@ -212,24 +212,19 @@ class ReplicaPipeline:
                         ready[matrix, slot, :1].fill_(self.epoch)
                     continue
                 if peer not in copies:
-                    # The NPU stream pool reuses physical streams. Keep a bank's
-                    # transfer streams bounded by its local expert count.
-                    lane = len(copies) % pool.local_experts
-                    if lane == len(self.streams):
-                        self.streams.append(torch.npu.Stream(device=pool.device))
-                    copies[peer] = self.streams[lane]
-                    if len(copies) <= pool.local_experts:
-                        copies[peer].wait_event(credit_ready)
-                copy_stream = copies[peer]
-                with torch.npu.stream(copy_stream):
-                    value.record_stream(copy_stream)
+                    if peer not in self.streams:
+                        self.streams[peer] = torch.npu.Stream(device=pool.device)
+                    copies[peer] = self.streams[peer]
+                    copies[peer].wait_event(credit_ready)
+                with torch.npu.stream(copies[peer]):
+                    value.record_stream(copies[peer])
                     for matrix in order:
                         source = weights[matrix][owner]
-                        source.record_stream(copy_stream)
+                        source.record_stream(copies[peer])
                         _put_sdma(bank[matrix][slot], source, peer)
                         _put_sdma(ready[matrix, slot, :1], value, peer)
         finally:
-            binding.transfers = tuple(self.streams[:min(len(copies), pool.local_experts)])
+            binding.transfers = tuple(copies.values())
         if backward:
             remote = sum(peer != pool.rank for peer, _, _ in owned)
             weight_bytes = sum(weight.numel() // weight.shape[0] * weight.element_size() for weight in weights)
