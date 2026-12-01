@@ -372,7 +372,8 @@ class TestMegaMoeFunction(unittest.TestCase):
         )
         restored = torch.zeros(1, 4)
         loader = SimpleNamespace(npu_moe_token_unpermute=Mock(return_value=restored))
-        with patch.object(function_module, "load_torch_npu", return_value=loader):
+        with (patch.object(function_module, "load_torch_npu", return_value=loader),
+              patch.object(function_module, "_can_recompute_activation", return_value=True)):
             result = function_module._save_forward_state(
                 ctx, plan, workspace, execution, (activation, activation), metadata, (mapping,), probs,
             )
@@ -395,6 +396,67 @@ class TestMegaMoeFunction(unittest.TestCase):
             self.assertEqual(recompute.call_count, 2)
             self.assertEqual(stage.call_count, 1)
             self.assertEqual(stage.call_args.args[0].data_ptr(), combine.data_ptr())
+            self.assertNotEqual(stage.call_args.args[4].data_ptr(), combine.data_ptr())
+
+    def test_first_forward_uses_the_leased_combine_without_overwriting_down_projection(self) -> None:
+        spec = SimpleNamespace(dispatch_mode="push", apply_probs_before_fc2=False, hidden_size=4, intermediate_size=3)
+        plan = SimpleNamespace(spec=spec, gmm1_recompute_config=None, gmm2_recompute_config=None)
+        ctx = Mock(has_unpermute=True, source_rows=2, weight_binding=None)
+        workspace = Mock()
+        dispatch = torch.arange(8.).reshape(2, 4)
+        combine = torch.full_like(dispatch, 2)
+        down = torch.full_like(dispatch, 3)
+        mapping = torch.tensor([0, 1], dtype=torch.int32)
+        offsets = torch.zeros(2, dtype=torch.int64)
+        metadata = function_module.RouteMetadata(
+            offsets, offsets, offsets, offsets, offsets, offsets, torch.tensor([0, 2]), 2,
+        )
+        mids = function_module._ForwardIntermediates(torch.empty(2, 6), torch.empty(2, 3), down)
+        execution = function_module._ForwardExecution(dispatch, None, combine, None, None, mids)
+        unpermute = Mock(return_value=torch.zeros(1, 4))
+        with patch.object(function_module, "load_torch_npu", return_value=SimpleNamespace(
+                npu_moe_token_unpermute=unpermute)):
+            result = function_module._save_forward_state(
+                ctx, plan, workspace, execution, (None, None), metadata, (mapping,), torch.ones(1, 2),
+                skip_first_save=True,
+            )
+        self.assertIs(result, unpermute.return_value)
+        self.assertEqual(unpermute.call_args.args[0].data_ptr(), combine.data_ptr())
+        torch.testing.assert_close(down, torch.full_like(down, 3))
+
+    def test_first_forward_borrows_only_disjoint_receive_rows(self) -> None:
+        spec = SimpleNamespace(intermediate_size=16, hidden_size=32)
+        dispatch = torch.empty(384, 32)
+        first = function_module._allocate_forward_intermediates(
+            spec, 128, dispatch, dispatch, skip_first_save=True,
+        )
+        overlapping = function_module._allocate_forward_intermediates(
+            spec, 200, dispatch, dispatch, skip_first_save=True,
+        )
+        ordinary = function_module._allocate_forward_intermediates(spec, 128, dispatch, dispatch)
+        self.assertEqual(first.down_proj.data_ptr(), dispatch[256:].data_ptr())
+        self.assertNotEqual(overlapping.down_proj.untyped_storage().data_ptr(), dispatch.data_ptr())
+        self.assertNotEqual(ordinary.down_proj.untyped_storage().data_ptr(), dispatch.data_ptr())
+        self.assertNotEqual(first.activation.untyped_storage().data_ptr(), dispatch.data_ptr())
+
+    def test_single_backward_checkpoint_without_opt_in_uses_torch_default(self) -> None:
+        x = torch.tensor(3.0, requires_grad=True)
+        with patch.dict("os.environ", {"HMC_A3_SKIP_FIRST_F_SAVE": "0"}), patch.object(
+                function_module, "_checkpoint_pack_signatures", side_effect=AssertionError):
+            y = function_module.checkpoint_with_single_backward(lambda value: value.square(),
+                                                               x, use_reentrant=False)
+            self.assertEqual(torch.autograd.grad(y, x)[0].item(), 6.0)
+
+    def test_single_backward_preserves_checkpoint_debug(self) -> None:
+        from torch.utils.checkpoint import set_checkpoint_debug_enabled
+
+        for debug, global_debug in ((True, None), (False, True)):
+            with self.subTest(debug=debug, global_debug=global_debug), set_checkpoint_debug_enabled(global_debug), \
+                    patch.dict("os.environ", {"HMC_A3_SKIP_FIRST_F_SAVE": "1"}), \
+                    patch.object(function_module, "_checkpoint_pack_signatures", side_effect=AssertionError):
+                x = torch.tensor(3.0, requires_grad=True)
+                y = function_module.checkpoint_with_single_backward(torch.square, x, use_reentrant=False, debug=debug)
+                self.assertEqual(torch.autograd.grad(y, x)[0].item(), 6.0)
 
     def test_gmm1_recompute_reads_owned_dispatch(self) -> None:
         """Drop the projection, then recover it after later forwards reuse the workspace."""
@@ -553,6 +615,86 @@ class TestMegaMoeFunction(unittest.TestCase):
         self.assertEqual(backward_capacities, list(reversed(capacities)))
         self.assertEqual(workspace.claim.call_count, 12 if replay else 8)
         self.assertEqual(workspace.release.call_count, 12 if replay else 8)
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_backward_reuses_saved_up_proj_when_not_retaining_graph(self) -> None:
+        """In-place swiglu_grad reuses saved up_proj only when retain_graph and dump are inactive."""
+        spec = SimpleNamespace(intermediate_size=4)
+        ctx = SimpleNamespace(plan=SimpleNamespace(spec=spec), activation_reservation=None)
+        up = torch.empty((6, 8), dtype=torch.bfloat16)
+        saved = SimpleNamespace(dispatch=torch.empty((6, 4), dtype=torch.bfloat16), up_proj=up)
+        grad = torch.empty((6, 4), dtype=torch.bfloat16)
+        with (
+            patch.object(torch._C._autograd, "_get_current_graph_task_keep_graph", return_value=False),
+            patch.object(function_module, "is_tensor_dump_active", return_value=False),
+        ):
+            self.assertTrue(function_module._can_reuse_saved_up_proj(ctx, saved, grad))
+        with (
+            patch.object(torch._C._autograd, "_get_current_graph_task_keep_graph", return_value=True),
+            patch.object(function_module, "is_tensor_dump_active", return_value=False),
+        ):
+            self.assertFalse(function_module._can_reuse_saved_up_proj(ctx, saved, grad))
+        with (
+            patch.object(torch._C._autograd, "_get_current_graph_task_keep_graph", return_value=False),
+            patch.object(function_module, "is_tensor_dump_active", return_value=True),
+        ):
+            self.assertFalse(function_module._can_reuse_saved_up_proj(ctx, saved, grad))
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_push_integrated_unpermute_writes_grad_into_routed_buffer(self) -> None:
+        """Push with integrated unpermute writes backward source directly into SHMEM routed_buffer."""
+        buffer = torch.zeros((16, 4), dtype=torch.bfloat16)
+        workspace = SimpleNamespace(routed_buffer=buffer)
+        spec = SimpleNamespace(apply_probs_before_fc2=False, dispatch_mode="push", hidden_size=4)
+        ctx = SimpleNamespace(
+            plan=SimpleNamespace(spec=spec), workspace=workspace, source_rows=6,
+            has_unpermute=True, needs_input_grad=(False,) * 7 + (True,), topk_dtype=torch.float32,
+        )
+        grad_out = torch.ones((3, 4), dtype=torch.bfloat16)
+        mapping = torch.arange(6, dtype=torch.int32)
+        expert_out = torch.ones((6, 4), dtype=torch.bfloat16)
+        probs = torch.full((3, 2), 0.5, dtype=torch.float32)
+        with patch.object(function_module.multicore_ops, "mega_moe_unpermute_grad_out") as unpermute:
+            source, grad_probs = function_module._stage_backward_source(ctx, grad_out, (mapping, expert_out, probs))
+        unpermute.assert_called_once()
+        self.assertEqual(source.data_ptr(), buffer.data_ptr())
+        self.assertEqual(tuple(source.shape), (6, 4))
+        self.assertIs(unpermute.call_args.args[4], source)
+        self.assertEqual(tuple(grad_probs.shape), (3, 2))
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_capacity_bucketing_and_activation_recompute_predicates(self) -> None:
+        """Bucket only large NPU capacities and skip saving activation only for plain NPU SwiGLU."""
+        npu_device = SimpleNamespace(type="npu")
+        cpu_device = SimpleNamespace(type="cpu")
+        self.assertEqual(function_module._bucket_capacity_rows(50175, npu_device), 57344)
+        self.assertEqual(function_module._bucket_capacity_rows(58983, npu_device, cap=59008), 59008)
+        self.assertEqual(function_module._bucket_capacity_rows(20000, npu_device), 20480)
+        self.assertEqual(function_module._bucket_capacity_rows(5000, npu_device), 6144)
+        self.assertEqual(function_module._bucket_capacity_rows(512, npu_device), 512)
+        self.assertEqual(function_module._bucket_capacity_rows(50175, cpu_device), 50175)
+        plain = SimpleNamespace(apply_probs_before_fc2=False, activation_parameters=SimpleNamespace(clamp_limit=None))
+        clamped = SimpleNamespace(apply_probs_before_fc2=False, activation_parameters=SimpleNamespace(clamp_limit=7.0))
+        pre_fc2 = SimpleNamespace(apply_probs_before_fc2=True, activation_parameters=SimpleNamespace(clamp_limit=None))
+        with patch.object(function_module, "is_tensor_dump_active", return_value=False):
+            self.assertTrue(function_module._can_recompute_activation(plain, npu_device))
+            self.assertFalse(function_module._can_recompute_activation(plain, cpu_device))
+            self.assertFalse(function_module._can_recompute_activation(clamped, npu_device))
+            self.assertFalse(function_module._can_recompute_activation(pre_fc2, npu_device))
+        base = torch.ones((8, 4), dtype=torch.bfloat16)
+        sliced = base[:5]
+        seen_shapes = []
+        fake_npu = SimpleNamespace(
+            npu_swiglu=lambda x, dim=-1: (seen_shapes.append(tuple(x.shape)), x[:, :2].clone())[1],
+        )
+        with patch.object(function_module, "load_torch_npu", return_value=fake_npu):
+            recomputed = function_module._recompute_activation(sliced, can_zero_tail=True)
+        self.assertEqual(seen_shapes, [(8, 4)])
+        self.assertEqual(tuple(recomputed.shape), (5, 2))
+        self.assertTrue(torch.all(base[5:] == 0))
 
 
 if __name__ == "__main__":

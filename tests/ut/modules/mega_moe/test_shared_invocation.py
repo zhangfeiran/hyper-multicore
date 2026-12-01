@@ -91,7 +91,7 @@ def test_scheduled_routes_start_before_either_workspace_is_used(monkeypatch):
     resources = SimpleNamespace(spec=spec, workspace=Mock(), placement=Mock())
     resources.placement.uses_placement_wire.return_value = True
     first, second = Mock(), Mock()
-    first.permuted = second.permuted = None
+    first.permuted = second.permuted = first.inverse = second.inverse = None
     first.payload = second.payload = torch.zeros(7)
     second.snapshot.side_effect = ValueError("bad peer weight")
     start = Mock(side_effect=[first, second])
@@ -118,31 +118,32 @@ def test_scheduled_routes_start_before_either_workspace_is_used(monkeypatch):
 
 @pytest.mark.parametrize("invalid_counts", [False, True])
 def test_staged_route_submits_shared_counts_and_propagates_invalid_input(monkeypatch, invalid_counts):
-    """A staged Push reuses the native permutation and joins EP even with bad local counts."""
+    """A staged Push computes lightweight counts/inverse without full-width permutation and joins EP."""
     from hyper_multicore.modules.hot_replica import prefetch
 
     spec = SimpleNamespace(dynamic_tokens=True, auto_tokens=True, ep_size=2, num_experts=2, top_k=1, hidden_size=2)
     resources = SimpleNamespace(spec=spec)
     hidden, ids, probs = torch.ones(2, 2), torch.zeros(2, 1, dtype=torch.int32), torch.ones(2, 1)
     counts = torch.tensor([2, 0], dtype=torch.int32)
-    permuted = hidden, ids.flatten()
-    fused = Mock(return_value=(permuted, counts))
+    inverse = ids.flatten()
+    fused = Mock(return_value=(inverse, counts))
     monkeypatch.setattr(prefetch, "_control_stream", lambda *_: object())
     monkeypatch.setattr(torch.npu, "stream", lambda _: nullcontext())
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *_: None)
     monkeypatch.setattr(prefetch, "_can_fuse_count", lambda _hidden, _spec, supplied: supplied is None)
-    monkeypatch.setattr(prefetch, "_permute_and_count", fused)
-    gather = Mock(return_value=SimpleNamespace())
+    monkeypatch.setattr(prefetch, "_count_and_inverse", fused)
+    gather = Mock(return_value=SimpleNamespace(permuted=None, inverse=None))
     monkeypatch.setattr(prefetch, "_gather_to_host", gather)
 
     pending = prefetch.start_wire(hidden, ids, probs, counts.float() if invalid_counts else None, resources, 1)
     gather.assert_called_once()
     payload = gather.call_args.args[0]
+    assert pending.permuted is None
     if invalid_counts:
         fused.assert_not_called()
-        assert pending.permuted is None
+        assert pending.inverse is None
         assert payload.tolist() == [0, 2, 1 | _INVALID_COUNTS_MASK, 0, 0]
     else:
         fused.assert_called_once_with(hidden, ids, spec)
-        assert pending.permuted is permuted
+        assert pending.inverse is inverse
         assert payload.tolist() == [0, 2, 1, 2, 0]

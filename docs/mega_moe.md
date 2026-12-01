@@ -204,6 +204,22 @@ forward 返回前保持专家权重有效。两组已展开的权重可能同时
 非重入重算要求所有 rank 保持原布局，校验失败时按原有约定报错。双卡前反向回归入口为
 `python -m pytest -q tests/torch/test_hot_replica.py::test_paired_routes`。
 
+#### A3 非重入 checkpoint 的首次前向
+
+对于 Torch 2.7.1 上的 A3 BF16 MTE Push，训练框架能保证同一张图只做一次反向时，
+可设置 `HMC_A3_SKIP_FIRST_F_SAVE=1`，并在原 checkpoint 调用处使用以下入口。
+已有 HotReplica 布局重放的调用继续传入原有的 `context_fn`。
+
+```python
+from hyper_multicore.modules.mega_moe.backends.bf16.autograd import checkpoint_with_single_backward
+
+output = checkpoint_with_single_backward(layer, hidden, use_reentrant=False)
+```
+
+此选项默认关闭。标准保存钩子只记录元数据时，首次前向省去 combine 输出克隆和
+dispatch 保存拷贝；重算负责生成反向所需的张量。调试模式、自定义保存钩子和缺少匹配
+Torch 扩展时走常规保存路径。需要多次反向的调用继续使用原有的 checkpoint 入口。
+
 #### 激活重算
 
 同时使用 `expert_placement` 和非重入激活重算时，训练框架需要接入 HotReplica 的布局重放。
