@@ -210,9 +210,23 @@ forward 返回前保持专家权重有效。两组已展开的权重可能同时
 有序 Top-K IDs、执行流和诊断模式一致，并同时省略 `tokens_per_expert` 或传入相同的计数。
 接入机制见[专家布局重放](design/mega_moe_design.md#专家布局重放)。
 
-### 旧 HotReplica 接口退役
+### Native EP 的集合通信副本（post8 实验接口）
 
-独立 Native EP 的 `HotReplica`、`plan_native()` 和旧输入预留参数 `source_token_bound` 已退役。
+`hyper_multicore.experimental.NativeHotReplica(ep_group)` 可接入 A3 BF16 的
+Native EP。调用方从当前 EP 计数交换得到按源 rank 排列的全局专家计数后，调用
+`plan(hidden, counts_by_source, local_experts=..., intermediate_size=...)`。
+结果为 `None` 时继续原 Native EP。选中副本时，把计划和已物化的原属专家
+`[E_local, 2I, H]`、`[E_local, H, I]` 权重传给 `forward`。
+
+副本权重经 EP AllToAllV 到执行 rank。反向按需重新预取权重，FP32 部分梯度经
+反向 AllToAllV 返回原属 rank，累加完成后转成参数 dtype。Token 的 dispatch 和
+combine 使用 AllToAllV，专家计算仍使用原生 GroupedMatmul 与 SwiGLU。
+EP 组内各 rank 必须以一致的顺序调用，并使用相同的 expert 参数冻结配置。
+非重入 checkpoint 应完整重算含这些 EP collectives 的层。
+
+#### 旧 HotReplica 接口
+
+旧 Native EP 的 `HotReplica`、`plan_native()` 和输入预留参数 `source_token_bound` 已退役。
 采用 MegaMoE 的调用方可把 planner 放入 `MegaMoeTuningOptions`，模型继续持有权重和优化器状态。
 执行器依据本次路由估计 workspace。`receive_capacity_percent` 控制本次接收行数，
 `HYPER_MULTICORE_SHMEM_HEAP_SIZE` 控制物理 SHMEM 字节。
