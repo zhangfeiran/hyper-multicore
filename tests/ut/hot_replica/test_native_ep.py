@@ -14,6 +14,7 @@
 # ============================================================================
 """Native EP collective ordering and sparse-traffic regression tests."""
 
+import sys
 from types import SimpleNamespace
 
 import torch
@@ -66,3 +67,32 @@ def test_token_all_to_all_backward_reverses_peer_splits(monkeypatch):
     group = SimpleNamespace()
     native_ep._TokenExchange.apply(rows, (0, 3), (1, 2), group).sum().backward()
     assert calls == [((0, 3), (1, 2), group), ((1, 2), (0, 3), group)]
+
+
+def test_weight_gradient_keeps_fp32_grouped_partials_through_return(monkeypatch):
+    rows = torch.tensor([[2, 4], [1, 3], [5, 2]], dtype=torch.bfloat16)
+    dy = torch.tensor([[1, 3], [2, 1], [0, 4]], dtype=torch.bfloat16)
+    weight = torch.empty((2, 2, 2), dtype=rows.dtype)
+
+    def grouped(output, x, value, boundaries, *, transpose_x, group_type):
+        assert x.dtype == value.dtype == torch.bfloat16
+        assert output.dtype == torch.float32 and boundaries.tolist() == [2, 2, 3]
+        assert transpose_x and group_type == 2
+        output[0].add_(x[:2].float().T @ value[:2].float())
+        output[2].add_(x[2:].float().T @ value[2:].float())
+
+    def return_grad(home, guest):
+        assert home.dtype == guest.dtype == torch.float32
+        assert torch.count_nonzero(home[1]).item() == 0
+        home[0].add_(guest[0])
+        return home
+
+    fake_npu = SimpleNamespace(npu_grouped_matmul_add_=grouped)
+    monkeypatch.setitem(sys.modules, "torch_npu", fake_npu)
+    exchange = SimpleNamespace(receive=(1,), return_grad=return_grad)
+
+    result = native_ep._weight_grad(rows, dy, (2, 0, 1), weight, exchange)
+    expected = (rows.float().T @ dy.float()).to(rows.dtype)
+    assert result.dtype == weight.dtype
+    assert torch.equal(result[0], expected)
+    assert torch.count_nonzero(result[1]).item() == 0

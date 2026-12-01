@@ -115,14 +115,16 @@ def _grouped(inputs, home, guest, counts, home_rows, *, transpose=False):
 
 
 def _weight_grad(rows, dy, counts, weight, exchange):
-    home = torch.zeros_like(weight, dtype=torch.float32, memory_format=torch.contiguous_format)
-    guest = home.new_empty((sum(exchange.receive), *home.shape[1:]))
-    offset = 0
-    for i, count in enumerate(counts):
-        if count:
-            target = home[i] if i < home.size(0) else guest[i - home.size(0)]
-            torch.mm(rows[offset:offset + count].float().T, dy[offset:offset + count].float(), out=target)
-        offset += count
+    # Keep the BF16 operands and accumulate every expert's partial directly in FP32.
+    partials = torch.zeros((len(counts), *weight.shape[1:]), dtype=torch.float32, device=rows.device)
+    if rows.numel():
+        import torch_npu
+
+        boundaries = torch.tensor(counts, dtype=torch.int64, device=rows.device).cumsum(0)
+        torch_npu.npu_grouped_matmul_add_(
+            partials, rows.contiguous(), dy.contiguous(), boundaries, transpose_x=True, group_type=2,
+        )
+    home, guest = partials.split((weight.size(0), sum(exchange.receive)))
     return exchange.return_grad(home, guest).to(weight.dtype)
 
 
