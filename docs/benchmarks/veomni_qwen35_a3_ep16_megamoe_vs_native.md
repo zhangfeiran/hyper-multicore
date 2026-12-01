@@ -1,16 +1,17 @@
-# Qwen3.5-35B-A3B 单机 MegaMoE 与 Native 性能报告（Hyper FSDP＋Hyper Muon std）
+# Qwen3.5-35B-A3B 单机 MegaMoE 与 Native 性能报告（A3 EP16）
 
-实验日期 2026-11-25，运行编号 `20261125-110012-0f7ce4`。
+实验日期 2026-11-25。首轮 Torch FSDP2＋AdamW 的运行编号为 `20261125-102500-22e0b7`，第二轮 Hyper FSDP＋Hyper Muon std 的运行编号为 `20261125-110012-0f7ce4`。
 
 ## 1. 核心结论
 
-- **MegaMoE B0** 为 **5.575 秒/步**。相对 Native 的 6.471 秒/步，步时下降 13.84%，吞吐提升 16.07%。
-- **MegaMoE HotReplica** 为 **4.559 秒/步**。相对 Native 步时下降 29.55%，相对 B0 再降 18.23%。正式窗口实际采用副本 2,240/2,240 次。
-- 整卡 HBM 采样峰值依次为 **39.92 / 41.71 / 40.61 GiB**。三组各完成 50 步，2,400 条 rank-step 与 48 份 rank 终态齐全，退出后 16 卡空闲且设备锁释放。
+- 第二轮 **MegaMoE B0** 为 **5.575 秒/步**。相对 Native 的 6.471 秒/步，步时下降 13.84%，吞吐提升 16.07%。
+- 第二轮 **MegaMoE HotReplica** 为 **4.559 秒/步**。相对 Native 步时下降 29.55%，相对 B0 再降 18.23%。正式窗口实际采用副本 2,240/2,240 次。
+- 首轮 Torch FSDP2＋AdamW 的 Native、B0、HotReplica 实测为 **6.434 / 5.707 / 4.662 秒/步**。B0 和 HotReplica 相对同轮 Native 的吞吐分别提升 **12.74% / 38.02%**。
+- 第二轮整卡 HBM 采样峰值依次为 **39.92 / 41.71 / 40.61 GiB**。两轮每组各完成 50 步，每轮 2,400 条 rank-step 与 48 份 rank 终态齐全，退出后 16 卡空闲且设备锁释放。
 
 ## 2. 性能对比
 
-### 2.1 单机 16 卡
+### 2.1 第二轮 Hyper FSDP＋Hyper Muon std
 
 完整 Qwen3.5-35B-A3B 视觉语言网络，40 个语言 MoE 层，30 层 Gated DeltaNet、10 层全注意力，E256、TopK8、H2048/I512。Ascend A3 单机，16 个 `ascend910_93` 逻辑 NPU，EP16、专家 FSDP1、Hyper FSDP shard16、SP1、GBS16、MBS1、GA1。三组统一使用 BF16、FP32 FSDP 梯度归约、Hyper Muon std、分块交叉熵、FLA-NPU Gated DeltaNet 和非重入重算，启用 checkpoint early stop。
 
@@ -36,7 +37,7 @@ Native 走 VeOmni NPU All-to-All、置换与 GroupedMatmul。两个 MegaMoE 组�
 
 ### 2.2 专家副本
 
-HotReplica 相对 B0 的吞吐提升为 22.30%，正式窗口中 28/28 步更快。实际副本按 EP 组调用计数，每层前向和重算各算一次。rank 0 的 FP32 band 梯度路径在正式窗口绑定 2,240 次。
+第二轮 HotReplica 相对 B0 的吞吐提升为 22.30%，正式窗口中 28/28 步更快。实际副本按 EP 组调用计数，每层前向和重算各算一次。rank 0 的 FP32 band 梯度路径在正式窗口绑定 2,240 次。
 
 正式窗口 B0 和 HotReplica 已提交的接收区上限分别为 415,104 和 81,920 行，对应 SHMEM heap 峰值 1.834 和 0.752 GiB。B0 扩容发生在第 1、2 步，HotReplica 扩容发生在第 1 步。两组第 23–50 步扩容均为 0。
 
@@ -47,7 +48,7 @@ HotReplica 相对 B0 的吞吐提升为 22.30%，正式窗口中 28/28 步更快
 | A3 单机 B0 实验 | 第 1 步最大峰均比约束范围 | 50 步最大峰均比约束范围 |
 | --- | ---: | ---: |
 | 首轮，Torch FSDP2＋AdamW | 约 5.04–5.05× | 约 5.05–6.31× |
-| 本轮，Hyper FSDP＋Hyper Muon std | 约 5.06–5.07× | 约 5.07–6.33× |
+| 第二轮，Hyper FSDP＋Hyper Muon std | 约 5.06–5.07× | 约 5.07–6.33× |
 
 第 1 步的最后一次扩容超过了按 1.25 倍增长的容量，因而可以用实际峰值按 128 行向上对齐的规则反推。第 2 步再次扩容，说明两轮最忙 rank 分别超过了 330,752 和 332,032 行。此后接收区固定在 413,440 和 415,104 行，为全程峰值提供上界。[容量记录与精确区间](assets/qwen35-a3-ep16/b0-route-skew.json)
 
@@ -55,25 +56,65 @@ HotReplica 相对 B0 的吞吐提升为 22.30%，正式窗口中 28/28 步更快
 
 ### 2.3 统计口径
 
-每个方案运行一次，共 50 步。步时从训练步前 NPU 同步完成计到步后同步完成，包含取数、前向、反向和优化器更新。每步取 16 rank 中的最大值，再统计第 23–50 步。折算吞吐时每步计 16 × 8,192 个模型输入 token。吞吐提升为基线步时除以候选步时减一。仅 rank 0 采集 Level0 CPU/NPU 时间线，第 17–19 步预热，第 20–21 步采集，使用离线导出。正式计时从第 23 步开始。
+每轮每个方案运行一次，共 50 步。步时从训练步前 NPU 同步完成计到步后同步完成，包含取数、前向、反向和优化器更新。每步取 16 rank 中的最大值，再统计第 23–50 步。折算吞吐时每步计 16 × 8,192 个模型输入 token。吞吐提升为同轮 Native 步时除以候选步时减一。首轮关闭 profiler。第二轮仅 rank 0 采集 Level0 CPU/NPU 时间线，第 17–19 步预热，第 20–21 步采集，使用离线导出。
 
-各 rank 在训练步末记录 Torch allocated/reserved 的累计峰值，表中取跨 rank 最大值。整卡 HBM 取训练进程存续期间 npu-smi 采样最大值，每轮查询后间隔 2 秒。表中三个整卡峰值均在正式计时窗口采到。SHMEM 列为实际 heap 预算。估算 MFU 使用 VeOmni 的 Qwen3.5 文本和视觉 FLOPs 公式及 Ascend 910_93 每逻辑 NPU 354 TFLOPS 的分母。
+各 rank 在训练步末记录 Torch allocated/reserved 的累计峰值，表中取跨 rank 最大值。整卡 HBM 取训练进程存续期间 npu-smi 采样最大值，每轮查询后间隔 2 秒。第二轮三个整卡峰值均在正式窗口采到。SHMEM 列为实际 heap 预算。估算 MFU 使用 VeOmni 的 Qwen3.5 文本和视觉 FLOPs 公式及 Ascend 910_93 每逻辑 NPU 354 TFLOPS 的分母。
 
-原报告的 4.2857 秒来自 Hyper FSDP＋Hyper Muon std 单机 EP1。本轮沿用这一训练栈、模型、数据和计时窗口，三组均用 EP16。加载阶段由 rank 0 读取并广播预训练权重。 [参考报告](https://github.com/Cui-yshoho/hyper-parallel/blob/463045aaf51b5940e7dc85bd09aea3aa0782b0bd/docs/benchmarks/veomni_ablation_report.md)
+原报告的 4.2857 秒来自 Hyper FSDP＋Hyper Muon std 单机 EP1。第二轮沿用这一训练栈、模型、数据和计时窗口，三组均用 EP16。两轮加载阶段均由 rank 0 读取并广播预训练权重。 [参考报告](https://github.com/Cui-yshoho/hyper-parallel/blob/463045aaf51b5940e7dc85bd09aea3aa0782b0bd/docs/benchmarks/veomni_ablation_report.md)
+
+### 2.4 首轮 Torch FSDP2＋AdamW
+
+首轮与第二轮使用同一组 A3 设备、完整 Qwen3.5-35B-A3B、EP16、专家 FSDP1、SP1、8K、GBS16 和 MBS1。同一后端跨轮配对的 800 份逐 rank 输入指纹一致。首轮使用 Torch FSDP2 shard16、AdamW、Triton Gated DeltaNet 及完整非重入重算，关闭 checkpoint early stop。两个 MegaMoE 组使用 `hot-replica-a3@41ca7519e721ed199b5583eb795f6e76e9e11f4c` 的常规 BF16 MTE Push。两轮同时更换了训练栈、Gated DeltaNet 实现、重算设置和 MegaMoE 版本，性能提升均按各轮的 Native 基线计算。[首轮 VeOmni YAML](assets/qwen35-a3-ep16/torch-fsdp2-adamw/veomni-ep16-8k.yaml) · [首轮运行审计与制品摘要](assets/qwen35-a3-ep16/torch-fsdp2-adamw/audit-summary.json)
+
+| 方案 | 平均步时（s） | P50 / P95（s） | 输入 tokens/s | 吞吐较首轮 Native | 估算 MFU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native EP16 | 6.434 | 6.431 / 6.509 | 20,371 | — | 7.91% |
+| MegaMoE B0 | 5.707 | 5.691 / 5.795 | 22,965 | +12.74% | 8.92% |
+| MegaMoE HotReplica | 4.662 | 4.655 / 4.698 | 28,115 | +38.02% | 10.92% |
+
+| 方案 | Torch allocated / reserved（GiB） | 整卡 HBM 采样峰值（GiB） | SHMEM heap 峰值（GiB） |
+| --- | ---: | ---: | ---: |
+| Native EP16 | 41.75 / 46.68 | 52.31 | 0.000 |
+| MegaMoE B0 | 40.04 / 44.29 | 51.79 | 1.828 |
+| MegaMoE HotReplica | 38.45 / 44.25 | 50.88 | 0.752 |
+
+首轮 HotReplica 相对 B0 的步时下降 18.32%，第 23–50 步每步都更快，2,240/2,240 次调用实际采用副本。B0 和 HotReplica 的接收区分别为 413,440 和 81,920 行，正式窗口扩容均为 0。HotReplica 在该窗口的整卡 HBM 采样峰值为 50.65 GiB。[首轮逐步 CSV](assets/qwen35-a3-ep16/torch-fsdp2-adamw/steps.csv)
+
+![首轮 Torch FSDP2＋AdamW 的逐步耗时](assets/qwen35-a3-ep16/torch-fsdp2-adamw/step-time.png)
+
+![首轮 Torch FSDP2＋AdamW 的估算 MFU](assets/qwen35-a3-ep16/torch-fsdp2-adamw/estimated-mfu.png)
+
+![首轮 Torch FSDP2＋AdamW 的 Torch 和整卡峰值](assets/qwen35-a3-ep16/torch-fsdp2-adamw/peak-memory.png)
 
 ## 3. 训练数值核对
 
-每对实验的 800 份逐 rank 输入 token、标签和视觉网格指纹以及学习率一致。首步首层的原属专家权重采样和 Top-K 指纹均在 16 个 rank 一致。后续路由由各组训练的模型自行生成。下表为 rank 0 的 50 步日志差值。
+每轮内每对实验的 800 份逐 rank 输入 token、标签和视觉网格指纹以及学习率一致。首步首层的原属专家权重采样和 Top-K 指纹均在 16 个 rank 一致。后续路由由各组训练的模型自行生成。下表为各轮 rank 0 的 50 步日志差值。
 
-| 对照 | Loss 最大绝对差 | Grad norm 最大绝对差 |
-| --- | ---: | ---: |
-| Native EP16 / MegaMoE B0 | 0.00415637 | 4.80724 |
-| Native EP16 / MegaMoE HotReplica | 0.0196461 | 5.63341 |
-| MegaMoE B0 / MegaMoE HotReplica | 0.0238025 | 3.02168 |
+| 轮次 | 对照 | Loss 最大绝对差 | Grad norm 最大绝对差 |
+| --- | --- | ---: | ---: |
+| 首轮 | Native EP16 / MegaMoE B0 | 0.00183439 | 1.79748 |
+| 首轮 | Native EP16 / MegaMoE HotReplica | 0.00061622 | 0.421254 |
+| 首轮 | MegaMoE B0 / MegaMoE HotReplica | 0.00217092 | 1.76413 |
+| 第二轮 | Native EP16 / MegaMoE B0 | 0.00415637 | 4.80724 |
+| 第二轮 | Native EP16 / MegaMoE HotReplica | 0.0196461 | 5.63341 |
+| 第二轮 | MegaMoE B0 / MegaMoE HotReplica | 0.0238025 | 3.02168 |
+
+### 3.1 Loss 曲线与波动
+
+使用两轮原始逐步 CSV 的 `loss_rank0`，逐点绘制。左列共用对数纵轴展示全部 50 步，灰底标记第 23–50 步。右列放大同一窗口，首轮使用对数纵轴，第二轮使用线性纵轴。[首轮逐步数据](assets/qwen35-a3-ep16/torch-fsdp2-adamw/steps.csv) · [第二轮逐步数据](assets/qwen35-a3-ep16/steps.csv)
+
+![两轮 rank 0 的训练 loss 曲线与第 23–50 步放大图](assets/qwen35-a3-ep16/loss-curves.png)
+
+| 轮次 | Native loss 范围 | MegaMoE B0 loss 范围 | MegaMoE HotReplica loss 范围 |
+| --- | ---: | ---: | ---: |
+| 首轮，步骤 23–50 | 4.00e-7 至 7.94e-4 | 7.88e-4 至 2.58e-3 | 1.39e-6 至 4.12e-4 |
+| 第二轮，步骤 23–50 | 8.60e-4 至 1.72e-3 | 9.54e-4 至 1.86e-3 | 9.56e-4 至 1.85e-3 |
+
+首轮第 50 步，Native 和 HotReplica 的 loss 分别为 4.15e-7 和 1.78e-6，B0 为 8.03e-4。第二轮三组第 50 步的 loss 分布在 9.61e-4 至 1.01e-3 之间。
 
 ## 4. 配置、数据与日志
 
-- VeOmni `c8bed6880b0eba04218de23a57f6794ef94969b2`，HyperParallel `master@11483b9fc3f2ee42c245960b30f9327115abb7d2`，MegaMoE `hot-replica-a3-perf@b0d5c3258f72b9ece4f65d734b64cc470530e753`，CANN 9.2.0、Torch 2.12.0+cpu、torch-npu 2.12.0.post3、Transformers 5.16.1、Triton-Ascend 3.6.0.post2。[构建指纹、制品 SHA256 与终态汇总](assets/qwen35-a3-ep16/audit-summary.json)
+- 第二轮使用 VeOmni `c8bed6880b0eba04218de23a57f6794ef94969b2`，HyperParallel `master@11483b9fc3f2ee42c245960b30f9327115abb7d2`，MegaMoE `hot-replica-a3-perf@b0d5c3258f72b9ece4f65d734b64cc470530e753`，CANN 9.2.0、Torch 2.12.0+cpu、torch-npu 2.12.0.post3、Transformers 5.16.1、Triton-Ascend 3.6.0.post2。[构建指纹、制品 SHA256 与终态汇总](assets/qwen35-a3-ep16/audit-summary.json)
 - 数据为原报告的 32 个 Parquet 文件、4,096 条样本。每条包含两张图像与 20 帧视频，每 rank 处理后为 8,192 tokens。[数据 SHA256](assets/qwen35-a3-ep16/dataset.sha256) · [预训练配置与权重索引 SHA256](assets/qwen35-a3-ep16/model-config.sha256)
 - 逐步数据包含 50 步的步时、loss、grad norm、显存、副本落位次数和扩容次数。审计汇总保留各组采样统计、输入指纹比对计数与 16 卡释放记录。[逐步 CSV](assets/qwen35-a3-ep16/steps.csv) · [审计汇总](assets/qwen35-a3-ep16/audit-summary.json)
 
@@ -87,7 +128,7 @@ HotReplica 相对 B0 的吞吐提升为 22.30%，正式窗口中 28/28 步更快
 
 实验归档 `20261125-110012-0f7ce4` 保存训练入口、启动与调度记录、逐 rank 原始审计、三组完整训练日志和 `trace_view.json`。原始报告与审计的 SHA256 写入随附的审计汇总。
 
-### 4.1 Rank 0 Level0 Profiling
+### 4.1 第二轮 Rank 0 Level0 Profiling
 
 下表取第 20、21 步 rank 0 的 CANN 时间分解均值，原始 CSV 使用从 0 开始的步号 19、20。计算、未重叠通信与空闲对应 CANN 的 Computing、Communication(Not Overlapped) 和 Free。MegaMoE 的 SHMEM 通信在融合 kernel 内执行，这段时间计入 Computing。
 
@@ -99,7 +140,7 @@ HotReplica 相对 B0 的吞吐提升为 22.30%，正式窗口中 28/28 步更快
 
 ## 5. MoE 层路由专家加速比
 
-用第 20、21 步 rank 0 的 Level0 时间线，按层号对齐 40 个语言 MoE 层。每个方案的前向、重算和反向各有 80 个样本。每个阶段按 `mlp.experts` 首尾关联的 NPU 事件间隔计时，包含期间的通信和等待。完整 MoE 层还包含 Router、共享专家和外层 FSDP 的开销。[逐层 profiler CSV](assets/qwen35-a3-ep16/moe-routed-expert-spans-rank0.csv)
+用第二轮第 20、21 步 rank 0 的 Level0 时间线，按层号对齐 40 个语言 MoE 层。每个方案的前向、重算和反向各有 80 个样本。每个阶段按 `mlp.experts` 首尾关联的 NPU 事件间隔计时，包含期间的通信和等待。完整 MoE 层还包含 Router、共享专家和外层 FSDP 的开销。[逐层 profiler CSV](assets/qwen35-a3-ep16/moe-routed-expert-spans-rank0.csv)
 
 | 方案 | 前向（ms/层） | 重算（ms/层） | 反向（ms/层） | 合计（ms/层） | 相对 Native 加速比 |
 | --- | ---: | ---: | ---: | ---: | ---: |
