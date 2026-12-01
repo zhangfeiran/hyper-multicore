@@ -351,6 +351,51 @@ class TestMegaMoeFunction(unittest.TestCase):
         self.assertEqual(tuple(output.shape), (tokens * 2 if permuted else 4, 4))
         return output
 
+    def test_gmm2_saves_mapping_and_probabilities_without_the_routed_output(self) -> None:
+        """Recover the omitted expert output before staging the source gradient."""
+        spec = SimpleNamespace(dispatch_mode="push", apply_probs_before_fc2=False, hidden_size=4)
+        plan = SimpleNamespace(spec=spec, gmm1_recompute_config=None, gmm2_recompute_config=object())
+        ctx = Mock(has_unpermute=True, source_rows=2, weight_binding=None, needs_input_grad=(True,) * 9)
+        workspace = Mock()
+        dispatch = torch.arange(8.).reshape(2, 4)
+        activation = torch.empty(2, 3)
+        combine = torch.full_like(dispatch, 2)
+        mapping = torch.tensor([0, 1], dtype=torch.int32)
+        probs = torch.ones(1, 2)
+        offsets = torch.zeros(2, dtype=torch.int64)
+        metadata = function_module.RouteMetadata(
+            offsets, offsets, offsets, offsets, offsets, offsets, torch.tensor([0, 2]), 2,
+        )
+        execution = function_module._ForwardExecution(
+            dispatch, None, combine, None, None,
+            function_module._ForwardIntermediates(torch.empty(2, 6), activation, torch.empty_like(dispatch)),
+        )
+        restored = torch.zeros(1, 4)
+        loader = SimpleNamespace(npu_moe_token_unpermute=Mock(return_value=restored))
+        with patch.object(function_module, "load_torch_npu", return_value=loader):
+            result = function_module._save_forward_state(
+                ctx, plan, workspace, execution, (activation, activation), metadata, (mapping,), probs,
+            )
+        self.assertIs(result, restored)
+        saved, permutation = function_module._saved_backward_state(ctx.save_for_backward.call_args.args)
+        self.assertIs(saved.activation, activation)
+        self.assertIs(permutation[0], mapping)
+        self.assertIsNone(permutation[1])
+        self.assertIs(permutation[2], probs)
+
+        with (
+            patch.object(function_module, "_recompute_gmm2", return_value=combine) as recompute,
+            patch.object(function_module.multicore_ops, "mega_moe_unpermute_grad_out") as stage,
+        ):
+            for source_rows in (2, 0):
+                ctx.source_rows = source_rows
+                source, _ = function_module._stage_backward_source(ctx, restored, permutation, saved)
+                self.assertEqual(source.shape, (source_rows, 4))
+                recompute.assert_called_with(plan, saved, workspace)
+            self.assertEqual(recompute.call_count, 2)
+            self.assertEqual(stage.call_count, 1)
+            self.assertEqual(stage.call_args.args[0].data_ptr(), combine.data_ptr())
+
     def test_gmm1_recompute_reads_owned_dispatch(self) -> None:
         """Drop the projection, then recover it after later forwards reuse the workspace."""
         self.addCleanup(DefaultDeviceType.set_device_type, DefaultDeviceType.get_device_type())

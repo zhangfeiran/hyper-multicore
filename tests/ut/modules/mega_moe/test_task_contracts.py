@@ -21,7 +21,7 @@ from hyper_multicore.modules.mega_moe.backends.bf16.activation import build_acti
 from hyper_multicore.modules.mega_moe.backends.bf16.backward import graph as backward_graph
 from hyper_multicore.modules.mega_moe.backends.bf16.forward import graph as forward_graph
 from hyper_multicore.modules.mega_moe.backends.bf16.plan import (
-    _build_gmm1_recompute_config, _build_runtime_artifacts, _build_task_values, build_mega_moe_plan,
+    _build_projection_recompute_config, _build_runtime_artifacts, _build_task_values, build_mega_moe_plan,
 )
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 from hyper_multicore.modules.mega_moe.schedule_policy import MegaMoeSchedulePolicy, pipeline_cube_queue
@@ -48,7 +48,7 @@ class TestTaskContracts(unittest.TestCase):
                 spec = replace(self.spec(), lowering=lowering, batch_experts=batch,
                                nominal_schedule=lowering == "compact", expert_weight_layout="EOI")
                 graph, forward, _, _ = _build_runtime_artifacts(spec)
-                replay = _build_gmm1_recompute_config(spec, graph, forward)
+                replay = _build_projection_recompute_config(spec, graph, forward)
                 self.assertEqual((replay.ready_event, replay.completion_event), (0, 0))
                 self.assertEqual(tuple(replay.task_index_num[:3]), (
                     spec.num_cube_cores * (1 if batch else spec.local_experts), 0, 0))
@@ -62,6 +62,40 @@ class TestTaskContracts(unittest.TestCase):
                     self.assertEqual(task.dependent_event, EVENT_INVALID_ID)
                     if batch:
                         self.assertEqual(task.extra_value_1, GroupedMatmulTaskMode.BATCHED_READY)
+                self.assertTrue(serialize_runtime_config(replay))
+
+    def test_gmm2_recompute_preserves_combine_dependencies(self):
+        """Every output transfer still waits for its GMM2 producer and contributes to receive completion."""
+        for lowering, batch in (("dense", False), ("compact", False), ("compact", True)):
+            with self.subTest(lowering=lowering, batch=batch):
+                spec = replace(self.spec(weighted=False), lowering=lowering, batch_experts=batch,
+                               nominal_schedule=lowering == "compact", expert_weight_layout="EOI")
+                graph, forward, _, _ = _build_runtime_artifacts(spec)
+                replay = _build_projection_recompute_config(spec, graph, forward, down=True)
+                self.assertEqual(replay.ready_event, forward.ready_event)
+                self.assertEqual(replay.queue_layout, forward.queue_layout)
+                cube_count, vector_count = replay.task_index_num[:2]
+                self.assertEqual(cube_count, spec.num_cube_cores * (1 if batch else spec.local_experts))
+                self.assertEqual(vector_count, graph.get_op("combine").task_num + 1)
+                cube_tasks = [replay.all_tasks[index] for index in replay.cube_task_indices[:cube_count]]
+                for task in cube_tasks:
+                    self.assertEqual(task.task_type, TaskType.TASK_GROUPED_MATMUL)
+                    self.assertEqual(task.inputs[0].input_position, 2)
+                    self.assertEqual(task.outputs[0].input_position, 11)
+                    self.assertEqual(task.tiling_data_position, graph.get_op("down_proj").tiling_position)
+                    self.assertEqual(task.dependent_event, EVENT_INVALID_ID)
+                    if batch:
+                        self.assertEqual(task.extra_value_1, GroupedMatmulTaskMode.BATCHED_READY)
+                ready = {task.trigger_event for task in cube_tasks}
+                vector_tasks = [replay.all_tasks[index] for index in replay.vector_task_indices[:vector_count]]
+                for task in vector_tasks[:-1]:
+                    self.assertEqual(task.task_type, TaskType.TASK_SHMEM_PUT_MEM_SIGNAL)
+                    self.assertEqual(task.inputs[1].input_position, 11)
+                    self.assertEqual(task.outputs[0].input_position, 12)
+                    self.assertIn(task.dependent_event, ready)
+                    self.assertEqual(task.trigger_event, vector_tasks[-1].dependent_event)
+                self.assertEqual(vector_tasks[-1].task_type, TaskType.TASK_TERMINATE)
+                self.assertEqual(replay.all_event_num_triggers[vector_tasks[-1].dependent_event], vector_count - 1)
                 self.assertTrue(serialize_runtime_config(replay))
 
     def test_probability_effects_exist_before_diagnostics(self):

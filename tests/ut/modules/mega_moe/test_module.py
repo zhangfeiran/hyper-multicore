@@ -741,8 +741,8 @@ class TestMegaMoeExperts(unittest.TestCase):
         expected = hidden_states.reshape(128, 16) + 1
         resources = SimpleNamespace(spec=SimpleNamespace(auto_tokens=False, dynamic_tokens=False, dispatch_mode="push",
                                                          apply_probs_before_fc2=False),
-                                    plan=object(), workspace=object(), ensure_capacity=Mock(), placement=None,
-                                    plan_for_tokens=Mock())
+                                    plan=SimpleNamespace(gmm2_recompute_config=None), workspace=object(),
+                                    ensure_capacity=Mock(), placement=None, plan_for_tokens=Mock())
         route = SimpleNamespace(execution_resources=None, weight_binding=None, checkpoint_record=None,
             routed_tokens=object(), metadata=SimpleNamespace(plan_tokens=128),
             unpermute_mapping=object(), maximum_received_slots=512

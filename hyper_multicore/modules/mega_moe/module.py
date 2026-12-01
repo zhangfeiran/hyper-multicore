@@ -213,6 +213,7 @@ class MegaMoeExperts(MulticoreModule):
             raise ValueError("A dedicated replica bank requires expert_placement")
         ep_size = _resolve_ep_size(ep_group)
         placement_options = _placement_options(planner, tuning.replica_bank, precision, ep_size, num_experts)
+        projection_recompute = precision == "bf16" and tuning.dispatch_mode == "push" and planner is None
         specification = {
             "local_num_tokens": _COMMUNICATION_SPLIT,
             "hidden_size": hidden_size,
@@ -226,8 +227,11 @@ class MegaMoeExperts(MulticoreModule):
             "ep_group": ep_group,
             "dispatch_mode": tuning.dispatch_mode,
             "recompute_gmm1": (
-                precision == "bf16" and tuning.dispatch_mode == "push" and planner is None
-                and os.environ.get("HYPER_MULTICORE_MEGA_MOE_RECOMPUTE_GMM1") == "1"
+                projection_recompute and os.environ.get("HYPER_MULTICORE_MEGA_MOE_RECOMPUTE_GMM1") == "1"
+            ),
+            "recompute_gmm2": (
+                projection_recompute and not numerics.apply_probs_before_fc2
+                and os.environ.get("HYPER_MULTICORE_MEGA_MOE_RECOMPUTE_GMM2") == "1"
             ),
             "initial_capacity_factor": tuning.initial_capacity_factor,
             "capacity_growth_factor": tuning.capacity_growth_factor,
