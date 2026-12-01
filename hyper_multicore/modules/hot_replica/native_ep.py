@@ -14,6 +14,8 @@
 # ============================================================================
 """Native grouped experts with EP collective transport for expert copies."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from math import prod
 
@@ -24,6 +26,9 @@ from hyper_multicore._core_spec import get_device_core_spec
 
 from ..base_planner import PlacementRequest
 from .planner import HotReplicaPlanner, replica_slot_budget, validate_quotas
+
+
+_CHECKPOINT_GUEST_WEIGHTS = ContextVar("native_hot_replica_checkpoint_guest_weights", default=False)
 
 
 def _exchange(src, send, receive, group):
@@ -145,7 +150,10 @@ class _NativeExperts(torch.autograd.Function):
             up = rows.new_empty((0, w13.size(-1)))
             act = rows.new_empty((0, w2.size(1)))
             output = rows.clone()
-        ctx.save_for_backward(rows, w13, w2, groups, up, act)
+        # Non-reentrant checkpoint hooks discard the original forward's saved
+        # operands and supply the replay's guest weights to this exact call.
+        guests = (guest13, guest2) if _CHECKPOINT_GUEST_WEIGHTS.get() else ()
+        ctx.save_for_backward(rows, w13, w2, groups, up, act, *guests)
         ctx.counts, ctx.home_rows, ctx.exchange = counts, home_rows, exchange
         return output
 
@@ -153,20 +161,20 @@ class _NativeExperts(torch.autograd.Function):
     def backward(ctx, dy):
         import torch_npu
 
-        rows, w13, w2, groups, up, act = ctx.saved_tensors
+        rows, w13, w2, groups, up, act, *guests = ctx.saved_tensors
         counts, home_rows, exchange = ctx.counts, ctx.home_rows, ctx.exchange
         need_dx, need_dw13, need_dw2 = ctx.needs_input_grad[:3]
         dy = dy.contiguous()
         dx = dw13 = dw2 = None
         if need_dx or need_dw13:
-            guest2 = exchange.prefetch(w2)
+            guest2 = guests[1] if guests else exchange.prefetch(w2)
             if rows.size(0):
                 dact = _grouped(dy, w2, guest2, groups, home_rows, transpose=True)
                 dup = torch_npu.npu_swiglu_backward(dact, up, dim=-1)
             else:
                 dup = up.clone()
             if need_dx:
-                guest13 = exchange.prefetch(w13)
+                guest13 = guests[0] if guests else exchange.prefetch(w13)
                 dx = _grouped(dup, w13, guest13, groups, home_rows, transpose=True) if rows.size(0) else dy.clone()
             if need_dw13:
                 dw13 = _weight_grad(rows, dup, counts, w13, exchange)
@@ -220,6 +228,15 @@ class NativeHotReplica:
         if self.size <= 1:
             raise ValueError("NativeHotReplica requires at least two EP ranks")
         self.planner = planner if planner is not None else HotReplicaPlanner()
+
+    @contextmanager
+    def checkpoint_scope(self):
+        """Opt into saving guest weights in both non-reentrant checkpoint contexts."""
+        token = _CHECKPOINT_GUEST_WEIGHTS.set(True)
+        try:
+            yield
+        finally:
+            _CHECKPOINT_GUEST_WEIGHTS.reset(token)
 
     def plan(self, hidden, counts_by_source, *, local_experts, intermediate_size):
         """Select a placement from the count exchange already performed by native EP."""
