@@ -1,13 +1,14 @@
 # Qwen3.5-35B-A3B 单机 MegaMoE 与 Native 性能报告（A3 EP16）
 
-实验日期 2026-11-25。首轮 Torch FSDP2＋AdamW 的运行编号为 `20261125-102500-22e0b7`，第二轮 Hyper FSDP＋Hyper Muon std 的运行编号为 `20261125-110012-0f7ce4`。
+实验日期 2026-11-25。首轮 Torch FSDP2＋AdamW 的运行编号为 `20261125-102500-22e0b7`，第二轮 Hyper FSDP＋Hyper Muon std 的运行编号为 `20261125-110012-0f7ce4`，第三轮 Hyper FSDP＋AdamW 于 2026-12-01 运行，编号为 `20261201-151046-e31a05`。
 
 ## 1. 核心结论
 
+- 第三轮 Hyper FSDP＋AdamW 的 Native、B0、HotReplica 为 **6.491 / 5.515 / 4.596 秒/步**。较同一组物理卡上的 Torch FSDP2＋AdamW，吞吐分别变化 **-0.87% / +3.49% / +1.43%**。
 - 第二轮 **MegaMoE B0** 为 **5.575 秒/步**。相对 Native 的 6.471 秒/步，步时下降 13.84%，吞吐提升 16.07%。
 - 第二轮 **MegaMoE HotReplica** 为 **4.559 秒/步**。相对 Native 步时下降 29.55%，相对 B0 再降 18.23%。正式窗口实际采用副本 2,240/2,240 次。
 - 首轮 Torch FSDP2＋AdamW 的 Native、B0、HotReplica 实测为 **6.434 / 5.707 / 4.662 秒/步**。B0 和 HotReplica 相对同轮 Native 的吞吐分别提升 **12.74% / 38.02%**。
-- 第二轮整卡 HBM 采样峰值依次为 **39.92 / 41.71 / 40.61 GiB**。两轮每组各完成 50 步，每轮 2,400 条 rank-step 与 48 份 rank 终态齐全，退出后 16 卡空闲且设备锁释放。
+- 第二轮整卡 HBM 采样峰值依次为 **39.92 / 41.71 / 40.61 GiB**。前两轮每组各完成 50 步，每轮 2,400 条 rank-step 与 48 份 rank 终态齐全，退出后 16 卡空闲且设备锁释放。
 
 ## 2. 性能对比
 
@@ -49,18 +50,19 @@ Native 走 VeOmni NPU All-to-All、置换与 GroupedMatmul。两个 MegaMoE 组�
 | --- | ---: | ---: |
 | 首轮，Torch FSDP2＋AdamW | 约 5.04–5.05× | 约 5.05–6.31× |
 | 第二轮，Hyper FSDP＋Hyper Muon std | 约 5.06–5.07× | 约 5.07–6.33× |
+| 第三轮，Hyper FSDP＋AdamW | 约 5.04–5.05× | 约 6.31–7.89× |
 
-第 1 步的最后一次扩容超过了按 1.25 倍增长的容量，因而可以用实际峰值按 128 行向上对齐的规则反推。第 2 步再次扩容，说明两轮最忙 rank 分别超过了 330,752 和 332,032 行。此后接收区固定在 413,440 和 415,104 行，为全程峰值提供上界。[容量记录与精确区间](assets/qwen35-a3-ep16/b0-route-skew.json)
+第 1 步的最后一次扩容超过了按 1.25 倍增长的容量，因而可以用实际峰值按 128 行向上对齐的规则反推。前两轮第 2 步再次扩容，说明最忙 rank 分别超过了 330,752 和 332,032 行。此后接收区固定在 413,440 和 415,104 行，为全程峰值提供上界。[容量记录与精确区间](assets/qwen35-a3-ep16/b0-route-skew.json)
 
-两轮均关闭逐专家采样。第 23–50 步可确认的峰均比上界分别约为 6.31× 和 6.33×，逐层峰均比 P50 和 P95 缺少原始接收计数。
+第三轮最后一次扩容发生在第 7 步，接收容量从 413,440 行增至 516,864 行。三轮均关闭逐专家采样。第 23–50 步可确认的峰均比上界依次约为 6.31×、6.33×、7.89×。逐层峰均比 P50 和 P95 缺少原始接收计数。[第三轮容量记录](assets/qwen35-a3-ep16/hyper-fsdp-adamw/audit-summary.json)
 
 ### 2.3 统计口径
 
-每轮每个方案运行一次，共 50 步。步时从训练步前 NPU 同步完成计到步后同步完成，包含取数、前向、反向和优化器更新。每步取 16 rank 中的最大值，再统计第 23–50 步。折算吞吐时每步计 16 × 8,192 个模型输入 token。吞吐提升为同轮 Native 步时除以候选步时减一。首轮关闭 profiler。第二轮仅 rank 0 采集 Level0 CPU/NPU 时间线，第 17–19 步预热，第 20–21 步采集，使用离线导出。
+每轮每个方案运行一次，共 50 步。步时从训练步前 NPU 同步完成计到步后同步完成，包含取数、前向、反向和优化器更新。每步取 16 rank 中的最大值，再统计第 23–50 步。折算吞吐时每步计 16 × 8,192 个模型输入 token。吞吐提升为同轮 Native 步时除以候选步时减一。首轮和第三轮关闭 profiler。第二轮仅 rank 0 采集 Level0 CPU/NPU 时间线，第 17–19 步预热，第 20–21 步采集，使用离线导出。
 
 各 rank 在训练步末记录 Torch allocated/reserved 的累计峰值，表中取跨 rank 最大值。整卡 HBM 取训练进程存续期间 npu-smi 采样最大值，每轮查询后间隔 2 秒。第二轮三个整卡峰值均在正式窗口采到。SHMEM 列为实际 heap 预算。估算 MFU 使用 VeOmni 的 Qwen3.5 文本和视觉 FLOPs 公式及 Ascend 910_93 每逻辑 NPU 354 TFLOPS 的分母。
 
-原报告的 4.2857 秒来自 Hyper FSDP＋Hyper Muon std 单机 EP1。第二轮沿用这一训练栈、模型、数据和计时窗口，三组均用 EP16。两轮加载阶段均由 rank 0 读取并广播预训练权重。 [参考报告](https://github.com/Cui-yshoho/hyper-parallel/blob/463045aaf51b5940e7dc85bd09aea3aa0782b0bd/docs/benchmarks/veomni_ablation_report.md)
+原报告的 4.2857 秒来自 Hyper FSDP＋Hyper Muon std 单机 EP1。第二轮沿用这一训练栈、模型、数据和计时窗口，三组均用 EP16。三轮加载阶段均由 rank 0 读取并广播预训练权重。 [参考报告](https://github.com/Cui-yshoho/hyper-parallel/blob/463045aaf51b5940e7dc85bd09aea3aa0782b0bd/docs/benchmarks/veomni_ablation_report.md)
 
 ### 2.4 首轮 Torch FSDP2＋AdamW
 
@@ -86,9 +88,31 @@ Native 走 VeOmni NPU All-to-All、置换与 GroupedMatmul。两个 MegaMoE 组�
 
 ![首轮 Torch FSDP2＋AdamW 的 Torch 和整卡峰值](assets/qwen35-a3-ep16/torch-fsdp2-adamw/peak-memory.png)
 
+### 2.5 AdamW 下的 Torch FSDP2 与 Hyper FSDP
+
+第三轮与首轮使用同一组 A3 物理卡，Torch 和 Hyper 实测时的连接标签分别为 30151 和 30597。两轮的模型、输入、Triton Gated DeltaNet、完整非重入重算和 fused AdamW 一致。两个 MegaMoE 组复用首轮同一份 `hot-replica-a3@41ca7519e721ed199b5583eb795f6e76e9e11f4c` wheel。Hyper FSDP 使用官方 `master@0e8c1229a9c178f0ffe743e1163d04bd00440d70`，优化器为 Hyper 适配器包装的 PyTorch AdamW。各组在各自日期运行一次。[第三轮 VeOmni YAML](assets/qwen35-a3-ep16/hyper-fsdp-adamw/veomni-ep16-8k.yaml) · [第三轮运行审计](assets/qwen35-a3-ep16/hyper-fsdp-adamw/audit-summary.json)
+
+| 方案 | Torch 步时均值 / P95（s） | Hyper 步时均值 / P95（s） | Hyper 步时变化 | Hyper 吞吐变化 | Hyper 更快步数 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native | 6.434 / 6.509 | 6.491 / 6.554 | +0.88% | -0.87% | 5/28 |
+| MegaMoE B0 | 5.707 / 5.795 | 5.515 / 5.551 | -3.38% | +3.49% | 28/28 |
+| MegaMoE HotReplica | 4.662 / 4.698 | 4.596 / 4.658 | -1.41% | +1.43% | 26/28 |
+
+| 方案 | Torch allocated / reserved（GiB） | Hyper allocated / reserved（GiB） | 整卡 HBM Torch / Hyper（GiB） |
+| --- | ---: | ---: | ---: |
+| Native | 41.75 / 46.68 | 42.61 / 43.59 | 52.31 / 49.21 |
+| MegaMoE B0 | 40.04 / 44.29 | 40.15 / 41.97 | 51.79 / 49.83 |
+| MegaMoE HotReplica | 38.45 / 44.25 | 37.50 / 42.11 | 50.88 / 48.40 |
+
+Hyper FSDP 下，B0 和 HotReplica 相对同轮 Native 的吞吐变化分别为 +17.70% 和 +41.22%。开启副本相对 B0 的吞吐提升在 Torch FSDP2、Hyper FSDP 下分别为 22.42% 和 19.98%。Hyper 正式窗口实际采用副本 2,240/2,240 次，B0 与 HotReplica 的 SHMEM heap 峰值为 2.223 和 0.752 GiB。Torch 和 Hyper 正式窗口的 B0 接收容量分别为 413,440 和 516,864 行，HotReplica 分别为 81,920 和 81,920 行。
+
+![AdamW 下的 FSDP 正式窗口逐步耗时](assets/qwen35-a3-ep16/hyper-fsdp-adamw/fsdp-step-comparison.png)
+
+三组共完成 2,400 条 rank-step 和 48 份 rank 终态，节点退出码为 0，残留任务 PID 为 0。回收后 16 卡空闲，设备锁已释放。[第三轮逐步 CSV](assets/qwen35-a3-ep16/hyper-fsdp-adamw/steps.csv)
+
 ## 3. 训练数值核对
 
-每轮内每对实验的 800 份逐 rank 输入 token、标签和视觉网格指纹以及学习率一致。首步首层的原属专家权重采样和 Top-K 指纹均在 16 个 rank 一致。后续路由由各组训练的模型自行生成。下表为各轮 rank 0 的 50 步日志差值。
+首轮和第二轮中，每对实验的 800 份逐 rank 输入 token、标签和视觉网格指纹以及学习率一致。首步首层的原属专家权重采样和 Top-K 指纹均在 16 个 rank 一致。后续路由由各组训练的模型自行生成。下表为这两轮 rank 0 的 50 步日志差值。
 
 | 轮次 | 对照 | Loss 最大绝对差 | Grad norm 最大绝对差 |
 | --- | --- | ---: | ---: |
@@ -111,6 +135,28 @@ Native 走 VeOmni NPU All-to-All、置换与 GroupedMatmul。两个 MegaMoE 组�
 | 第二轮，步骤 23–50 | 8.60e-4 至 1.72e-3 | 9.54e-4 至 1.86e-3 | 9.56e-4 至 1.85e-3 |
 
 首轮第 50 步，Native 和 HotReplica 的 loss 分别为 4.15e-7 和 1.78e-6，B0 为 8.03e-4。第二轮三组第 50 步的 loss 分布在 9.61e-4 至 1.01e-3 之间。
+
+### 3.2 AdamW 下的 FSDP 对照
+
+同一专家后端下，两轮每个 rank 的输入指纹和逐步学习率一致。首次 Top-K 与专家权重采样按 rank 比对。后续路由由各自模型的训练状态决定。
+
+| 同后端 Torch / Hyper 对照 | 匹配输入 rank-step | 初始专家权重采样不一致 rank 数 | 首次 Top-K 不一致 rank 数 | 最大 loss 绝对差（步号） |
+| --- | ---: | ---: | ---: | ---: |
+| Native | 800 | 0 | 0 | 0.00120771（23） |
+| MegaMoE B0 | 800 | 0 | 0 | 0.0069806（14） |
+| MegaMoE HotReplica | 800 | 0 | 0 | 0.000566656（26） |
+
+下图对比每个专家后端的 rank 0 loss，上排显示全部 50 步，下排放大第 23–50 步。
+
+![三个专家后端下 Torch FSDP2 与 Hyper FSDP 的 loss 曲线](assets/qwen35-a3-ep16/hyper-fsdp-adamw/fsdp-loss-comparison.png)
+
+正式窗口的 rank 0 loss 如下。
+
+| 方案 | Torch loss 范围 / 第 50 步 | Hyper loss 范围 / 第 50 步 |
+| --- | ---: | ---: |
+| Native | 4e-07–0.000794 / 4.15e-07 | 0.000588–0.00196 / 0.000588 |
+| MegaMoE B0 | 0.000788–0.00258 / 0.000803 | 2.86e-07–0.000948 / 2.86e-07 |
+| MegaMoE HotReplica | 1.39e-06–0.000412 / 1.78e-06 | 2.33e-06–0.000703 / 4.63e-06 |
 
 ## 4. 配置、数据与日志
 
