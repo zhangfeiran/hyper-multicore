@@ -58,9 +58,9 @@
 
 同日两套 AdamW 中，同一专家后端的 800 份逐 rank 输入指纹和逐步学习率一致。首步专家权重采样与首层 Top-K 在 16 个 rank 上匹配。后续路由由各组训练的模型生成。50 步中，Native、B0、HotReplica 在两套 AdamW 之间的最大 rank 0 loss 绝对差分别为 0.00142、0.00724 和 0.03805，出现在第 23、14 和 15 步。[同日训练审计](assets/qwen35-a3-ep16/torch-fsdp2-adamw-rerun/audit-summary.json)
 
-下图按训练栈分列，同一栈内按训练步配对。横轴是该步的 Native rank 0 loss，纵轴是 MegaMoE 或 MegaMoE HotReplica 相对 Native 的 loss 偏差（%），按 `100 × (方案 loss − Native loss) / Native loss` 计算。每个点对应一步，0% 表示两者相等。上排展示全部 50 步，下排放大第 23–50 步。横纵轴均采用线性刻度，各面板的范围随数据调整。
+下图按训练栈分列，横轴是训练步。纵轴为同一步 rank 0 的 `MegaMoE loss − Native loss` 或 `MegaMoE HotReplica loss − Native loss`，0 表示与 Native 相等。折线按训练步顺序绘制，上排展示全部 50 步，下排放大第 23–50 步。横纵轴均采用线性刻度，各面板的纵轴范围随数据调整。
 
-![各训练栈中 MegaMoE 与 MegaMoE HotReplica 相对 Native 的逐步 loss 偏差](assets/qwen35-a3-ep16/three-stacks-loss.png)
+![各训练栈中 MegaMoE 与 MegaMoE HotReplica 逐步减去 Native 的 loss 差值折线](assets/qwen35-a3-ep16/three-stacks-loss.png)
 
 | 专家后端 | Torch FSDP2＋AdamW | Hyper FSDP＋AdamW | Hyper FSDP＋Hyper Muon std |
 | --- | ---: | ---: | ---: |
