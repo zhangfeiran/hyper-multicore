@@ -69,6 +69,7 @@ class MegaMoeSpec:
     schedule_policy: str = "auto"
     lowering: str = "auto"
     compact_pull: bool = False
+    recompute_gmm1: bool = False
 
     @property
     def dynamic_tokens(self) -> bool:
@@ -246,4 +247,5 @@ def bind_mega_moe_spec(
         schedule_policy=specification.get("schedule_policy", "auto"),
         lowering=specification.get("lowering", "auto"),
         compact_pull=specification.get("compact_pull", False),
+        recompute_gmm1=specification.get("recompute_gmm1", False),
     )

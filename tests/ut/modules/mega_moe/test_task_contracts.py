@@ -21,13 +21,14 @@ from hyper_multicore.modules.mega_moe.backends.bf16.activation import build_acti
 from hyper_multicore.modules.mega_moe.backends.bf16.backward import graph as backward_graph
 from hyper_multicore.modules.mega_moe.backends.bf16.forward import graph as forward_graph
 from hyper_multicore.modules.mega_moe.backends.bf16.plan import (
-    _build_runtime_artifacts, _build_task_values, build_mega_moe_plan,
+    _build_gmm1_recompute_config, _build_runtime_artifacts, _build_task_values, build_mega_moe_plan,
 )
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 from hyper_multicore.modules.mega_moe.schedule_policy import MegaMoeSchedulePolicy, pipeline_cube_queue
 from hyper_multicore.modules.mega_moe.task_options import validate_task_options
-from hyper_multicore.scheduler.config import TaskDescC, TaskType
+from hyper_multicore.scheduler.config import EVENT_INVALID_ID, TaskDescC, TaskType
 from hyper_multicore.scheduler.runtime import copy_runtime_config, serialize_runtime_config
+from hyper_multicore.tasks.gmm import GroupedMatmulTaskMode
 
 
 class TestTaskContracts(unittest.TestCase):
@@ -39,6 +40,29 @@ class TestTaskContracts(unittest.TestCase):
         return MegaMoeSpec(256, 128, 512, 12, 2, 1.25 if mode == "push" else None,
                            640, 4, None, 0, 20, dispatch_mode=mode,
                            apply_probs_before_fc2=weighted)
+
+    def test_gmm1_recompute_copies_only_the_forward_projection(self):
+        """Keep the original Cube coverage and drop every remote dependency."""
+        for lowering, batch in (("dense", False), ("compact", False), ("compact", True)):
+            with self.subTest(lowering=lowering, batch=batch):
+                spec = replace(self.spec(), lowering=lowering, batch_experts=batch,
+                               nominal_schedule=lowering == "compact", expert_weight_layout="EOI")
+                graph, forward, _, _ = _build_runtime_artifacts(spec)
+                replay = _build_gmm1_recompute_config(spec, graph, forward)
+                self.assertEqual((replay.ready_event, replay.completion_event), (0, 0))
+                self.assertEqual(tuple(replay.task_index_num[:3]), (
+                    spec.num_cube_cores * (1 if batch else spec.local_experts), 0, 0))
+                self.assertEqual(replay.dynamic_data.dynamic_input_position, 6)
+                for task in replay.all_tasks[:replay.task_num]:
+                    self.assertEqual(task.task_type, TaskType.TASK_GROUPED_MATMUL)
+                    self.assertEqual(task.tiling_data_position, graph.get_op("up_proj").tiling_position)
+                    self.assertEqual(task.inputs[0].input_position, 2)
+                    self.assertEqual(task.inputs[1].transpose_flag, 1)
+                    self.assertEqual(task.outputs[0].input_position, 7)
+                    self.assertEqual(task.dependent_event, EVENT_INVALID_ID)
+                    if batch:
+                        self.assertEqual(task.extra_value_1, GroupedMatmulTaskMode.BATCHED_READY)
+                self.assertTrue(serialize_runtime_config(replay))
 
     def test_probability_effects_exist_before_diagnostics(self):
         """Same graph operand drives execution, effects and diagnostic views."""

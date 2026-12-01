@@ -49,10 +49,14 @@ from hyper_multicore.modules.mega_moe.backends.bf16.forward.tiling_tables import
 )
 from hyper_multicore.modules.mega_moe.schedule import configure_expert_queues
 from hyper_multicore.scheduler.config import (
+    EVENT_INVALID_ID,
     FAST_DEPENDENCY_POLL_INTERVAL_US,
+    RuntimeConfigC,
     TaskSplitValue,
+    validate_runtime_config,
 )
 from hyper_multicore.scheduler.graph import ComputeGraph
+from hyper_multicore.scheduler.runtime import allocate_runtime_config, serialize_runtime_config
 from hyper_multicore.tasks.gmm import GroupedMatmulTaskMode
 
 from ...diagnostics import REPLICA_TRACE_STAGES, _mega_moe_owner_options, _adapt_mega_moe_diagnostic_graph
@@ -88,6 +92,7 @@ class MegaMoePlan:
     swiglu_grad_tiling: Any
     reuse_backward_dispatch: bool = False
     weight_grad_dtype: torch.dtype | None = None
+    gmm1_recompute_config: torch.Tensor | None = None
     _recorded_streams: set = field(default_factory=set, repr=False, compare=False)
 
     @property
@@ -116,7 +121,8 @@ class MegaMoePlan:
                 if isinstance(tensor, torch.Tensor) and tensor.device.type == "npu":
                     tensor.record_stream(stream)
             self._recorded_streams.add(key)
-        if runtime_config is not self.fwd_runtime_config and runtime_config is not self.bwd_runtime_config:
+        if (runtime_config is not self.fwd_runtime_config and runtime_config is not self.bwd_runtime_config
+                and runtime_config is not self.gmm1_recompute_config):
             # Diagnostic buffers are per invocation and cannot share the ordinary cache.
             runtime_config.record_stream(stream)
 
@@ -317,6 +323,31 @@ def _prepare_diagnostics(
     )
 
 
+def _build_gmm1_recompute_config(
+    spec: MegaMoeSpec, graph: ComputeGraph, forward: RuntimeConfigC,
+) -> RuntimeConfigC:
+    """Reuse the forward GMM1 descriptors over already dispatched rows."""
+    tiling_position = graph.get_op("up_proj").tiling_position
+    tasks = [forward.all_tasks[index] for index in forward.cube_task_indices[:forward.task_index_num[0]]
+             if forward.all_tasks[index].tiling_data_position == tiling_position]
+    config = allocate_runtime_config(len(tasks), forward.event_capacity, spec.local_experts, forward.num_workers)
+    config.dynamic_data = forward.dynamic_data
+    config.task_validator = graph.task_validator
+    config.atomic_add_values[0] = 1
+    config.task_num = config.task_index_num[0] = len(tasks)
+    for index, original in enumerate(tasks):
+        config.all_tasks[index] = original
+        task = config.all_tasks[index]
+        # Port 2 is read-only in the native forward ABI. The saved input is owned by autograd.
+        task.inputs[0].input_position = 2
+        task.dependent_event = EVENT_INVALID_ID
+        if task.extra_value_1 == GroupedMatmulTaskMode.BATCHED:
+            task.extra_value_1 = GroupedMatmulTaskMode.BATCHED_READY
+        config.cube_task_indices[index] = index
+    validate_runtime_config(config, _build_task_values(spec), spec.num_cube_cores)
+    return config
+
+
 def build_mega_moe_plan(
     spec: MegaMoeSpec, device: Any, *, weight_grad_dtype: torch.dtype | None = None,
     replica_pipeline: bool = False, reserve_merge_workers: bool = False,
@@ -352,7 +383,12 @@ def build_mega_moe_plan(
                        else spec.local_experts),
         "num_cube_cores": spec.num_cube_cores,
     }
+    recompute_config = None
+    if spec.recompute_gmm1 and spec.architecture == 2201 and spec.dispatch_mode == "push":
+        replay = _build_gmm1_recompute_config(spec, forward_graph, forward_config)
+        recompute_config = _tensor_from_bytes(serialize_runtime_config(replay), device)
     return MegaMoePlan(
+        gmm1_recompute_config=recompute_config,
         spec=spec,
         event_counter_bytes=forward_config.event_capacity * 4,
         weight_grad_dtype=weight_grad_dtype,

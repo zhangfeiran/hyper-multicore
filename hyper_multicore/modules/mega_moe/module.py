@@ -19,6 +19,7 @@ from __future__ import annotations
 __all__ = ["MegaMoeExperts"]
 
 from collections.abc import Callable, Mapping
+import os
 from typing import Any
 
 import torch
@@ -224,6 +225,10 @@ class MegaMoeExperts(MulticoreModule):
             "ep_size": ep_size,
             "ep_group": ep_group,
             "dispatch_mode": tuning.dispatch_mode,
+            "recompute_gmm1": (
+                precision == "bf16" and tuning.dispatch_mode == "push" and planner is None
+                and os.environ.get("HYPER_MULTICORE_MEGA_MOE_RECOMPUTE_GMM1") == "1"
+            ),
             "initial_capacity_factor": tuning.initial_capacity_factor,
             "capacity_growth_factor": tuning.capacity_growth_factor,
             "dispatch_split": tuning.dispatch_split,

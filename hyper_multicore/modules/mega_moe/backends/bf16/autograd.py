@@ -360,7 +360,7 @@ def _save_forward_state(
     ctx.workspace = workspace
     ctx.save_for_backward(
         saved_dispatch,
-        intermediates.up_proj,
+        intermediates.up_proj if plan.gmm1_recompute_config is None else None,
         intermediates.activation,
         *owner_weights,
         *_backward_route_tensors(metadata),
@@ -490,6 +490,29 @@ def _launch_forward_kernel(
             spec.hidden_size,
             getattr(spec, "plan_tokens", spec.local_num_tokens),
         )
+
+
+def _recompute_gmm1(
+    plan: MegaMoePlan, saved: _SavedBackwardState, workspace: MegaMoeWorkspace,
+) -> torch.Tensor:
+    """Regenerate GMM1 using the leased workspace and the owned dispatched input."""
+    spec = plan.spec
+    runtime = plan.gmm1_recompute_config
+    up_proj = saved.dispatch.new_empty((saved.dispatch.shape[0], 2 * spec.intermediate_size))
+    events = torch.zeros(plan.event_counter_bytes, dtype=torch.uint8, device=up_proj.device)
+    unused_outputs = up_proj.new_empty((2, 1))
+    record_plan_stream(plan, runtime, stream=workspace.lease_stream)
+    # Only Cube tasks are queued. The other output ports still require valid ABI tensors.
+    multicore_ops.mega_moe(
+        _workspace_tensor(workspace.expert_buffer, "expert_buffer"), saved.dispatch_target_off,
+        saved.dispatch, saved.dispatch_src_off, saved.dispatch_size, saved.weight1, saved.group_list, up_proj,
+        unused_outputs[:1], saved.weight2, saved.group_list, unused_outputs[1:],
+        _workspace_tensor(workspace.routed_buffer, "routed_buffer"),
+        saved.combine_target_off, saved.combine_src_off, saved.combine_size,
+        _kernel_workspace(workspace, spec), plan.up_proj_tiling, plan.swiglu_tiling, plan.down_proj_tiling,
+        runtime, events, spec.rank_id, spec.ep_size, spec.num_experts, spec.hidden_size, spec.plan_tokens,
+    )
+    return up_proj
 
 
 def _launch_backward_kernel(
@@ -723,6 +746,8 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
                 operands = binding.acquire(owner_weights, backward=True)
                 acquired = True
                 saved = replace(saved, weight1=operands[0], weight2=operands[1])
+            if saved.up_proj is None:
+                saved = replace(saved, up_proj=_recompute_gmm1(plan, saved, workspace))
             source, grad_topk_weights = _stage_backward_source(ctx, grad_output, permutation_inputs)
             saved_probabilities = permutation_inputs[-1] if plan.spec.apply_probs_before_fc2 else None
             permutation_inputs = permutation_inputs[:1]

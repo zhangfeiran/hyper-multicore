@@ -287,6 +287,18 @@ M 和 N 必须均为 64 的倍数。root 上的物理字段按以下布局解释
 具体诊断能力与采集方式见[诊断指南](diagnostics.md)。验证时分别检查实际精度、架构、Push/Pull 和采集模式；
 某一种组合的结果不代表其他组合已通过。
 
+### GMM1 激活重算
+
+A3（arch22）BF16 普通 Push 可以在构造执行器前设置
+`HYPER_MULTICORE_MEGA_MOE_RECOMPUTE_GMM1=1`。每个 EP rank 使用相同设置。启用后，
+autograd 保留专家侧已 Dispatch 的输入和 SwiGLU 激活供反向使用，省去保存 GMM1
+输出。反向使用同一份专家权重和 GMM1 tiling 本地补算该输出。每次调用省去持有的
+GMM1 输出大小为 `expert_capacity × 2 × intermediate_size × 2 bytes`，
+补算时重新分配这块临时输出。
+
+该选项默认关闭，当前适用于未设置专家落位 planner 的执行器。整层 checkpoint 仍按其
+边界执行重放。整卡峰值和训练步时取决于模型的张量生命周期及重算配置。
+
 ## 数值配置
 
 ### 模型数学与数值语义
