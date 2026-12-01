@@ -172,6 +172,7 @@ tuning = MegaMoeTuningOptions(expert_placement=HotReplicaPlanner())
   `partial_weight_grad_dtype="float32"` 要求被拆专家的 partial 从 GEMM 产出起为 FP32。显式 FP32 配置预留 3L bank。
   融合 FP32 band 中，未拆专家的 GEMM 直接写参数 dtype（BF16）的梯度。
   默认 `native` 预留 2L，可在窄槽选择 FP32 band，并在需要保留 BF16 舍入或处于真宽槽时选择 BF16 band。
+  显式设置较小的 `replica_slots_per_rank=S` 且走融合管线时，bank 按 `min(全量预留, 3S 或 2S)` 紧缩以节省 SHMEM；该紧缩 bank 仅支持融合路径，不用于 staged/Tensor Dump 的 2L 独立回传。
   两种 band 协议都以 FP32 按固定顺序归并，最后转换为参数梯度 dtype。
   A3 EIO MTE 的活跃放置在发布权重前绑定核内 dW。中间梯度带长度取 32 字节的倍数，末带按实际元素数读写。
   单专家矩阵元素数无法按 16 元素对齐时，原独立回传使用的默认 BF16 partial 在窄槽也继续使用。

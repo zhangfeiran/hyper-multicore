@@ -182,7 +182,10 @@ class ReplicaPipeline:
         binding.gradient_epoch = self.epoch
         # GMM descriptors still use the padded expert count. Zero-row guests
         # have no weight reads or gradient producers.
-        return tuple(w[:pool.local_experts + binding.placement.borrowed_capacity] for w in bank)
+        extent = pool.local_experts + binding.placement.borrowed_capacity
+        if bank[0].shape[0] >= extent:
+            return tuple(w[:extent] for w in bank)
+        return tuple(w[:binding.placement.borrowed_capacity] for w in bank)
 
     def _publish_weights(self, weights, binding, ready, rank_lines, backward):
         """Transfer live owner projections after the guest credits arrive."""
