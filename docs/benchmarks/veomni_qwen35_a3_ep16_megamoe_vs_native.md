@@ -14,7 +14,7 @@
 
 上表为平均步时 / P95，单位均为秒。Native 的同日步时差为 51.2 ms。正式窗口内四个连续 7 步区间的 Hyper 相对 Torch 平均步时差分别为 +28.0、+43.1、+46.2 和 +87.3 ms。
 
-![三套训练栈的第 23–50 步耗时](assets/qwen35-a3-ep16/three-stacks-step-time.png)
+![各训练栈内 Native、MegaMoE 和 MegaMoE HotReplica 的第 23–50 步耗时](assets/qwen35-a3-ep16/three-stacks-step-time.png)
 
 | 专家后端 | Torch FSDP2＋AdamW | Hyper FSDP＋AdamW | Hyper FSDP＋Hyper Muon std |
 | --- | ---: | ---: | ---: |
@@ -58,9 +58,9 @@
 
 同日两套 AdamW 中，同一专家后端的 800 份逐 rank 输入指纹和逐步学习率一致。首步专家权重采样与首层 Top-K 在 16 个 rank 上匹配。后续路由由各组训练的模型生成。50 步中，Native、B0、HotReplica 在两套 AdamW 之间的最大 rank 0 loss 绝对差分别为 0.00142、0.00724 和 0.03805，出现在第 23、14 和 15 步。[同日训练审计](assets/qwen35-a3-ep16/torch-fsdp2-adamw-rerun/audit-summary.json)
 
-下图逐点绘制 rank 0 loss。上排展示全部 50 步，下排放大第 23–50 步。同一排共用对数纵轴。
+下图按训练栈分列，每列对比 Native、MegaMoE 和 MegaMoE HotReplica 的 rank 0 loss。上排展示全部 50 步，下排放大第 23–50 步。同一排共用对数纵轴。
 
-![三套训练栈的 rank 0 loss 与正式窗口放大图](assets/qwen35-a3-ep16/three-stacks-loss.png)
+![各训练栈内三种专家后端的 rank 0 loss 与正式窗口放大图](assets/qwen35-a3-ep16/three-stacks-loss.png)
 
 | 专家后端 | Torch FSDP2＋AdamW | Hyper FSDP＋AdamW | Hyper FSDP＋Hyper Muon std |
 | --- | ---: | ---: | ---: |
