@@ -4,6 +4,7 @@
 
 ## 1. 核心结论
 
+- Native 上，Hyper 相对首轮 Torch 的平均步时差为 +56.6 ms，相对同日 Torch 复跑为 +51.2 ms。两次 Torch 自身的平均步时差为 +5.4 ms。正值表示步时增加。
 - 第三轮 Hyper FSDP＋AdamW 的 Native、B0、HotReplica 为 **6.491 / 5.515 / 4.596 秒/步**。较同一组物理卡上的 Torch FSDP2＋AdamW，吞吐分别变化 **-0.87% / +3.49% / +1.43%**。
 - 第二轮 **MegaMoE B0** 为 **5.575 秒/步**。相对 Native 的 6.471 秒/步，步时下降 13.84%，吞吐提升 16.07%。
 - 第二轮 **MegaMoE HotReplica** 为 **4.559 秒/步**。相对 Native 步时下降 29.55%，相对 B0 再降 18.23%。正式窗口实际采用副本 2,240/2,240 次。
@@ -109,6 +110,22 @@ Hyper FSDP 下，B0 和 HotReplica 相对同轮 Native 的吞吐变化分别为 
 ![AdamW 下的 FSDP 正式窗口逐步耗时](assets/qwen35-a3-ep16/hyper-fsdp-adamw/fsdp-step-comparison.png)
 
 三组共完成 2,400 条 rank-step 和 48 份 rank 终态，节点退出码为 0，残留任务 PID 为 0。回收后 16 卡空闲，设备锁已释放。[第三轮逐步 CSV](assets/qwen35-a3-ep16/hyper-fsdp-adamw/steps.csv)
+
+### 2.6 同日 Torch FSDP2＋AdamW 复跑
+
+2026-12-01 在同一节点完成 Hyper 实测 `20261201-151046-e31a05` 后，以首轮 Torch FSDP2＋AdamW 配置完成复跑 `20261201-154027-1b936d`。两次同日执行使用相同的 A3 逻辑设备、权重缓存、数据、VeOmni 和 MegaMoE wheel，三组顺序均为 Native、B0、HotReplica。每组运行 50 步，按第 23–50 步最慢 rank 耗时计算均值。
+
+| 方案 | 首轮 Torch 均值 / P95（s） | 同日 Torch 复跑均值 / P95（s） | Hyper 均值 / P95（s） | Hyper 步时变化（较复跑） | Hyper 步时更短的步数 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native | 6.434 / 6.509 | 6.440 / 6.518 | 6.491 / 6.554 | +0.79% | 6/28 |
+| MegaMoE B0 | 5.707 / 5.795 | 5.612 / 5.675 | 5.515 / 5.551 | -1.74% | 26/28 |
+| MegaMoE HotReplica | 4.662 / 4.698 | 4.653 / 4.724 | 4.596 / 4.658 | -1.21% | 22/28 |
+
+Native 上，Hyper 相对首轮 Torch 的平均步时差为 +56.6 ms，相对同日 Torch 复跑为 +51.2 ms。两次 Torch 自身的平均步时差为 +5.4 ms。正值表示步时增加。
+
+将 Native 正式窗口按时间切成四个连续的 7 步区间，Hyper 相对复跑的区间平均步时差为 +28.0、+43.1、+46.2、+87.3 ms。
+
+复跑的输入、学习率、首步专家权重采样及首层 Top-K 与原结果匹配。三组共 2,400 条 rank-step 和 48 份 rank 终态，节点退出码为 0。回收后 16 个逻辑 NPU 均空闲，设备锁已释放。[复跑逐步 CSV](assets/qwen35-a3-ep16/torch-fsdp2-adamw-rerun/steps.csv) · [复跑审计](assets/qwen35-a3-ep16/torch-fsdp2-adamw-rerun/audit-summary.json)
 
 ## 3. 训练数值核对
 
