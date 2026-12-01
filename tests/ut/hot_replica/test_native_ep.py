@@ -16,8 +16,10 @@
 
 import sys
 from types import SimpleNamespace
+import weakref
 
 import torch
+from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
 
 from hyper_multicore.modules.hot_replica._planner.capacity import ExpertReplicaConfig
 from hyper_multicore.modules.hot_replica._planner.plan import ExpertExecutionPlan
@@ -96,3 +98,55 @@ def test_weight_gradient_keeps_fp32_grouped_partials_through_return(monkeypatch)
     assert result.dtype == weight.dtype
     assert torch.equal(result[0], expected)
     assert torch.count_nonzero(result[1]).item() == 0
+
+
+def test_checkpoint_uses_replay_guests_and_releases_forward_guests(monkeypatch):
+    def matmul(inputs, weights, groups):
+        return torch.cat([x @ w for x, w in zip(inputs.split(groups.tolist()), weights)])
+
+    def swiglu(values, *, dim):
+        gate, value = values.chunk(2, dim)
+        return torch.nn.functional.silu(gate) * value
+
+    def swiglu_backward(dy, values, *, dim):
+        gate, value = values.chunk(2, dim)
+        sigma = gate.sigmoid()
+        return torch.cat((dy * value * sigma * (1 + gate * (1 - sigma)), dy * gate * sigma), dim)
+
+    monkeypatch.setattr(native_ep, "_grouped_matmul", matmul)
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(
+        npu_swiglu=swiglu, npu_swiglu_backward=swiglu_backward,
+    ))
+    weights = (torch.ones(1, 2, 2), torch.ones(1, 1, 2))
+    initial = torch.tensor([[.1, .2], [.3, .4], [.5, .6]])
+    replica = object.__new__(native_ep.NativeHotReplica)
+    recorded = []
+
+    def prefetch(weight):
+        guest = weight * 2
+        recorded.append(weakref.ref(guest))
+        return guest
+
+    exchange = SimpleNamespace(prefetch=prefetch)
+
+    def run(rows):
+        return native_ep._NativeExperts.apply(rows, *weights, (2, 1), exchange)
+
+    rows = initial.clone().requires_grad_()
+    expected = run(rows)
+    expected.sum().backward()
+    expected_dx = rows.grad.clone()
+    assert len(recorded) == 4
+
+    recorded.clear()
+    rows = initial.clone().requires_grad_()
+    with set_checkpoint_early_stop(False):
+        actual = checkpoint(
+            run, rows, use_reentrant=False,
+            context_fn=lambda: (replica.checkpoint_scope(), replica.checkpoint_scope()),
+        )
+    assert len(recorded) == 2 and all(ref() is None for ref in recorded)
+    actual.sum().backward()
+    assert len(recorded) == 4
+    assert torch.equal(actual, expected)
+    assert torch.equal(rows.grad, expected_dx)
