@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from math import prod
+from typing import Literal
 
 import torch
 import torch.distributed as dist
@@ -28,7 +29,7 @@ from ..base_planner import PlacementRequest
 from .planner import HotReplicaPlanner, replica_slot_budget, validate_quotas
 
 
-_CHECKPOINT_GUEST_WEIGHTS = ContextVar("native_hot_replica_checkpoint_guest_weights", default=False)
+_CHECKPOINT_GUEST_WEIGHTS: ContextVar[bool | None] = ContextVar("native_hot_replica_checkpoint_guest_weights", default=None)
 
 
 def _exchange(src, send, receive, group):
@@ -119,16 +120,21 @@ def _grouped(inputs, home, guest, counts, home_rows, *, transpose=False):
     return torch.cat(parts) if len(parts) == 2 else parts[0]
 
 
-def _weight_grad(rows, dy, counts, weight, exchange):
+def _weight_partials(rows, dy, boundaries, weight):
     # Keep the BF16 operands and accumulate every expert's partial directly in FP32.
-    partials = torch.zeros((len(counts), *weight.shape[1:]), dtype=torch.float32, device=rows.device)
-    if rows.numel():
+    partials = torch.zeros((boundaries.numel(), *weight.shape[1:]), dtype=torch.float32, device=rows.device)
+    if dy is not None and rows.numel():
         import torch_npu
 
-        boundaries = torch.tensor(counts, dtype=torch.int64, device=rows.device).cumsum(0)
         torch_npu.npu_grouped_matmul_add_(
             partials, rows.contiguous(), dy.contiguous(), boundaries, transpose_x=True, group_type=2,
         )
+    return partials
+
+
+def _weight_grad(rows, dy, counts, weight, exchange):
+    boundaries = torch.tensor(counts, dtype=torch.int64, device=rows.device).cumsum(0)
+    partials = _weight_partials(rows, dy, boundaries, weight)
     home, guest = partials.split((weight.size(0), sum(exchange.receive)))
     return exchange.return_grad(home, guest).to(weight.dtype)
 
@@ -152,7 +158,7 @@ class _NativeExperts(torch.autograd.Function):
             output = rows.clone()
         # Non-reentrant checkpoint hooks discard the original forward's saved
         # operands and supply the replay's guest weights to this exact call.
-        guests = (guest13, guest2) if _CHECKPOINT_GUEST_WEIGHTS.get() else ()
+        guests = (guest13, guest2) if _CHECKPOINT_GUEST_WEIGHTS.get() is not None else ()
         ctx.save_for_backward(rows, w13, w2, groups, up, act, *guests)
         ctx.counts, ctx.home_rows, ctx.exchange = counts, home_rows, exchange
         return output
@@ -219,7 +225,10 @@ class NativeHotReplica:
     native route. Only original owner weights are inputs to autograd.
     """
 
-    def __init__(self, ep_group, *, planner: HotReplicaPlanner | None = None):
+    def __init__(self, ep_group, *, planner: HotReplicaPlanner | None = None,
+                 weight_transport: Literal["hccl", "shmem"] = "hccl"):
+        if weight_transport not in ("hccl", "shmem"):
+            raise ValueError("weight_transport must be 'hccl' or 'shmem'")
         if ep_group is None or not dist.is_initialized():
             raise ValueError("NativeHotReplica requires an initialized EP process group")
         self.group = ep_group
@@ -228,15 +237,29 @@ class NativeHotReplica:
         if self.size <= 1:
             raise ValueError("NativeHotReplica requires at least two EP ranks")
         self.planner = planner if planner is not None else HotReplicaPlanner()
+        self._bank = None
+        if weight_transport == "shmem":
+            from .native_bank import NativeExpertBank
+
+            self._bank = NativeExpertBank(ep_group)
 
     @contextmanager
-    def checkpoint_scope(self):
-        """Opt into saving guest weights in both non-reentrant checkpoint contexts."""
-        token = _CHECKPOINT_GUEST_WEIGHTS.set(True)
+    def checkpoint_scope(self, *, replay: bool = True):
+        """Save guest weights in both non-reentrant checkpoint contexts.
+
+        Use replay=False only in the original checkpoint forward, where
+        PyTorch saves metadata instead of retaining the temporary SHMEM views.
+        """
+        token = _CHECKPOINT_GUEST_WEIGHTS.set(replay)
         try:
             yield
         finally:
             _CHECKPOINT_GUEST_WEIGHTS.reset(token)
+
+    def close(self):
+        """Release a lazily allocated SHMEM bank before destroying the EP group."""
+        if self._bank is not None:
+            self._bank.close()
 
     def plan(self, hidden, counts_by_source, *, local_experts, intermediate_size):
         """Select a placement from the count exchange already performed by native EP."""
@@ -267,7 +290,12 @@ class NativeHotReplica:
 
         if gate_up.dtype != hidden.dtype or down.dtype != hidden.dtype:
             raise ValueError("NativeHotReplica requires BF16 materialized expert weights")
-        exchange, guest_slots = _WeightExchange.from_plan(plan, self.rank, self.group)
+        if self._bank is None:
+            exchange, guest_slots = _WeightExchange.from_plan(plan, self.rank, self.group)
+            execute = _NativeExperts.apply
+        else:
+            exchange, guest_slots = self._bank.bind(hidden, down.size(-1), plan)
+            execute = self._bank.execute
         slots = (*range(plan.config.home_experts), *guest_slots)
         send, receive, order = _token_order(plan, self.rank, slots, hidden.device)
         runs = sorted((expert, slot, count) for slot, (expert, count) in enumerate(
@@ -284,7 +312,7 @@ class NativeHotReplica:
         incoming = _TokenExchange.apply(packed, send, receive, self.group)
         rows = incoming.index_select(0, order)
         counts = tuple(plan.destination_counts[self.rank][slot] for slot in slots)
-        result = _NativeExperts.apply(rows, gate_up.transpose(1, 2), down.transpose(1, 2), counts, exchange)
+        result = execute(rows, gate_up.transpose(1, 2), down.transpose(1, 2), counts, exchange)
         rank_major = torch.empty_like(result).index_copy_(0, order, result)
         combined = _TokenExchange.apply(rank_major, receive, send, self.group)
         if inverse is None:

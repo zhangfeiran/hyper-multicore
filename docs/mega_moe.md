@@ -210,7 +210,7 @@ forward 返回前保持专家权重有效。两组已展开的权重可能同时
 有序 Top-K IDs、执行流和诊断模式一致，并同时省略 `tokens_per_expert` 或传入相同的计数。
 接入机制见[专家布局重放](design/mega_moe_design.md#专家布局重放)。
 
-### Native EP 的集合通信副本（post8 实验接口）
+### Native EP 的专家副本（post8 实验接口）
 
 `hyper_multicore.experimental.NativeHotReplica(ep_group)` 可接入 A3 BF16 的
 Native EP。调用方从当前 EP 计数交换得到按源 rank 排列的全局专家计数后，调用
@@ -218,11 +218,17 @@ Native EP。调用方从当前 EP 计数交换得到按源 rank 排列的全局�
 结果为 `None` 时继续原 Native EP。选中副本时，把计划和已物化的原属专家
 `[E_local, 2I, H]`、`[E_local, H, I]` 权重传给 `forward`。
 
-副本权重经 EP AllToAllV 到执行 rank。反向按需重新预取权重，FP32 部分梯度经
-反向 AllToAllV 返回原属 rank，累加完成后转成参数 dtype。Token 的 dispatch 和
-combine 使用 AllToAllV，专家计算仍使用原生 GroupedMatmul 与 SwiGLU。
+默认 `weight_transport="hccl"`，副本权重和 FP32 部分梯度经 EP AllToAllV 交换。
+`weight_transport="shmem"` 用共享 bank 收取权重并归还 FP32 部分梯度。该 bank
+在首次启用副本时分配，每个执行器使用一个设备和专家几何，调用方须在释放 EP 组
+之前让各 rank 按同一顺序调用 `close()`。SHMEM 需要匹配的 HMC 原生运行时与可用堆容量。
+两种权重路径使用同一 Native token AllToAllV、GroupedMatmul 与 SwiGLU。
 EP 组内各 rank 必须以一致的顺序调用，并使用相同的 expert 参数冻结配置。
-非重入 checkpoint 应完整重算含这些 EP collectives 的层。
+
+非重入 checkpoint 的 `context_fn` 可返回
+`(executor.checkpoint_scope(replay=False), executor.checkpoint_scope(replay=True))`。
+框架须完整重算相关层，让对应反向消费本次重算的 guest 权重。SHMEM 重算复制本次
+需要的 bank 尾部，确保反向读取期间可以安全覆盖共享 bank。
 
 #### 旧 HotReplica 接口
 
