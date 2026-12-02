@@ -60,8 +60,9 @@ def bf16_cost(hidden_size, intermediate_size, cube_cores, training, *, transport
     FP32 return accumulates at the owner; its guest only publishes the partial.
     """
     cube_flops, exposed_bandwidth, setup_seconds = 7.4e12, 5.9e11, .0035
-    if transport_engine == "mte":
+    if transport_engine in ("mte", "collective"):
         # The exposed replica matrix rate is independent of token dispatch and topology.
+        # Use the lower existing rate for native collectives until they are calibrated.
         exposed_bandwidth /= 8
     area = hidden_size * intermediate_size
     rows_per_second = cube_cores * cube_flops / (6 * area)

@@ -27,5 +27,14 @@ from ._mega_moe import MegaMoeTuningOptions, MegaMoeSchedulerOptions
 
 __all__ = [
     "MegaMoeTuningOptions", "MegaMoeSchedulerOptions",
-    "BasePlanner", "ExpertPlacement", "PlacementRequest", "HotReplicaPlanner",
+    "BasePlanner", "ExpertPlacement", "PlacementRequest", "HotReplicaPlanner", "NativeHotReplica",
 ]
+
+
+def __getattr__(name):
+    """Keep the Torch distributed executor out of the tuning-only import path."""
+    if name == "NativeHotReplica":
+        from hyper_multicore.modules.hot_replica.native_ep import NativeHotReplica
+
+        return NativeHotReplica
+    raise AttributeError(name)

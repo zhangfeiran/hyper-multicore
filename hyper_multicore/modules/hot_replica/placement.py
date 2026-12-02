@@ -20,11 +20,10 @@ from dataclasses import dataclass
 
 import torch
 
-from ..base_planner import ExpertPlacement, PlacementRequest
 from ..mega_moe.route_metadata import RouteMetadata
 from ..mega_moe.route import _permute_topk_input
-from ._planner.capacity import ExpertReplicaConfig
-from ._planner.plan import ExpertExecutionPlan, physical_replica_slots
+from ._planner.plan import ExpertExecutionPlan
+from .planner import validate_quotas as validate_quotas
 
 
 @dataclass(frozen=True)
@@ -41,39 +40,6 @@ class _LoweredPlacement:
     copies_by_rank: tuple[tuple[int, ...], ...]
     owner_rows: tuple[int, ...]
     route_metadata: RouteMetadata | None
-
-
-def validate_quotas(result, request: PlacementRequest, *, slots: int) -> ExpertExecutionPlan | None:
-    """Check custom quotas against the count exchange before binding resources."""
-    if not isinstance(result, ExpertPlacement):
-        raise TypeError("A planner must return ExpertPlacement or None")
-    ranks = len(request.counts_by_source)
-    copies = result.copies_by_rank
-    if len(copies) != ranks:
-        raise ValueError("Expert placement needs a copy row for every EP rank")
-    width = len(copies[0])
-    if width > slots or any(len(row) != width for row in copies):
-        raise ValueError(f"Expert placement must use a uniform width within the {slots} available guest slots")
-    # Require Python ints for the wire format, excluding bool and objects with custom arithmetic.
-    # pylint: disable-next=unidiomatic-typecheck
-    if any(type(expert) is not int for row in copies for expert in row):
-        raise ValueError("Guest slots must identify integer logical experts")
-
-    config = ExpertReplicaConfig(len(request.counts_by_source[0]), ranks, width)
-    physical = tuple(physical_replica_slots(config, rank, row) for rank, row in enumerate(copies))
-    plan = ExpertExecutionPlan(config, request.counts_by_source, physical, result.dispatch_counts)
-    plan.validate()
-    if max(plan.destination_loads) > 2**31 - 1:
-        raise ValueError("Expert placement counts must fit the INT32 dispatch limit")
-    home = config.home_experts
-    # A zero-row guest has no producer. Use this same normalized table for
-    # host agreement, device copy targets and the published slot range.
-    active = tuple(row[:home] + tuple(expert if count else -1
-                                     for expert, count in zip(row[home:], loads[home:]))
-                   for row, loads in zip(physical, plan.destination_counts))
-    if not any(expert >= 0 for row in active for expert in row[home:]):
-        return None
-    return ExpertExecutionPlan(config, request.counts_by_source, active, plan.dispatch_counts)
 
 
 def remap_expert_ids(hidden, ids, sorted_ids, inverse):
