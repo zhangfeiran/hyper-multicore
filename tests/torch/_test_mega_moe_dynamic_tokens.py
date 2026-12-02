@@ -809,17 +809,18 @@ def _policy_snapshots(layer, weights, inputs, rank, device, checkpoint_output):
     probs.requires_grad_()
 
     def block(x, p):
-        return layer(x, ids, p, expert_weights=weights).sin()
+        value = layer(x, ids, p, expert_weights=weights)
+        return value, value.sin()
 
     if checkpoint_output:
-        output = checkpoint(block, hidden, probs, use_reentrant=False,
-                            context_fn=partial(mega_moe_checkpoint_contexts, output=checkpoint_output))
+        value, output = checkpoint(block, hidden, probs, use_reentrant=False,
+                                   context_fn=partial(mega_moe_checkpoint_contexts, output=checkpoint_output))
     else:
-        output = block(hidden, probs)
+        value, output = block(hidden, probs)
     operands = (hidden, probs, *weights)
     first = torch.autograd.grad(output, operands, dy, retain_graph=True)
     second = torch.autograd.grad(output, operands, dy)
-    return tuple(t.detach().cpu().contiguous().view(torch.uint8) for t in (output, *first, *second))
+    return tuple(t.detach().cpu().contiguous().view(torch.uint8) for t in (value, *first, *second))
 
 
 def test_activation_policy():
@@ -858,12 +859,25 @@ def test_activation_policy():
                                        numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=before),
                                        tuning_options=MegaMoeTuningOptions(dispatch_mode=mode))
                 try:
-                    with patch.object(bf16_autograd, "_replay_stage", wraps=bf16_autograd._replay_stage) as launches:
+                    copied = []
+                    store = bf16_autograd.store_activation
+
+                    def pack(operand, action):
+                        result = store(operand, action)
+                        if action == "offload":
+                            assert result.device.type == "cpu" and result.is_pinned()
+                            assert result.dtype == operand.dtype and result.shape == operand.shape
+                            copied.append(result.nbytes)
+                        return result
+
+                    with (patch.object(bf16_autograd, "_replay_stage", wraps=bf16_autograd._replay_stage) as launches,
+                          patch.object(bf16_autograd, "store_activation", side_effect=pack)):
                         snapshots = [_policy_snapshots(layer, weights, batch, rank, device, checkpoint_output)
                                      for batch in inputs]
                     stages = [call.args[2] for call in launches.call_args_list]
                     expected = [name for name, value in vars(policy).items() if value == "recompute"]
                     assert stages == expected * (2 * len(inputs)), stages
+                    assert bool(copied) == ("offload" in actions)
                 finally:
                     layer.close()
                 if refs is None:
@@ -875,7 +889,8 @@ def test_activation_policy():
                 dist.all_gather_object(failures, mismatches)
                 assert not any(failures), (mode, before, actions, failures)
                 records.append({"actions": actions, "before_fc2": before, "stages": stages,
-                                "checkpoint_output": checkpoint_output, "bitwise_tensors": sum(map(len, snapshots))})
+                                "checkpoint_output": checkpoint_output, "pinned_bytes_copied": sum(copied),
+                                "bitwise_tensors": sum(map(len, snapshots))})
         write_evidence({"status": "passed", "cases": records})
     finally:
         dist.destroy_process_group()

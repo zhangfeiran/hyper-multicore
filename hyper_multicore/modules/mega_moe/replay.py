@@ -1,12 +1,30 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
 """Compile activation recovery from the exact lowered forward plan and its worker owners."""
-from hyper_multicore.scheduler.config import EVENT_INVALID_ID, TaskDescC, TaskType
+from hyper_multicore.scheduler.config import (
+    EVENT_INVALID_ID, RuntimeConfigC, TaskDescC, TaskSplitValue, TaskType, validate_runtime_config,
+)
+from hyper_multicore.scheduler.graph import ComputeGraph
 from hyper_multicore.scheduler.runtime import allocate_runtime_config
 from hyper_multicore.scheduler.worker_queues import install_worker_queues
 from hyper_multicore.tasks.gmm import GroupedMatmulTaskMode
 
+from .spec import MegaMoeSpec
 
-def replay_stages(spec):
+
+def replay_stages(spec: MegaMoeSpec) -> dict[str, tuple[str, ...]]:
     """Yield ordered backward demands and the original nodes producing each value."""
     mx = spec.precision == "mxfp8"
     nodes = {
@@ -34,18 +52,23 @@ def _worker_tasks(cfg, cubes):
             yield [indices[index] for index in positions]
 
 
-def build_stage_replay(spec, graph, full, stage, nodes):
+def build_stage_replay(spec: MegaMoeSpec, graph: ComputeGraph, full: RuntimeConfigC,
+                       stage: str, nodes: tuple[str, ...]) -> RuntimeConfigC:
     """Cut incoming edges from owned tensors and preserve in-slice peer completion.
 
     A Dispatch-only slice needs a local wait for each received expert even when
     the source rank has zero tokens. Place these waits on Cube workers so no
     communication worker is blocked behind its own outstanding transfers.
     """
+    # Activation is a registered alias for either SwiGLU or SiTUGLU.
+    names = {graph.get_op(name).name: name for name in nodes}
     selected = {}
     start = 0
     for op in graph.topological_sort():
-        if op.name in nodes:
-            selected.update((index, op.name) for index in range(start, start + op.task_num))
+        if op.name in names:
+            if not op.task_num:
+                raise ValueError(f"MegaMoE replay node {op.name} has no lowered tasks")
+            selected.update((index, names[op.name]) for index in range(start, start + op.task_num))
         start += op.task_num
     if "combine" in nodes:
         selected[full.task_num] = "terminate"
@@ -70,7 +93,8 @@ def build_stage_replay(spec, graph, full, stage, nodes):
             if spec.precision == "bf16":
                 # Only port 2 is a read-only activation in the ordinary native ABI.
                 task.inputs[0].input_position = 2
-                if task.task_type == TaskType.TASK_GROUPED_MATMUL and task.extra_value_1 == GroupedMatmulTaskMode.BATCHED:
+                if (task.task_type == TaskType.TASK_GROUPED_MATMUL
+                        and task.extra_value_1 == GroupedMatmulTaskMode.BATCHED):
                     task.extra_value_1 = GroupedMatmulTaskMode.BATCHED_READY
         if spec.precision == "mxfp8" and name in ("swiglu_quant", "quant_x"):
             consumer = spec.activation_policy.gmm1 if stage == "dispatch" else spec.activation_policy.gmm2
@@ -98,4 +122,8 @@ def build_stage_replay(spec, graph, full, stage, nodes):
         cfg.task_index_num[kind] = len(flat)
         indices[:len(flat)] = flat
     cfg.task_num = len(selected) + fences
-    return install_worker_queues(cfg, queues[:cubes], queues[cubes:])
+    cfg = install_worker_queues(cfg, queues[:cubes], queues[cubes:])
+    values = TaskSplitValue(tp=1, ep=spec.ep_size, seq_size=spec.plan_tokens,
+                            all_expert_num=spec.num_experts, top_k=spec.top_k, dispatch_mode=spec.dispatch_mode)
+    validate_runtime_config(cfg, values, cubes)
+    return cfg

@@ -278,7 +278,7 @@ class MegaMoeExperts(MulticoreModule):
     @property
     def activation_policy(self) -> MegaMoeActivationPolicy:
         """Return the activation retention policy bound to this executor."""
-        return self._resource_group.specification["activation_policy"]
+        return self._resource_group.specification.get("activation_policy", DEFAULT_ACTIVATION_POLICY)
 
     @property
     def precision(self) -> str:

@@ -53,6 +53,7 @@ from hyper_multicore.scheduler.config import (
     TaskSplitValue,
 )
 from hyper_multicore.scheduler.graph import ComputeGraph
+from hyper_multicore.scheduler.runtime import serialize_runtime_config
 
 from ...diagnostics import _mega_moe_owner_options, _adapt_mega_moe_diagnostic_graph
 from ...probability import (
@@ -63,7 +64,6 @@ from ...schedule_policy import (
     MegaMoeSchedulePolicy, compact_graph,
 )
 from ...replay import build_stage_replay, replay_stages
-from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from ...spec import MegaMoeSpec
 from ...tensor_dump import attach_mega_moe_l1_view_resolvers
 from .activation import prepare_activation_tiling

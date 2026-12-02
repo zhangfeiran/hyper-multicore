@@ -98,6 +98,7 @@ MegaMoE 不接受 TP 大小参数。
 | `num_experts` | 必填 | 全局路由专家数 E，须能被 EP 大小整除 |
 | `top_k` | 必填 | 每个 token 选择的专家数 K |
 | `ep_group` | `None` | 独立单 rank 可省略；分布式作业显式指定 EP 组 |
+| `activation_policy` | `None` | 各个保存点的保留、重算或换出策略，见[激活重算与主存换出](#激活重算与主存换出) |
 | `precision` | `"bf16"` | 可选 `"bf16"` 或 `"mxfp8"`，硬件与权重要求见精度支持 |
 | `numerics_options` | `None` | 默认不裁剪、FC2 后加权，完整字段见数值配置 |
 | `tuning_options` | `None` | 使用默认执行策略，公开实验配置见执行调优 |
@@ -310,6 +311,50 @@ d_a = BF16(FP32(d_fc2_input) * p)
 反向使用未加权、已经舍入的 BF16 激活 a0 计算 dp，再将 FC2 输入梯度以 FP32 乘 p 并舍入为 BF16。
 它通过重算恢复未加权激活，不执行除以 p；因此 p=0 时仍计算对应的 dp。
 `dW2` 使用前向实际送入 FC2 的加权激活。checkpoint 重算执行相同的裁剪位置、概率位置和两处 BF16 舍入。
+
+## 激活重算与主存换出
+
+在构造执行器时传入不可变的 `MegaMoeActivationPolicy`。每个 EP rank 应传入相同策略。
+四个字段都默认 `"keep"`，可分别选择 `"recompute"` 或 `"offload"`。
+`offload` 把该次前向的张量复制到 pinned CPU 内存，反向恢复到原设备。示例在专家侧保留 Dispatch 结果，重算 GMM1，把 FC2 输入换到主存。
+
+```python
+from hyper_multicore import MegaMoeActivationPolicy, MegaMoeExperts
+
+policy = MegaMoeActivationPolicy(dispatch="keep", gmm1="recompute", activation="offload")
+experts = MegaMoeExperts(hidden_size=4096, intermediate_size=1408, num_experts=128,
+                         top_k=8, ep_group=ep_group, activation_policy=policy)
+```
+
+| 字段 | 跨前反向保存的值 | 选择 `recompute` 时执行的操作 |
+|---|---|---|
+| `dispatch` | 专家侧输入；MXFP8 为分组量化数据与 scale | 从原始 token 和这一次的确切映射重新展开，再做 Dispatch。MXFP8 随后做输入量化。 |
+| `gmm1` | gate/up 投影输出 | 读取专家输入与 W1，重跑 GMM1。 |
+| `activation` | 送入 FC2 的激活；MXFP8 包含数据与 scale | 从 gate/up 输出执行原激活，保留原裁剪、概率舍入及量化合同。 |
+| `gmm2` | FC2 后加权时，用于 dProbs 的逐路由未加权输出 | 从 FC2 输入重跑 GMM2 和 Combine，在源 rank 计算概率梯度。BF16 在 FC2 前加权时应使用默认 `keep`，该位置无需持有张量。 |
+
+每个配置只作用于需要梯度的调用。普通反向仍会 Dispatch 输出梯度。MXFP8 中，TN 权重梯度消费列轴，而重跑前向投影需要行轴。
+激活策略按消费者保留相应的量化轴。只恢复列轴时用新版 native 量化 worker。使用同一源码构建的 wheel 安装完整 adapter 和 vendor。
+当前入口面向普通专家的 Push/Pull。BF16 延用原激活和概率选项，MXFP8 延用主线的 FC2 后加权。HotReplica 使用既有的放置与 checkpoint 接口。
+
+### 与 PyTorch 层级 checkpoint 配合
+
+普通 `torch.utils.checkpoint.checkpoint` 重放它包围的函数。要让外层重算直接取回 MegaMoE 的 token-major 输出，
+给非重入 checkpoint 传入 `mega_moe_checkpoint_contexts`。原始 MegaMoE autograd 调用持有其策略选出的反向状态。
+外层重放恢复输出；真正计算专家梯度时才执行所选阶段。`output="keep"` 为默认，也可把这个额外的输出快照换到主存。
+
+```python
+from functools import partial
+from torch.utils.checkpoint import checkpoint
+from hyper_multicore import mega_moe_checkpoint_contexts
+
+value = checkpoint(block, hidden, use_reentrant=False,
+                   context_fn=partial(mega_moe_checkpoint_contexts, output="offload"))
+```
+
+上下文按 checkpoint 调用和模块调用顺序取回输出。所有 EP rank 应以相同方式包围确定性的代码。
+逻辑输入、参数版本及控制流遵守 PyTorch checkpoint 的重放约定。保留图的多次反向会重复执行策略指定的恢复工作。
+`offload` 在每设备独立的复制 stream 上提交非阻塞 D2H/H2D，以事件连接生产和消费 stream；主存占用随同时存活的调用数增长。
 
 ## 训练与资源管理
 

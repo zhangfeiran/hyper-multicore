@@ -1,4 +1,17 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
 """Exercise the public policy, pruned native queues and real PyTorch checkpoint hooks."""
 from types import SimpleNamespace
 
@@ -43,6 +56,9 @@ def test_native_slices(precision, arch, mode, projections):
         validate_runtime_config(replay, _build_task_values(spec), spec.num_cube_cores)
         assert serialize_runtime_config(replay)
         tasks = replay.all_tasks[:replay.task_num]
+        assert len(tasks) >= sum(graph.get_op(name).task_num for name in nodes) > 0
+        if stage == "activation" and precision == "bf16":
+            assert all(t.task_type == TaskType.TASK_SWI_GLU and t.inputs[0].input_position == 2 for t in tasks)
         transport = [t for t in tasks if t.task_type in (TaskType.TASK_SHMEM_PUT_MEM_SIGNAL, TaskType.TASK_SHMEM_GET_MEM)]
         assert bool(transport) == (stage in ("dispatch", "gmm2"))
         assert bool(replay.ready_event) == bool(transport)

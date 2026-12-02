@@ -26,7 +26,7 @@ import torch
 from hyper_multicore._loader import load_torch_npu
 from hyper_multicore.torch import ops as multicore_ops
 
-from ...activation_policy import DEFAULT_ACTIVATION_POLICY, load_activation, offload_completion, store_activation
+from ...activation_policy import DEFAULT_ACTIVATION_POLICY, load_activation, store_activation
 from ...probability_abi import ProbabilityPlane
 from ...probability import PROBABILITY_PLANES, probability_stride
 from .plan import MegaMoePlan, record_plan_stream
@@ -367,8 +367,6 @@ def _save_forward_state(
                           else store_activation(saved_dispatch, policy.dispatch))
         up_proj = store_activation(up_proj, policy.gmm1)
         activation = store_activation(activation, policy.activation)
-        if "offload" in vars(policy).values():
-            ctx.offload_event = offload_completion(output.device)
     ctx.save_for_backward(
         saved_dispatch,
         up_proj,
@@ -515,8 +513,6 @@ def _restore_activations(ctx, saved, permutation, gradient):
     spec, workspace = ctx.plan.spec, ctx.workspace
     policy, rows = spec.activation_policy, ctx.replay_capacity
     device = gradient.device
-    if hasattr(ctx, "offload_event"):
-        torch.npu.current_stream(device).wait_event(ctx.offload_event)
     dispatch = load_activation(saved.dispatch, policy.dispatch, device)
     up = load_activation(saved.up_proj, policy.gmm1, device)
     activation = load_activation(saved.activation, policy.activation, device)
@@ -755,8 +751,6 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
             policy = getattr(spec, "activation_policy", DEFAULT_ACTIVATION_POLICY)
             if policy.dispatch == "recompute":
                 saved_dispatch = None
-            elif policy.dispatch == "offload":
-                saved_dispatch = execution.dispatch[:capacity]
             elif spec.dispatch_mode == "pull":
                 saved_dispatch = execution.dispatch
             else:

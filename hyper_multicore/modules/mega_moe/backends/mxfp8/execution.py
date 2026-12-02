@@ -14,7 +14,7 @@ from .autograd import MXFP8ForwardState
 from .diagnostics import current_mx_profile_scope, mx_profile_capture_enabled, profile_mx_launch
 from .launch import launch_mxfp8_experts, prepare_mxfp8_launch
 from .weights import MXFP8PhysicalWeight
-from ...activation_policy import DEFAULT_ACTIVATION_POLICY, load_activation, offload_completion, store_activation
+from ...activation_policy import DEFAULT_ACTIVATION_POLICY, load_activation, store_activation
 from ...route import PreparedTopKRoute
 
 
@@ -26,7 +26,6 @@ class _ExecutionMetadata:
     probs_dtype: torch.dtype
     capacity: int = 0
     policy_active: bool = False
-    offload_event: Any = None
 
 
 def _quantized_buffers(rows: int, columns: int, experts: int, device: Any) -> tuple[torch.Tensor, ...]:
@@ -102,11 +101,12 @@ class MXFP8Execution:
             self._launch(buffers, plan.forward, events, plan)
             expert_output = workspace.routed_buffer[:route.routed_tokens.shape[0]]
             policy = getattr(spec, "activation_policy", DEFAULT_ACTIVATION_POLICY)
-            if (retain_backward and policy.gmm2 == "keep") or not self.nograd_no_clone:
+            if (retain_backward and policy.gmm2 != "recompute") or not self.nograd_no_clone:
                 expert_output = expert_output.clone()
             probabilities = probs.float().contiguous()
-            output = torch_npu.npu_moe_token_unpermute(expert_output, route.unpermute_mapping, probs=probabilities)
-            if (self.nograd_no_clone and not retain_backward
+            output = (torch_npu.npu_moe_token_unpermute(expert_output, route.unpermute_mapping, probs=probabilities)
+                      if probabilities.numel() else hidden.new_empty((0, spec.hidden_size)))
+            if (probabilities.numel() and self.nograd_no_clone and not retain_backward
                     and output.untyped_storage().data_ptr() == workspace.routed_buffer.untyped_storage().data_ptr()):
                 raise RuntimeError('No-grad MX unpermute output must not alias shared routed storage.')
             saved = ((x_col, x_col_scale, a_col, a_col_scale, up, expert_output, probabilities,
@@ -114,7 +114,6 @@ class MXFP8Execution:
                       metadata.dispatch_src_off, metadata.dispatch_size, metadata.combine_target_off,
                       metadata.combine_src_off, metadata.combine_size) if retain_backward else ())
             active = retain_backward and policy.enabled
-            event = None
             if active:
                 # The forward GMM consumes row quantization. The dW consumes an independently
                 # rounded column axis. Retain a row pair only for a requested projection replay.
@@ -128,12 +127,10 @@ class MXFP8Execution:
                     *(store_activation(t, policy.activation) for t in extra_a),
                     hidden if policy.dispatch == "recompute" else None,
                 )
-                if "offload" in vars(policy).values():
-                    event = offload_completion(device)
             return MXFP8ForwardState(
                 output.reshape_as(hidden), saved,
                 _ExecutionMetadata(plan, tuple(hidden.shape), route.routed_tokens.shape[0], probs.dtype,
-                                   capacity, active, event), workspace,
+                                   capacity, active), workspace,
             )
         finally:
             if not pull:
@@ -146,8 +143,6 @@ class MXFP8Execution:
         policy, rows, device = spec.activation_policy, meta.capacity, gradient.device
         x_col, xs_col, a_col, as_col, up, output, probs, mapping, group, *offsets = saved[:15]
         x_row, xs_row, a_row, as_row, hidden = saved[15:]
-        if meta.offload_event is not None:
-            torch.npu.current_stream(device).wait_event(meta.offload_event)
         empty = gradient.new_empty(0)
         buffers = [empty] * plan.forward.host.buffer_count
         buffers[6] = buffers[10] = group
@@ -210,7 +205,8 @@ class MXFP8Execution:
 
     def backward(self, gradient: torch.Tensor, saved: tuple[torch.Tensor, ...], metadata: _ExecutionMetadata,
                  weight1: MXFP8PhysicalWeight, weight2: MXFP8PhysicalWeight, *,
-                 forward_weight1=None, forward_weight2=None) -> tuple[torch.Tensor, ...]:
+                 forward_weight1: MXFP8PhysicalWeight | None = None,
+                 forward_weight2: MXFP8PhysicalWeight | None = None) -> tuple[torch.Tensor, ...]:
         """Run the backward graph on the saved route and current weights."""
         workspace = self.resources.workspace
         workspace.claim()
@@ -242,9 +238,10 @@ class MXFP8Execution:
         partial_dtype = torch.float32 if spec.partial_weight_grad_dtype == "float32" else torch.bfloat16
         dw1 = torch.zeros(weight1.logical_shape, dtype=partial_dtype, device=device)
         dw2 = torch.zeros(weight2.logical_shape, dtype=partial_dtype, device=device)
-        multicore_ops.mega_moe_unpermute_grad_out(
-            expert_output, gradient.reshape(-1, spec.hidden_size).contiguous(), mapping, probs, source, grad_probs,
-        )
+        if metadata.source_rows:
+            multicore_ops.mega_moe_unpermute_grad_out(
+                expert_output, gradient.reshape(-1, spec.hidden_size).contiguous(), mapping, probs, source, grad_probs,
+            )
         buffers = [
             dispatch, dispatch_target * spec.hidden_size, workspace.source_buffer if pull else source,
             dispatch_source * spec.hidden_size, dispatch_size * spec.hidden_size,
@@ -256,8 +253,8 @@ class MXFP8Execution:
         ]
         events = workspace.prepare_event_counters(forward=False)
         self._launch(buffers, plan.backward, events, plan, direction="backward")
-        grad_hidden = multicore_ops.moe_token_permute_grad(
+        grad_hidden = (multicore_ops.moe_token_permute_grad(
             workspace.routed_buffer[:metadata.source_rows], mapping,
             gradient.numel() // spec.hidden_size, spec.top_k,
-        )
+        ) if metadata.source_rows else gradient.new_empty(metadata.hidden_shape))
         return grad_hidden.reshape(metadata.hidden_shape), grad_probs.to(metadata.probs_dtype), dw1, dw2
