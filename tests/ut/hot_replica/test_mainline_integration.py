@@ -723,3 +723,34 @@ def test_device_route_bounds_are_part_of_ep_agreement():
     assert options(bounded)["planner_key"] != options(HotReplicaPlanner(device_route_bounds=(640, 8192)))["planner_key"]
     with pytest.raises(ValueError):
         HotReplicaPlanner(device_route_bounds=(640, 6144), receive_capacity_percent=110)
+
+
+@pytest.mark.parametrize("change", ["match", "order", "counts", "version", "weight"])
+def test_bounded_replay_checks_exact_route_without_activation_reuse(monkeypatch, change):
+    from hyper_multicore.modules.hot_replica import checkpoint as replay
+
+    monkeypatch.setattr(torch.npu, "current_stream", lambda _device: "stream")
+    owner = SimpleNamespace(num_experts=2)
+    ids = torch.tensor([[0, 1]], dtype=torch.int32)
+    counts = torch.ones(2, dtype=torch.int32)
+    values = torch.ones_like(ids, dtype=torch.float32)
+    version = [1]
+    tape = replay.ReplayCheckpoint(lambda: version[0])
+    forward, recompute = tape.contexts()
+    with forward:
+        assert not replay.is_non_reentrant_replay()
+        record, _ = replay.route_record(owner)
+        record.route, record.stream, record.autograd_mask = object(), "stream", 15
+        record.ids, record.supplied_counts = ids.clone(), counts.clone()
+        record.activation, record.inputs, record.input_versions = object(), (values, values), (0, 0)
+    if change == "version":
+        version[0] += 1
+    with recompute:
+        assert replay.is_non_reentrant_replay()
+        record, _ = replay.route_record(owner)
+        vote = replay.local_replay_vote(
+            record, values, ids.flip((1,)) if change == "order" else ids, values,
+            counts + 1 if change == "counts" else counts, owner,
+            route._INVALID_WEIGHT_MASK if change == "weight" else 15, route_only=True,
+        )
+        assert vote.tolist() == ([15] if change == "match" else [0])
