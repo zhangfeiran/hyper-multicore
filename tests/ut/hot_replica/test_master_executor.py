@@ -272,7 +272,8 @@ def test_a3_eio_full_fp32_bank_aligns_its_suffix_for_odd_expert_strides():
 
 
 @pytest.mark.parametrize("layout", ["EIO", "EOI"])
-def test_bounded_owner_and_guest_partial_addresses_share_the_leased_suffix(monkeypatch, layout):
+@pytest.mark.parametrize("deferred", [False, True])
+def test_bounded_owner_and_guest_partial_addresses_share_the_leased_suffix(monkeypatch, layout, deferred):
     home = 8
     shapes = ((16, 8), (4, 16)) if layout == "EIO" else ((8, 16), (16, 4))
     banks = tuple(torch.zeros((3 * home, *shape), dtype=torch.bfloat16) for shape in shapes)
@@ -281,12 +282,24 @@ def test_bounded_owner_and_guest_partial_addresses_share_the_leased_suffix(monke
     pipeline = ReplicaPipeline(pool)
     pipeline.storage = torch.zeros(65536, dtype=torch.int32)
     bridge = Mock()
+    if not deferred:
+        bridge.prepare_w13 = None
     bridge.bounded_gradients.side_effect = lambda plan, headers, rank: headers.view(torch.int64)
+    bridge.deferred_w13_gradients.side_effect = bridge.bounded_gradients.side_effect
     monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda device: None), raising=False)
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: None)
     with patch("hyper_multicore.modules.hot_replica.pipeline.load_native_extension", return_value=bridge):
         headers = pipeline._gradient_table(binding, tuple(w[:home].clone() for w in banks)).view(2, 16)
-    _, first, second, _ = bridge.clear_empty_owners.call_args.args
+    if deferred:
+        _, first, second, leases, acks, rank, epoch = bridge.prepare_w13.call_args.args
+        assert leases is pipeline.w13_leases and leases.shape == (8, 16)
+        assert (rank, epoch) == (0, binding.gradient_epoch)
+        assert acks.data_ptr() == pipeline.storage[16 * home * 16:].data_ptr()
+        assert acks.numel() == 2 * 16 * home * 16
+        bridge.bounded_gradients.assert_not_called()
+    else:
+        _, first, second, _ = bridge.clear_empty_owners.call_args.args
+        assert pipeline.w13_leases is None
     # W2 is the first protocol record. The entire BF16 guest weight prefix
     # stays outside both the clear and the TN/remote reader address range.
     for header, band, bank in zip(headers, (second, first), reversed(banks)):

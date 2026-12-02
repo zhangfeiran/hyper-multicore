@@ -134,20 +134,83 @@ __global__ __aicore__ void RequireAdmitted(GM_ADDR wire, GM_ADDR plan, int rank,
     Trap();
 }
 
+constexpr int lineWords = 16;
+__aicore__ inline void RefreshLine(__gm__ int *line) {
+  GlobalTensor<int> data;
+  data.SetGlobalBuffer(line);
+  DataCacheCleanAndInvalid<int, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(data);
+}
+
+__aicore__ inline int ReadEpoch(__gm__ int *line) {
+  RefreshLine(line);
+  return *reinterpret_cast<__gm__ volatile int *>(line);
+}
+
+// The pool completion event orders this block after the preceding local backward.
+// A submitted guest always waited for W2. Preparation cancelled before submission
+// never published partials and therefore has no W13 reader to wait for.
+__aicore__ inline void RetireW13(__gm__ int *lease, __gm__ int *acks, int slot) {
+  const int epoch = lease[0];
+  if (!epoch) return;
+  auto w13 = acks + (lease[1] * home + slot) * lineWords;
+  if (ReadEpoch(w13) < epoch && ReadEpoch(w13 + ranks * home * lineWords) >= epoch) {
+    while (ReadEpoch(w13) < epoch) {}
+  }
+}
+
+__global__ __aicore__ void DrainW13(__gm__ int *leases, __gm__ int *acks) {
+  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+  const int slot = GetBlockIdx();
+  auto lease = leases + slot * lineWords;
+  RefreshLine(lease);
+  RetireW13(lease, acks, slot);
+  lease[0] = 0;
+  RefreshLine(lease);
+}
+
 // TN overwrites every populated owner matrix. A remotely served owner with no
 // local rows is the only merge input that must start from zero.
-__global__ __aicore__ void ClearEmptyOwners(__gm__ int *plan, __gm__ float *first, __gm__ float *second, int rank) {
+template <bool deferW13>
+__global__ __aicore__ void ClearEmptyOwners(__gm__ int *plan, __gm__ float *first, __gm__ float *second, int rank,
+                                           __gm__ int *leases, __gm__ int *acks, int epoch) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
   const int owner = GetBlockIdx() % home;
   const int matrix = GetBlockIdx() / home;
   if (!plan[0] || !plan[1]) return;
-  for (int source = 0; source < ranks; ++source)
-    if (plan[rank * row_len + 24 + source * stride + owner]) return;
+  auto local = plan + rank * row_len;
+  auto lease = leases;
+  if (deferW13 && matrix == 0) {
+    lease += owner * lineWords;
+    RefreshLine(lease);
+    const int expert = local[16 + owner];
+    if (expert >= 0) {
+      // Bounded placement never lends and borrows on the same rank.
+      RetireW13(lease, acks, owner);
+      lease[1] = expert / home;
+      lease[0] = epoch;
+      RefreshLine(lease);
+      return;
+    }
+  }
+  bool has_rows = false;
+  for (int source = 0; source < ranks; ++source) {
+    if (local[24 + source * stride + owner]) {
+      if (!deferW13 || matrix || !lease[0]) return;
+      has_rows = true;
+      break;
+    }
+  }
   bool touched = false;
   for (int peer = 0; peer < ranks; ++peer)
     for (int guest = 0; guest < home; ++guest)
       touched |= plan[peer * row_len + 16 + guest] == rank * home + owner;
   if (!touched) return;
+  if (deferW13 && matrix == 0 && lease[0]) {
+    RetireW13(lease, acks, owner);
+    lease[0] = 0;
+    RefreshLine(lease);
+  }
+  if (has_rows) return;
   constexpr int chunk = 8192;
   const int area = (matrix ? 1 : 2) * 4096 * 1408;
   TPipe pipe;
@@ -216,7 +279,7 @@ __global__ __aicore__ void RestoreVectorWorkers(GM_ADDR image, GM_ADDR gradient,
 
 // Pointer fields have a fixed shape. The device supplies the edge count, compact edges,
 // owner scratch mapping and ACK destinations required by replica_gradient_bands.h.
-__global__ __aicore__ void GradientTable(GM_ADDR plan, GM_ADDR headers, GM_ADDR output, int rank) {
+__global__ __aicore__ void GradientTable(GM_ADDR plan, GM_ADDR headers, GM_ADDR output, int rank, bool deferW13) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
   TPipe pipe;
   TBuf<TPosition::VECCALC> storage;
@@ -255,7 +318,9 @@ __global__ __aicore__ void GradientTable(GM_ADDR plan, GM_ADDR headers, GM_ADDR 
         mapping[slot] = slot + 1;
       }
       int expert = rows[rank * row_len + 16 + slot];
-      mapping[home + slot] = expert < 0 ? ~uint64_t(0) : uint64_t(expert / home);
+      // Only the guest-side terminal wait consumes this field. Owner-side
+      // merge, ready flags and ACK publication still use the complete edges.
+      mapping[home + slot] = expert < 0 || (deferW13 && matrix == 1) ? ~uint64_t(0) : uint64_t(expert / home);
     }
   }
   GlobalTensor<uint64_t> result;
@@ -283,11 +348,25 @@ extern "C" void hmc_bounded_route(void *stream, unsigned char *wire, unsigned ch
 }
 extern "C" void hmc_bounded_gradients(void *stream, unsigned char *rows, unsigned char *headers, unsigned char *output,
                                       int rank) {
-  GradientTable<<<1, nullptr, stream>>>(rows, headers, output, rank);
+  GradientTable<<<1, nullptr, stream>>>(rows, headers, output, rank, false);
+}
+
+extern "C" void hmc_deferred_w13_gradients(void *stream, unsigned char *rows, unsigned char *headers,
+                                           unsigned char *output, int rank) {
+  GradientTable<<<1, nullptr, stream>>>(rows, headers, output, rank, true);
 }
 
 extern "C" void hmc_clear_empty_owners(void *stream, int *rows, float *first, float *second, int rank) {
-  ClearEmptyOwners<<<2 * home, nullptr, stream>>>(rows, first, second, rank);
+  ClearEmptyOwners<false><<<2 * home, nullptr, stream>>>(rows, first, second, rank, nullptr, nullptr, 0);
+}
+
+extern "C" void hmc_prepare_w13(void *stream, int *rows, float *first, float *second, int *leases, int *acks,
+                                int rank, int epoch) {
+  ClearEmptyOwners<true><<<2 * home, nullptr, stream>>>(rows, first, second, rank, leases, acks, epoch);
+}
+
+extern "C" void hmc_drain_w13(void *stream, int *leases, int *acks) {
+  DrainW13<<<home, nullptr, stream>>>(leases, acks);
 }
 
 extern "C" void hmc_require_replay(void *stream, int *votes) {

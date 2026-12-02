@@ -99,6 +99,7 @@ class ReplicaPipeline:
         self.shared_layouts = shared_layouts
         self.storage = None
         self.device_peers = None
+        self.w13_leases = None
         self.epoch = 0
         self.resident = None
         self.streams = []
@@ -116,7 +117,20 @@ class ReplicaPipeline:
 
     def invalidate(self):
         """Forget prepared weights after a generic bank write."""
+        self.drain_w13()
         self.resident = None
+
+    def _ack_lines(self):
+        words = self.pool.ranks * self.pool.local_experts * _LINE_WORDS
+        return self.storage[words:3 * words]
+
+    def drain_w13(self):
+        """Retire outstanding guest reads before a different protocol reuses the bank."""
+        if self.w13_leases is not None:
+            bridge = load_native_extension("_hot_replica_shared_bridge")
+            bridge.drain_w13(self.w13_leases, self._ack_lines())
+            self.w13_leases.record_stream(torch.npu.current_stream(self.pool.device))
+            self.w13_leases = None
 
     def allocate(self):
         """Clear peer words once after the symmetric allocation or a heap restart."""
@@ -156,6 +170,8 @@ class ReplicaPipeline:
     def begin(self, weights, binding, backward):
         """Publish projection epochs directly to their current guest consumers."""
         pool = self.pool
+        if self.w13_leases is not None and getattr(binding, "device_plan", None) is None:
+            self.drain_w13()
         self.epoch += 1
         if self.epoch > _MAX_EPOCH:
             raise RuntimeError("HotReplica replica epochs exhausted")
@@ -281,9 +297,7 @@ class ReplicaPipeline:
             # an expert has no guest producers in this lease. Its local TN and merge
             # can use the guest dW suffix after the previous lease's peer ACKs.
             bands = tuple(w[-2 * home:].view(home, -1).view(torch.float32) for w in bank)
-            load_native_extension("_hot_replica_shared_bridge").clear_empty_owners(
-                plan, *bands, pool.rank,
-            )
+            gradient_table = self._prepare_bounded_bands(plan, bands, binding.gradient_epoch)
         rank_lines = pool.ranks * home * _LINE_WORDS
         bands_start = 3 * rank_lines + 2 * home * _LINE_WORDS
         band_layouts = tuple(_band_layout(grad.shape[1:])
@@ -327,12 +341,25 @@ class ReplicaPipeline:
             metadata = _words_tensor((protocol, 3, 3 + len(records[0]), *records[0], *records[1]), pool.device)
         else:
             headers = _words_tensor((*records[0], *records[1]), pool.device)
-            metadata = load_native_extension("_hot_replica_shared_bridge").bounded_gradients(plan, headers, pool.rank)
+            metadata = gradient_table(plan, headers, pool.rank)
         stream = torch.npu.current_stream(pool.device)
         for tensor in (*retained, metadata):
             tensor.record_stream(stream)
         binding.gradient_storage = (*retained, metadata)
         return metadata
+
+    def _prepare_bounded_bands(self, plan, bands, epoch):
+        bridge = load_native_extension("_hot_replica_shared_bridge")
+        prepare = getattr(bridge, "prepare_w13", None)
+        if prepare is None:
+            self.drain_w13()
+            bridge.clear_empty_owners(plan, *bands, self.pool.rank)
+            return bridge.bounded_gradients
+        if self.w13_leases is None:
+            self.w13_leases = torch.zeros((self.pool.local_experts, _LINE_WORDS), dtype=torch.int32,
+                                          device=self.pool.device)
+        prepare(plan, *bands, self.w13_leases, self._ack_lines(), self.pool.rank, epoch)
+        return bridge.deferred_w13_gradients
 
     def _host_gradient_edges(self, binding, bf16_partials):
         """Encode the edges of a host-selected plan in the band return order."""

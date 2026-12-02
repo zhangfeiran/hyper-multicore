@@ -186,6 +186,7 @@ class SharedExpertPool:
         for tensor, replacement, (shape, tensor_dtype) in zip(tensors, replacements, specs):
             if replacement.current is not tensor or tuple(tensor.shape) != shape or tensor.dtype != tensor_dtype:
                 raise RuntimeError("HotReplica bank restart mapping does not match committed storage")
+        self._drain_w13()
         return bool(self.weights)
 
     def validate_restarted_allocations(
@@ -348,9 +349,20 @@ class SharedExpertPool:
         if keep is not None and not keep():
             self.graphs.discard(ctx)
 
+    def _drain_w13(self):
+        if self.pipeline is None or self.pipeline.w13_leases is None:
+            return
+        stream = torch.npu.current_stream(self.device)
+        if self.used:
+            stream.wait_event(self.completion_event)
+        self.pipeline.drain_w13()
+        self.completion_event.record(stream)
+        self.completion_stream = stream
+
     def _wait_for_close(self):
         if self.in_use or self.graphs:
             raise RuntimeError("Cannot close HotReplica banks while a call or graph owns them")
+        self._drain_w13()
         if self.used:
             self.completion_event.synchronize()
 

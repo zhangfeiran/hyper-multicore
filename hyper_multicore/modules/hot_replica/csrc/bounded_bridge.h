@@ -8,8 +8,10 @@ extern "C" void hmc_bounded_route_with_stride(void *, uint8_t *, uint8_t *, uint
                                               int, int, int, int, bool, int);
 extern "C" void hmc_bounded_publish(void *, int *, uint64_t *, int *, int *, int, int, int, int, int);
 extern "C" void hmc_bounded_gradients(void *, uint8_t *, uint8_t *, uint8_t *, int);
-
+extern "C" void hmc_deferred_w13_gradients(void *, uint8_t *, uint8_t *, uint8_t *, int);
 extern "C" void hmc_clear_empty_owners(void *, int *, float *, float *, int);
+extern "C" void hmc_prepare_w13(void *, int *, float *, float *, int *, int *, int, int);
+extern "C" void hmc_drain_w13(void *, int *, int *);
 
 extern "C" void hmc_require_replay(void *, int *);
 extern "C" void hmc_restore_vector_workers(void *, uint8_t *, uint8_t *, uint32_t);
@@ -93,12 +95,15 @@ inline void require_replay(Tensor votes) {
     return 0;
   });
 }
-inline void clear_empty_owners(Tensor rows, Tensor first, Tensor second, int rank) {
+inline void check_bands(const Tensor &rows, const Tensor &first, const Tensor &second, int rank) {
   constexpr int area = 4096 * 1408;
   check(rows, at::kInt, {16, 280}, rows.device());
   check(first, at::kFloat, {8, 2 * area}, rows.device());
   check(second, at::kFloat, {8, area}, rows.device());
   TORCH_CHECK(rank >= 0 && rank < 16, "Invalid owner rank");
+}
+inline void clear_empty_owners(Tensor rows, Tensor first, Tensor second, int rank) {
+  check_bands(rows, first, second, rank);
   c10::DeviceGuard guard(rows.device());
   auto stream = c10_npu::getCurrentNPUStream().stream(false);
   at_npu::native::OpCommand::RunOpApi("HyperMulticoreClearEmptyOwners", [=]() -> int {
@@ -106,6 +111,34 @@ inline void clear_empty_owners(Tensor rows, Tensor first, Tensor second, int ran
     return 0;
   });
 }
+inline void check_leases(const Tensor &leases, const Tensor &acks, at::Device device) {
+  check(leases, at::kInt, {8, 16}, device);
+  check(acks, at::kInt, {2 * 16 * 8 * 16}, device);
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(leases.data_ptr()) % 64 == 0 &&
+                reinterpret_cast<uintptr_t>(acks.data_ptr()) % 64 == 0, "Expected aligned W13 lease and ACK lines");
+}
+inline void prepare_w13(Tensor rows, Tensor first, Tensor second, Tensor leases, Tensor acks, int rank, int epoch) {
+  check_bands(rows, first, second, rank);
+  check_leases(leases, acks, rows.device());
+  TORCH_CHECK(epoch > 0, "Invalid W13 lease epoch");
+  c10::DeviceGuard guard(rows.device());
+  auto stream = c10_npu::getCurrentNPUStream().stream(false);
+  at_npu::native::OpCommand::RunOpApi("HyperMulticorePrepareW13", [=]() -> int {
+    hmc_prepare_w13(stream, rows.data_ptr<int>(), first.data_ptr<float>(), second.data_ptr<float>(),
+                    leases.data_ptr<int>(), acks.data_ptr<int>(), rank, epoch);
+    return 0;
+  });
+}
+inline void drain_w13(Tensor leases, Tensor acks) {
+  check_leases(leases, acks, leases.device());
+  c10::DeviceGuard guard(leases.device());
+  auto stream = c10_npu::getCurrentNPUStream().stream(false);
+  at_npu::native::OpCommand::RunOpApi("HyperMulticoreDrainW13", [=]() -> int {
+    hmc_drain_w13(stream, leases.data_ptr<int>(), acks.data_ptr<int>());
+    return 0;
+  });
+}
+template <bool deferW13>
 inline Tensor gradients(Tensor rows, Tensor headers, int rank) {
   check(rows, at::kInt, {16, 280}, rows.device());
   check(headers, at::kByte, {256}, rows.device());
@@ -114,7 +147,8 @@ inline Tensor gradients(Tensor rows, Tensor headers, int rank) {
   auto output = at::empty({1092}, rows.options().dtype(at::kLong));
   auto stream = c10_npu::getCurrentNPUStream().stream(false);
   at_npu::native::OpCommand::RunOpApi("HyperMulticoreBoundedGradientTable", [=]() -> int {
-    hmc_bounded_gradients(stream, bytes(rows), bytes(headers), bytes(output), rank);
+    auto launch = deferW13 ? hmc_deferred_w13_gradients : hmc_bounded_gradients;
+    launch(stream, bytes(rows), bytes(headers), bytes(output), rank);
     return 0;
   });
   return output;

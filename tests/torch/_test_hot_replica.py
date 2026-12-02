@@ -20,6 +20,7 @@ from itertools import product
 import json
 import os
 from pathlib import Path
+import time
 import weakref
 
 import pytest
@@ -498,6 +499,66 @@ def test_bounded_route_physical_slots():
         assert torch.equal(padded, compact)
         assert torch.equal(small_counts.view(16, 16, 13), counts.view(16, 16, 16)[:, :, :13])
         assert torch.equal(small_ids, ids // 16 * 13 + ids % 16)
+    _check_w13_slot_reuse(bridge)
+
+
+def _check_w13_slot_reuse(bridge):
+    """Hold back a real ACK on a second stream while the next owner tries to zero the same slot."""
+    area = 4096 * 1408
+    w13 = torch.full((8, 2 * area), 7.0, device="npu", dtype=torch.float32)
+    w2 = torch.empty((8, area), device="npu", dtype=torch.float32)
+    leases = torch.zeros((8, 16), device="npu", dtype=torch.int32)
+    acks = torch.zeros(2 * 16 * 8 * 16, device="npu", dtype=torch.int32)
+    lines = acks.view(2, 16, 8, 16)
+    plan = torch.zeros((16, 280), dtype=torch.int32)
+    plan[:, 0] = 1
+    plan[:, 16:24] = -1
+    idle = plan.npu()
+    plan[:, 1] = 1
+    plan[0, 17] = 3 * 8
+    guest = plan.npu()
+    headers = torch.arange(32, dtype=torch.int64, device="npu").view(torch.uint8)
+    for rank in (0, 3):
+        ordinary = bridge.bounded_gradients(guest, headers, rank).cpu()
+        delayed = bridge.deferred_w13_gradients(guest, headers, rank).cpu()
+        offset = int(ordinary[2])
+        owners = offset + 16 + 4 * int(ordinary[offset + 11]) + 8
+        ordinary[owners:owners + 8] = -1
+        assert torch.equal(ordinary, delayed)
+    bridge.prepare_w13(guest, w13, w2, leases, acks, 0, 5)
+    bridge.prepare_w13(idle, w13, w2, leases, acks, 0, 6)
+    plan[0, 17] = -1
+    plan[2, 16] = 4  # write another physical slot
+    bridge.prepare_w13(plan.npu(), w13, w2, leases, acks, 0, 7)
+    assert leases[1, :2].cpu().tolist() == [5, 3]
+    # Stale epoch, wrong owner and wrong slot each leave the real dependency pending.
+    lines[1, 3, 1, 0] = 5
+    lines[0, 3, 1, 0] = 4
+    lines[0, 2, 1, 0] = 50
+    lines[0, 3, 0, 0] = 50
+    plan[2, 16] = 1  # empty owner needs the previous guest's physical slot
+    owner = plan.npu()
+    publish = torch.npu.Stream()
+    ready, done = torch.npu.Event(), torch.npu.Event()
+    ack = torch.tensor([5], dtype=torch.int32, pin_memory=True)
+    seen = torch.empty(1, dtype=torch.float32, pin_memory=True)
+    ready.record()
+    ready.synchronize()
+    bridge.prepare_w13(owner, w13, w2, leases, acks, 0, 8)
+    done.record()
+    with torch.npu.stream(publish):
+        seen.copy_(w13[1, :1], non_blocking=True)
+        publish.synchronize()
+        time.sleep(0.02)
+        blocked = not done.query()
+        lines[0, 3, 1, :1].copy_(ack, non_blocking=True)
+    done.synchronize()
+    assert blocked and seen.item() == 7.0
+    assert leases[1, 0].item() == 0 and w13[1].count_nonzero().item() == 0
+    # Simulate preparation cancelled before the backward kernel was submitted.
+    bridge.prepare_w13(guest, w13, w2, leases, acks, 0, 9)
+    bridge.drain_w13(leases, acks)
+    assert leases[:, 0].count_nonzero().item() == 0
 
 
 def _check_bounded_vector_workers(bridge, rows, cubes, home_only):
