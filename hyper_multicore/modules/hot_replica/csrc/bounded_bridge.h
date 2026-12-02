@@ -1,6 +1,7 @@
 // Copyright 2026 Huawei Technologies Co., Ltd. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 
 extern "C" void hmc_bounded_route(void *, uint8_t *, uint8_t *, uint8_t *, uint8_t *, uint8_t *, int, int, int, int,
                                   int, int, bool);
@@ -64,11 +65,18 @@ inline void publish(Tensor rows, Tensor peers, Tensor first, Tensor second, int 
   constexpr int area = 4096 * 1408;
   TORCH_CHECK(first.numel() == 16 * area && second.numel() == 8 * area, "Invalid replica projection shape");
   c10::DeviceGuard guard(rows.device());
-  auto stream = c10_npu::getCurrentNPUStream().stream(false);
+  const auto npu_stream = c10_npu::getCurrentNPUStream();
+  const auto stream = npu_stream.stream(false);
+  // FSDP can resize the unsharded storage as soon as the caller returns.
+  // Snapshot the current allocation and order its reuse after the MTE reads.
+  auto *first_data = static_cast<int *>(first.data_ptr());
+  auto *second_data = static_cast<int *>(second.data_ptr());
+  TORCH_CHECK(first_data && second_data, "Bounded publication requires materialized expert weights");
+  c10_npu::NPUCachingAllocator::recordStream(first.storage().data_ptr(), npu_stream);
+  c10_npu::NPUCachingAllocator::recordStream(second.storage().data_ptr(), npu_stream);
   at_npu::native::OpCommand::RunOpApi("HyperMulticoreBoundedPublish", [=]() -> int {
-    hmc_bounded_publish(stream, rows.data_ptr<int>(), reinterpret_cast<uint64_t *>(peers.data_ptr()),
-                        reinterpret_cast<int *>(first.data_ptr()), reinterpret_cast<int *>(second.data_ptr()), rank,
-                        epoch, area, area / 2, 8);
+    hmc_bounded_publish(stream, rows.data_ptr<int>(), reinterpret_cast<uint64_t *>(peers.data_ptr()), first_data,
+                        second_data, rank, epoch, area, area / 2, 8);
     return 0;
   });
 }
