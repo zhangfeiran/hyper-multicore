@@ -841,7 +841,7 @@ def test_activation_policy():
     try:
         for before in (False, True):
             refs = None
-            for actions, checkpoint_output in (
+            cases = [
                 (("keep", "keep", "keep", "keep"), None),
                 (("keep", "recompute", "keep", "keep"), None),
                 (("recompute", "keep", "offload", "keep"), None),
@@ -849,7 +849,13 @@ def test_activation_policy():
                 (("offload", "recompute", "offload", "keep" if before else "recompute"), "offload"),
                 (("recompute", "recompute", "recompute", "keep" if before else "recompute"), None),
                 (("offload", "offload", "offload", "keep" if before else "offload"), None),
-            ):
+            ]
+            if not before:
+                cases.extend([
+                    (("keep", "keep", "keep", "recompute"), None),
+                    (("keep", "recompute", "keep", "recompute"), None),
+                ])
+            for actions, checkpoint_output in cases:
                 policy = MegaMoeActivationPolicy(*actions)
                 if rank == 0:
                     print("activation policy", mode, before, actions, checkpoint_output, flush=True)
@@ -865,7 +871,8 @@ def test_activation_policy():
                     def pack(operand, action):
                         result = store(operand, action)
                         if action == "offload":
-                            assert result.device.type == "cpu" and result.is_pinned()
+                            assert result.device.type == "cpu"
+                            assert not result.numel() or result.is_pinned()
                             assert result.dtype == operand.dtype and result.shape == operand.shape
                             copied.append(result.nbytes)
                         return result
