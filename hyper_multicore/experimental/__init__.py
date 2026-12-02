@@ -26,12 +26,17 @@ from hyper_multicore.modules.hot_replica.planner import HotReplicaPlanner
 from ._mega_moe import MegaMoeTuningOptions, MegaMoeSchedulerOptions
 
 __all__ = [
+    "DistributedMegaMuon", "MuonShardPlan",
     "MegaMoeTuningOptions", "MegaMoeSchedulerOptions",
     "BasePlanner", "ExpertPlacement", "PlacementRequest", "HotReplicaPlanner", "mega_muon_ns", "muon_nesterov_step", "apply_muon_update_",
 ]
 
 
 def __getattr__(name):
+    if name in ("DistributedMegaMuon", "MuonShardPlan"):
+        from hyper_multicore.modules.mega_muon import distributed
+
+        return getattr(distributed, name)
     if name == "mega_muon_ns":
         from hyper_multicore.modules.mega_muon.function import mega_muon_ns
 

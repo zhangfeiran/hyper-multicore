@@ -130,3 +130,27 @@ updates = mega_muon_ns([q_weight_grad, mlp_weight_grad],
 满足上述融合条件的相邻矩阵可共享一次多轮内核提交。每个矩阵沿短边计算 Gram，矩阵间通过独立事件计数推进，输出恢复原方向。A3 在每个 Cube 平均最多 8 个矩形更新宏块且窗口总数最多 160 个时按单宏块分配任务，较大窗口每个任务最多包含 4 个宏块。输入归一化和事件缓冲区清零在当前流上单独执行。其余浮点矩阵逐个调用 `newton_schulz`。
 
 对于 BF16 的 `m × n` 矩阵（`m ≤ n`），四个矩阵缓冲区共占 `4m(m+n)` 字节。默认按 256 MiB 分窗口，单个更大的矩阵独占一个窗口。显式传入正整数 `max_matrix_buffer_bytes` 时，超过预算的单个矩阵会在执行前报错。窗口预算仅覆盖四个矩阵缓冲区。输入、先前窗口仍被引用的结果、运行计划、事件计数和分配器缓存都可能增加整卡峰值。
+
+## 分布式 MegaMuon
+
+同一分片组按一致顺序提交批次。每个张量指定完整形状、切分维度和组内计算 owner，单轴可为行、列或高维矩阵批次中的一维，要求各 rank 的分片等大且非空。不同张量可以分给不同 owner，某些 rank 可以没有计算任务。
+
+```python
+from functools import partial
+from hyper_multicore.experimental import DistributedMegaMuon, MuonShardPlan, mega_muon_ns
+
+pipeline = DistributedMegaMuon(shard_group)
+compute = partial(mega_muon_ns, coefficients=ns_coefficients, epsilon=ns_epsilon)
+try:
+    for shapes, owners, shard_dims, bf16_shards, apply in batches:
+        plan = MuonShardPlan(shard_group, shapes, owners, shard_dims)
+        pipeline.submit(plan, bf16_shards, compute=compute, apply=apply)
+    pipeline.finish()
+except Exception:
+    pipeline.abort()
+    raise
+```
+
+这里的 `compute` 示例用于二维矩阵，调用方也可提供含逻辑矩阵变换、原有 NS 选型及缩放的函数。它按 `plan.owned` 的参数顺序接收完整张量。每组两次异步 all-to-all，先将 BF16 动量更新分片送往 owner，再将 owner 的结果按原切分维度发回。计算流在相邻批次间交叠下一次 dispatch、当前计算与上一次回传，尾批以 `finish()` 收敛。同一条流上消费 `apply` 收到的临时视图，若要保留则自行复制。
+
+HyperParallel 可直接配置 `Muon(compute_backend="distributed_mega_muon")`。HP 持有参数、FP32 动量、owner 选择和写回规则；HMC 持有上述流水与缓冲。packed Swap 可跨动量分区续接同一条流水。收发使用传入的 ProcessGroup，可同时服务同一训练中的不同分片组。
