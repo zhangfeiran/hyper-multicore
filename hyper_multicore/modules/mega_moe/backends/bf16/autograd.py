@@ -27,6 +27,7 @@ from hyper_multicore._loader import load_torch_npu
 from hyper_multicore.torch import ops as multicore_ops
 
 from ...activation_policy import DEFAULT_ACTIVATION_POLICY, load_activation, store_activation
+from ...replay import ACTIVATION_GMM2
 from ...probability_abi import ProbabilityPlane
 from ...probability import PROBABILITY_PLANES, probability_stride
 from .plan import MegaMoePlan, record_plan_stream
@@ -482,21 +483,21 @@ def _launch_forward_kernel(
         )
 
 
-def _replay_stage(ctx, saved, stage, source, destination):
+def _replay_stage(ctx, saved, stage, source, *, dispatch=None, up=None, activation=None, down=None):
     """Launch only the selected native tasks with their original math and transfer layout."""
     plan, workspace = ctx.plan, ctx.workspace
     spec = plan.spec
     runtime = plan.replay_configs[stage]
-    communication = stage in ("dispatch", "gmm2")
+    communication = dispatch is not None or down is not None
     events = (_plan_events(workspace, plan, forward=True) if communication else
               torch.zeros(workspace.event_counter_bytes, dtype=torch.uint8, device=source.device))
     # Keep saved read-only operands off the mutable output ports of the forward op.
     dummy = source.new_empty((1, 1))
-    dispatch = destination if stage == "dispatch" else dummy
-    up = destination if stage == "gmm1" else dummy
-    act = destination if stage == "activation" else dummy
-    down = destination if stage == "gmm2" else dummy
-    combine = workspace.routed_buffer if stage == "gmm2" else dummy
+    combine = workspace.routed_buffer if down is not None else dummy
+    dispatch = dispatch if dispatch is not None else dummy
+    up = up if up is not None else dummy
+    act = activation if activation is not None else dummy
+    down = down if down is not None else dummy
     record_plan_stream(plan, runtime, stream=workspace.lease_stream)
     multicore_ops.mega_moe(
         dispatch, saved.dispatch_target_off, _native_source(source), saved.dispatch_src_off,
@@ -536,21 +537,26 @@ def _restore_activations(ctx, saved, permutation, gradient):
                 hidden.contiguous(), mapping, probs, source, ordered_probs)
         dispatch = (workspace.expert_buffer[:rows] if spec.dispatch_mode == "push"
                     else hidden.new_empty((rows, spec.hidden_size)))
-        _replay_stage(ctx, saved, "dispatch", source, dispatch)
+        _replay_stage(ctx, saved, "dispatch", source, dispatch=dispatch)
         if spec.dispatch_mode == "push":
             # The ordinary backward Dispatch writes dY into this symmetric buffer.
             dispatch = dispatch.clone()
     if up is None:
         up = gradient.new_empty((rows, 2 * spec.intermediate_size))
-        _replay_stage(ctx, saved, "gmm1", dispatch, up)
+        _replay_stage(ctx, saved, "gmm1", dispatch, up=up)
+    fused_tail = ACTIVATION_GMM2 in ctx.plan.replay_configs
     if activation is None:
         activation = gradient.new_empty((rows, spec.intermediate_size))
-        _replay_stage(ctx, saved, "activation", up, activation)
+        if not fused_tail:
+            _replay_stage(ctx, saved, "activation", up, activation=activation)
     if not spec.apply_probs_before_fc2:
         output = load_activation(permutation[1], policy.gmm2, device)
         if output is None:
             down = gradient.new_empty((rows, spec.hidden_size))
-            _replay_stage(ctx, saved, "gmm2", activation, down)
+            if fused_tail:
+                _replay_stage(ctx, saved, ACTIVATION_GMM2, up, activation=activation, down=down)
+            else:
+                _replay_stage(ctx, saved, "gmm2", activation, down=down)
             output = workspace.routed_buffer[:ctx.source_rows]
         permutation = (mapping, output, probs)
     return replace(saved, dispatch=dispatch, up_proj=up, activation=activation), permutation

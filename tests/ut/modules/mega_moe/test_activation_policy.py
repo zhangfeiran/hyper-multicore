@@ -23,7 +23,7 @@ from hyper_multicore import MegaMoeActivationPolicy, MegaMoeExperts, mega_moe_ch
 from hyper_multicore.modules.mega_moe.backends.bf16.plan import _build_runtime_artifacts, _build_task_values
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.checkpoint import checkpoint_invocation
-from hyper_multicore.modules.mega_moe.replay import build_stage_replay, replay_stages
+from hyper_multicore.modules.mega_moe.replay import ACTIVATION_GMM2, build_stage_replay, replay_stages
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 from hyper_multicore.scheduler.config import EVENT_INVALID_ID, TaskType, validate_runtime_config
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
@@ -51,7 +51,10 @@ def test_native_slices(precision, arch, mode, projections):
         graph, config = full.graph, full.config
     else:
         graph, config, _, _ = _build_runtime_artifacts(spec)
-    for stage, nodes in replay_stages(spec).items():
+    stages = replay_stages(spec)
+    assert (ACTIVATION_GMM2 in stages) == (projections == "recompute")
+    assert ("activation" in stages) == (projections == "keep")
+    for stage, nodes in stages.items():
         replay = build_stage_replay(spec, graph, config, stage, nodes)
         validate_runtime_config(replay, _build_task_values(spec), spec.num_cube_cores)
         assert serialize_runtime_config(replay)
@@ -60,18 +63,30 @@ def test_native_slices(precision, arch, mode, projections):
         if stage == "activation" and precision == "bf16":
             assert all(t.task_type == TaskType.TASK_SWI_GLU and t.inputs[0].input_position == 2 for t in tasks)
         transport = [t for t in tasks if t.task_type in (TaskType.TASK_SHMEM_PUT_MEM_SIGNAL, TaskType.TASK_SHMEM_GET_MEM)]
-        assert bool(transport) == (stage in ("dispatch", "gmm2"))
+        assert bool(transport) == (stage in ("dispatch", "gmm2", ACTIVATION_GMM2))
         assert bool(replay.ready_event) == bool(transport)
         assert bool(replay.completion_event) == (bool(transport) and mode == "pull")
         if stage == "dispatch" and precision == "bf16":
             waits = {t.dependent_event for t in tasks if t.task_type == TaskType.TASK_TERMINATE}
             assert len(waits) == spec.local_experts
             assert all(replay.all_event_num_triggers[e] > 0 for e in waits)
-        if precision == "mxfp8" and stage in ("dispatch", "activation"):
+        if precision == "mxfp8" and stage in ("dispatch", "activation", ACTIVATION_GMM2):
             quant = [t for t in tasks if t.task_type in (143, 145)]
             assert quant and all(t.num_outputs == (4 if projections == "recompute" else 2) for t in quant)
             port = 18 if stage == "dispatch" else 21
             assert all(t.outputs[t.num_outputs - 2].input_position == port for t in quant)
+        if stage == ACTIVATION_GMM2:
+            activation = [t for t in tasks if t.task_type in (TaskType.TASK_SWI_GLU, TaskType.TASK_MX_SWIGLU_QUANT)]
+            down = [t for t in tasks if t.task_type in (TaskType.TASK_GROUPED_MATMUL, TaskType.TASK_MX_GMM)]
+            assert all(t.dependent_event == EVENT_INVALID_ID for t in activation)
+            assert {t.dependent_event for t in down} == {t.trigger_event for t in activation}
+            assert {t.dependent_event for t in transport} == {t.trigger_event for t in down}
+            assert len({t.trigger_event for t in activation}) == spec.local_experts
+            assert {t.inputs[0].input_position for t in activation} == ({2} if precision == "bf16" else {7})
+            assert {t.inputs[0].input_position for t in down} == {8}
+            if config.queue_layout:
+                assert [(q.ready_depth, q.wait_mode, q.poll_interval_us) for q in replay.worker_queues] == [
+                    (q.ready_depth, q.wait_mode, q.poll_interval_us) for q in config.worker_queues]
         if stage in ("gmm1", "activation"):
             assert all(t.dependent_event == EVENT_INVALID_ID for t in tasks)
 

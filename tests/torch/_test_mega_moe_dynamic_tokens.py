@@ -852,6 +852,7 @@ def test_activation_policy():
             ]
             if not before:
                 cases.extend([
+                    (("keep", "offload", "recompute", "recompute"), None),
                     (("keep", "keep", "keep", "recompute"), None),
                     (("keep", "recompute", "keep", "recompute"), None),
                 ])
@@ -883,6 +884,8 @@ def test_activation_policy():
                                      for batch in inputs]
                     stages = [call.args[2] for call in launches.call_args_list]
                     expected = [name for name, value in vars(policy).items() if value == "recompute"]
+                    if expected[-2:] == ["activation", "gmm2"]:
+                        expected[-2:] = ["activation_gmm2"]
                     assert stages == expected * (2 * len(inputs)), stages
                     assert bool(copied) == ("offload" in actions)
                 finally:

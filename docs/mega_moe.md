@@ -333,6 +333,8 @@ experts = MegaMoeExperts(hidden_size=4096, intermediate_size=1408, num_experts=1
 | `activation` | 送入 FC2 的激活；MXFP8 包含数据与 scale | 从 gate/up 输出执行原激活，保留原裁剪、概率舍入及量化合同。 |
 | `gmm2` | FC2 后加权时，用于 dProbs 的逐路由未加权输出 | 从 FC2 输入重跑 GMM2 和 Combine，在源 rank 计算概率梯度。BF16 在 FC2 前加权时应使用默认 `keep`，该位置无需持有张量。 |
 
+FC2 后加权时，同时设置 `activation="recompute"` 和 `gmm2="recompute"`，后端会在一次原生 MegaMoE 调用中执行激活、GMM2 和 Combine。例如当 `gmm1="offload"`，起点就是从主存恢复的 gate/up 输出。
+
 每个配置只作用于需要梯度的调用。普通反向仍会 Dispatch 输出梯度。MXFP8 中，TN 权重梯度消费列轴，而重跑前向投影需要行轴。
 激活策略按消费者保留相应的量化轴。只恢复列轴时用新版 native 量化 worker。使用同一源码构建的 wheel 安装完整 adapter 和 vendor。
 当前入口面向普通专家的 Push/Pull。BF16 延用原激活和概率选项，MXFP8 延用主线的 FC2 后加权。HotReplica 使用既有的放置与 checkpoint 接口。

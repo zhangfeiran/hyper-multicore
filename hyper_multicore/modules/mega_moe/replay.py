@@ -24,6 +24,9 @@ from hyper_multicore.tasks.gmm import GroupedMatmulTaskMode
 from .spec import MegaMoeSpec
 
 
+ACTIVATION_GMM2 = "activation_gmm2"
+
+
 def replay_stages(spec: MegaMoeSpec) -> dict[str, tuple[str, ...]]:
     """Yield ordered backward demands and the original nodes producing each value."""
     mx = spec.precision == "mxfp8"
@@ -33,7 +36,10 @@ def replay_stages(spec: MegaMoeSpec) -> dict[str, tuple[str, ...]]:
         "activation": ("swiglu_quant" if mx else "activation",),
         "gmm2": ("down" if mx else "down_proj", "combine"),
     }
-    return {name: ops for name, ops in nodes.items() if getattr(spec.activation_policy, name) == "recompute"}
+    stages = {name: ops for name, ops in nodes.items() if getattr(spec.activation_policy, name) == "recompute"}
+    if not spec.apply_probs_before_fc2 and "activation" in stages and "gmm2" in stages:
+        stages[ACTIVATION_GMM2] = stages.pop("activation") + stages.pop("gmm2")
+    return stages
 
 
 def _worker_tasks(cfg, cubes):
@@ -97,7 +103,7 @@ def build_stage_replay(spec: MegaMoeSpec, graph: ComputeGraph, full: RuntimeConf
                         and task.extra_value_1 == GroupedMatmulTaskMode.BATCHED):
                     task.extra_value_1 = GroupedMatmulTaskMode.BATCHED_READY
         if spec.precision == "mxfp8" and name in ("swiglu_quant", "quant_x"):
-            consumer = spec.activation_policy.gmm1 if stage == "dispatch" else spec.activation_policy.gmm2
+            consumer = spec.activation_policy.gmm1 if name == "quant_x" else spec.activation_policy.gmm2
             if consumer != "recompute":
                 task.outputs[0], task.outputs[1] = task.outputs[2], task.outputs[3]
                 task.num_outputs = 2
@@ -123,6 +129,13 @@ def build_stage_replay(spec: MegaMoeSpec, graph: ComputeGraph, full: RuntimeConf
         indices[:len(flat)] = flat
     cfg.task_num = len(selected) + fences
     cfg = install_worker_queues(cfg, queues[:cubes], queues[cubes:])
+    if stage == ACTIVATION_GMM2 and full.queue_layout:
+        # A lane may encounter a waiting Combine before another ready activation.
+        # Keep the full graph's ready selection as well as its task ownership.
+        for queue, original in zip(cfg.worker_queues, full.worker_queues):
+            queue.ready_depth = original.ready_depth
+            queue.wait_mode = original.wait_mode
+            queue.poll_interval_us = original.poll_interval_us
     values = TaskSplitValue(tp=1, ep=spec.ep_size, seq_size=spec.plan_tokens,
                             all_expert_num=spec.num_experts, top_k=spec.top_k, dispatch_mode=spec.dispatch_mode)
     validate_runtime_config(cfg, values, cubes)

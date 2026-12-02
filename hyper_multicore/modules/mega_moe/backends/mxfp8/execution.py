@@ -14,6 +14,7 @@ from .autograd import MXFP8ForwardState
 from .diagnostics import current_mx_profile_scope, mx_profile_capture_enabled, profile_mx_launch
 from .launch import launch_mxfp8_experts, prepare_mxfp8_launch
 from .weights import MXFP8PhysicalWeight
+from ...replay import ACTIVATION_GMM2
 from ...activation_policy import DEFAULT_ACTIVATION_POLICY, load_activation, store_activation
 from ...route import PreparedTopKRoute
 
@@ -190,16 +191,18 @@ class MXFP8Execution:
         del x_row, xs_row
         a_row, as_row, a_col, as_col = recover_axis(
             policy.activation, spec.intermediate_size, policy.gmm2 == "recompute", (a_row, as_row, a_col, as_col))
+        fused_tail = ACTIVATION_GMM2 in plan.replay
         if policy.activation == "recompute":
             buffers[7], buffers[8] = up, a_row
             buffers[20:23] = [as_row, a_col, as_col]
-            launch("activation")
+            if not fused_tail:
+                launch("activation")
         output = load_activation(output, policy.gmm2, device)
         if output is None:
             buffers[8], buffers[9], buffers[20], buffers[24] = a_row, w2.col_data, as_row, w2.col_scale
             buffers[11], buffers[12] = gradient.new_empty((rows, spec.hidden_size)), workspace.routed_buffer
             buffers[13:16] = [offset * spec.hidden_size for offset in offsets[3:]]
-            launch("gmm2", communication=True)
+            launch(ACTIVATION_GMM2 if fused_tail else "gmm2", communication=True)
             output = workspace.routed_buffer[:meta.source_rows]
         return (x_col, xs_col, a_col, as_col, up, output, probs, mapping, group, *offsets)
 
