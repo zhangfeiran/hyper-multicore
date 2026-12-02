@@ -271,6 +271,30 @@ def test_a3_eio_full_fp32_bank_aligns_its_suffix_for_odd_expert_strides():
     assert offset_bytes >= 2 * spec.local_experts * elems
 
 
+@pytest.mark.parametrize("layout", ["EIO", "EOI"])
+def test_bounded_owner_and_guest_partial_addresses_share_the_leased_suffix(monkeypatch, layout):
+    home = 8
+    shapes = ((16, 8), (4, 16)) if layout == "EIO" else ((8, 16), (16, 4))
+    banks = tuple(torch.zeros((3 * home, *shape), dtype=torch.bfloat16) for shape in shapes)
+    pool = SimpleNamespace(local_experts=home, rank=0, ranks=16, blocks=2, device="cpu", leased_banks=banks)
+    binding = SimpleNamespace(device_plan=object(), gradient_epoch=7, placement=SimpleNamespace(owner_rows=None))
+    pipeline = ReplicaPipeline(pool)
+    pipeline.storage = torch.zeros(65536, dtype=torch.int32)
+    bridge = Mock()
+    bridge.bounded_gradients.side_effect = lambda plan, headers, rank: headers.view(torch.int64)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda device: None), raising=False)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: None)
+    with patch("hyper_multicore.modules.hot_replica.pipeline.load_native_extension", return_value=bridge):
+        headers = pipeline._gradient_table(binding, tuple(w[:home].clone() for w in banks)).view(2, 16)
+    _, first, second, _ = bridge.clear_empty_owners.call_args.args
+    # W2 is the first protocol record. The entire BF16 guest weight prefix
+    # stays outside both the clear and the TN/remote reader address range.
+    for header, band, bank in zip(headers, (second, first), reversed(banks)):
+        assert band.dtype == torch.float32 and band.shape == (home, bank[0].numel())
+        assert header[8] == header[12] == band.data_ptr() == bank[home].data_ptr()
+        assert band.data_ptr() + band.nbytes == bank.data_ptr() + bank.nbytes
+
+
 def test_fused_backward_invalidates_a_generic_bank_generation_even_with_resident_weights():
     """Retiring the BF16 weight lease also covers FP32 dW writes into the same bank."""
     bank = (torch.empty((4, 4, 8)), torch.empty((4, 8, 2)))

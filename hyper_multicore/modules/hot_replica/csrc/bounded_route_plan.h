@@ -68,6 +68,8 @@ FN void search(const UB int *wire, UB int *out, UB int *scratch, int mode, int c
     for (int r = 0; r < ranks; r++) {
       if (loads[r] >= target || recv[r] >= slots) continue;
       int transfer = price(larger(maxsent, sent[owner] + 1), larger(maxrecv, recv[r] + 1), cores, training);
+      // A rank stays on its side of target. Gradient return uses the disjoint
+      // owner and guest roles to share one FP32 band in the local expert bank.
       int room = smaller(loads[owner] - target, target - loads[r]);
       for (int e = owner * home; e < (owner + 1) * home; e++) {
         int n = smaller(room, rest[e]);

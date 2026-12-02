@@ -102,7 +102,6 @@ class ReplicaPipeline:
         self.epoch = 0
         self.resident = None
         self.streams = []
-        self.owner_scratch = ()
 
     @property
     def signal_words(self):
@@ -141,7 +140,6 @@ class ReplicaPipeline:
         self.epoch = 0
         self.resident = None
         self.streams.clear()
-        self.owner_scratch = ()
 
     def plan(self, placement, slots=None):
         """Use the allocator's agreed copy rows without a backward device readback."""
@@ -273,21 +271,19 @@ class ReplicaPipeline:
         pool = self.pool
         home, cubes = pool.local_experts, pool.blocks
         plan = getattr(binding, "device_plan", None)
+        bank = pool.leased_banks
         if plan is None:
             slots, received, edges, touched, mapping = self._host_gradient_edges(binding, bf16_partials)
             edge_count = len(edges) // 4
         else:
             slots, edge_count = home, 0
-            # claim()/release() serializes this storage with the last merge and peer ACK.
-            # EOI and EIO use the same number of contiguous FP32 elements.
-            if not self.owner_scratch:
-                self.owner_scratch = tuple(
-                    grad.new_empty((home, grad[0].numel()), dtype=torch.float32) for grad in gradients
-                )
+            # Bounded moves stop at the load target on both ends. A rank that lends
+            # an expert has no guest producers in this lease. Its local TN and merge
+            # can use the guest dW suffix after the previous lease's peer ACKs.
+            bands = tuple(w[-2 * home:].view(home, -1).view(torch.float32) for w in bank)
             load_native_extension("_hot_replica_shared_bridge").clear_empty_owners(
-                plan, *self.owner_scratch, pool.rank,
+                plan, *bands, pool.rank,
             )
-        bank = pool.leased_banks
         rank_lines = pool.ranks * home * _LINE_WORDS
         bands_start = 3 * rank_lines + 2 * home * _LINE_WORDS
         band_layouts = tuple(_band_layout(grad.shape[1:])
@@ -314,10 +310,12 @@ class ReplicaPipeline:
                 local_address = local_flags[matrix * flags[0]:].data_ptr()
                 done_address = local_flags[sum(flags) + matrix * done_words:].data_ptr()
                 if not bf16_partials:
-                    scratch = (_gradient_owner_scratch(grad, touched, owner_rows) if plan is None else
-                               self.owner_scratch[matrix])
-                    scratch_address = scratch.data_ptr()
-                    retained.append(scratch)
+                    if plan is None:
+                        scratch = _gradient_owner_scratch(grad, touched, owner_rows)
+                        scratch_address = scratch.data_ptr()
+                        retained.append(scratch)
+                    else:
+                        scratch_address = guest_address
             ack = self.storage[(1 + matrix) * rank_lines:]
             header = (home, slots, binding.gradient_epoch, rows, columns, per_band, bands,
                       grad.data_ptr(), guest_address, local_address,

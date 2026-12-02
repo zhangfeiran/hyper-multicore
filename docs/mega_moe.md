@@ -205,7 +205,7 @@ tuning = MegaMoeTuningOptions(expert_placement=planner)
 
 每个 rank 保留 8 个 home 槽和 8 个 guest 槽。B0 时 guest 行数为零。
 放置、物理专家 ID、Push 描述符、权重发布以及反向的 owner/ACK 表都使用设备数据。
-该模式按接收上限分配中间缓冲，并为 FP32 梯度归还预留 3L bank；每个带 dW 的反向预留最多 8 个 home 专家的 FP32 scratch。
+该模式按接收上限分配中间缓冲，并为 FP32 梯度归还预留 3L bank。同一份有界计划中，每个 rank 的负载只会向目标靠近。送出副本的 rank 可以用本地空闲的 guest 梯度区暂存 home 专家的 FP32 梯度。下一次租约在前一次归并和远端读取确认后复用这段存储。
 原生精度策略最多使用 5 个活跃 guest，以保持窄槽 FP32 partial 的舍入约定。显式 `partial_weight_grad_dtype="float32"` 时可使用全部 8 个。
 评估训练时应同时记录整卡峰值和整步耗时。
 
