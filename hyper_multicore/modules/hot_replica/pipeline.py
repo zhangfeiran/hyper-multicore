@@ -102,6 +102,7 @@ class ReplicaPipeline:
         self.epoch = 0
         self.resident = None
         self.streams = []
+        self.owner_scratch = ()
 
     @property
     def signal_words(self):
@@ -140,6 +141,7 @@ class ReplicaPipeline:
         self.epoch = 0
         self.resident = None
         self.streams.clear()
+        self.owner_scratch = ()
 
     def plan(self, placement, slots=None):
         """Use the allocator's agreed copy rows without a backward device readback."""
@@ -276,6 +278,15 @@ class ReplicaPipeline:
             edge_count = len(edges) // 4
         else:
             slots, edge_count = home, 0
+            # claim()/release() serializes this storage with the last merge and peer ACK.
+            # EOI and EIO use the same number of contiguous FP32 elements.
+            if not self.owner_scratch:
+                self.owner_scratch = tuple(
+                    grad.new_empty((home, grad[0].numel()), dtype=torch.float32) for grad in gradients
+                )
+            load_native_extension("_hot_replica_shared_bridge").clear_empty_owners(
+                plan, *self.owner_scratch, pool.rank,
+            )
         bank = pool.leased_banks
         rank_lines = pool.ranks * home * _LINE_WORDS
         bands_start = 3 * rank_lines + 2 * home * _LINE_WORDS
@@ -304,7 +315,7 @@ class ReplicaPipeline:
                 done_address = local_flags[sum(flags) + matrix * done_words:].data_ptr()
                 if not bf16_partials:
                     scratch = (_gradient_owner_scratch(grad, touched, owner_rows) if plan is None else
-                               grad.new_zeros((home, rows, columns), dtype=torch.float32))
+                               self.owner_scratch[matrix])
                     scratch_address = scratch.data_ptr()
                     retained.append(scratch)
             ack = self.storage[(1 + matrix) * rank_lines:]

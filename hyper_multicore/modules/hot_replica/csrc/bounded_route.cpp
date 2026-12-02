@@ -130,6 +130,34 @@ __global__ __aicore__ void RequireAdmitted(GM_ADDR wire, GM_ADDR plan, int rank,
     Trap();
 }
 
+// TN overwrites every populated owner matrix. A remotely served owner with no
+// local rows is the only merge input that must start from zero.
+__global__ __aicore__ void ClearEmptyOwners(__gm__ int *plan, __gm__ float *first, __gm__ float *second, int rank) {
+  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+  const int owner = GetBlockIdx() % home;
+  const int matrix = GetBlockIdx() / home;
+  if (!plan[0] || !plan[1]) return;
+  for (int source = 0; source < ranks; ++source)
+    if (plan[rank * row_len + 24 + source * stride + owner]) return;
+  bool touched = false;
+  for (int peer = 0; peer < ranks; ++peer)
+    for (int guest = 0; guest < home; ++guest)
+      touched |= plan[peer * row_len + 16 + guest] == rank * home + owner;
+  if (!touched) return;
+  constexpr int chunk = 8192;
+  const int area = (matrix ? 1 : 2) * 4096 * 1408;
+  TPipe pipe;
+  TBuf<TPosition::VECCALC> storage;
+  pipe.InitBuffer(storage, chunk * sizeof(float));
+  auto zeros = storage.Get<float>();
+  Duplicate(zeros, 0.0f, chunk);
+  SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+  WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+  GlobalTensor<float> target;
+  target.SetGlobalBuffer((matrix ? second : first) + owner * area);
+  for (int offset = 0; offset < area; offset += chunk) DataCopy(target[offset], zeros, chunk);
+}
+
 constexpr int kHeader = 16, kRecord = kHeader + 4 * ranks * home + 2 * home;
 constexpr int kGradientWords = (3 + 2 * kRecord + 3) / 4 * 4;
 
@@ -196,4 +224,8 @@ extern "C" void hmc_bounded_route(void *stream, unsigned char *wire, unsigned ch
 extern "C" void hmc_bounded_gradients(void *stream, unsigned char *rows, unsigned char *headers, unsigned char *output,
                                       int rank) {
   GradientTable<<<1, nullptr, stream>>>(rows, headers, output, rank);
+}
+
+extern "C" void hmc_clear_empty_owners(void *stream, int *rows, float *first, float *second, int rank) {
+  ClearEmptyOwners<<<2 * home, nullptr, stream>>>(rows, first, second, rank);
 }

@@ -7,6 +7,8 @@ extern "C" void hmc_bounded_route(void *, uint8_t *, uint8_t *, uint8_t *, uint8
 extern "C" void hmc_bounded_publish(void *, int *, uint64_t *, int *, int *, int, int, int, int, int);
 extern "C" void hmc_bounded_gradients(void *, uint8_t *, uint8_t *, uint8_t *, int);
 
+extern "C" void hmc_clear_empty_owners(void *, int *, float *, float *, int);
+
 namespace bounded_bridge {
 using Tensor = torch::Tensor;
 inline uint8_t *bytes(const Tensor &tensor) { return static_cast<uint8_t *>(tensor.data_ptr()); }
@@ -65,6 +67,19 @@ inline void publish(Tensor rows, Tensor peers, Tensor first, Tensor second, int 
     hmc_bounded_publish(stream, rows.data_ptr<int>(), reinterpret_cast<uint64_t *>(peers.data_ptr()),
                         reinterpret_cast<int *>(first.data_ptr()), reinterpret_cast<int *>(second.data_ptr()), rank,
                         epoch, area, area / 2, 8);
+    return 0;
+  });
+}
+inline void clear_empty_owners(Tensor rows, Tensor first, Tensor second, int rank) {
+  constexpr int area = 4096 * 1408;
+  check(rows, at::kInt, {16, 280}, rows.device());
+  check(first, at::kFloat, {8, 2 * area}, rows.device());
+  check(second, at::kFloat, {8, area}, rows.device());
+  TORCH_CHECK(rank >= 0 && rank < 16, "Invalid owner rank");
+  c10::DeviceGuard guard(rows.device());
+  auto stream = c10_npu::getCurrentNPUStream().stream(false);
+  at_npu::native::OpCommand::RunOpApi("HyperMulticoreClearEmptyOwners", [=]() -> int {
+    hmc_clear_empty_owners(stream, rows.data_ptr<int>(), first.data_ptr<float>(), second.data_ptr<float>(), rank);
     return 0;
   });
 }
