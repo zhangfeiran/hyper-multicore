@@ -459,3 +459,34 @@ def test_paired_routes():
 
 if __name__ == "__main__":
     test_placement_checkpoint_and_close()
+
+
+def test_bounded_route_physical_slots():
+    """Run the fixed-stride EP16 lowering on one NPU with a replicated count wire."""
+    from hyper_multicore.modules.hot_replica._planner.receive import bf16_cost
+    from hyper_multicore.modules.hot_replica.native import load_native_extension
+
+    name = torch.npu.get_device_name().lower()
+    if "910_93" not in name and "910c" not in name:
+        pytest.skip("Requires an ascend910_93 HotReplica artifact")
+    bridge = load_native_extension("_hot_replica_shared_bridge")
+    cores = torch.npu.get_device_limit(torch.npu.current_device())["cube_core_num"]
+    if cores not in (20, 24):
+        pytest.skip("Requires 20 or 24 Cube cores")
+    setup = int(59 * bf16_cost(4096, 1408, cores, True).setup)
+    source = 3
+    for home_only in (True, False):
+        wire = torch.zeros((16, 131), dtype=torch.int32)
+        for rank in range(16):
+            tokens = 512 + rank
+            start = rank * 8 if home_only else 0
+            wire[rank, 1] = tokens
+            wire[rank, 3 + start:11 + start] = tokens
+        rows, table, sorted_ids = bridge.bounded_route(wire.npu(), source, 512 + source,
+                                                        640, 6144, cores, setup, True)
+        rows, table, sorted_ids = rows.cpu(), table.cpu(), sorted_ids.cpu().long()
+        assert (int(rows[0, 1]) == 0) == home_only
+        assert torch.equal(table, rows[:, 24:].view(16, 16, 16).transpose(0, 1).reshape(16, 256))
+        assert torch.equal(sorted_ids.bincount(minlength=256), table[source].long())
+        expected = torch.arange(128).repeat_interleave(wire[source, 3:].long())
+        assert torch.equal(rows[:, 8:24].reshape(-1)[sorted_ids].long(), expected)

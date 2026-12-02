@@ -93,3 +93,12 @@ def test_paired_routes(monkeypatch):
     with without_inherited_rank_environment():
         run_multicore_case(str(Path(__file__).with_name("_test_hot_replica.py")),
                            "test_paired_routes", num_proc=2, timeout=420)
+
+
+@arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="onecard", essential_mark="essential")
+def test_bounded_route_physical_slots():
+    """A home-only plan and a placed plan keep the same physical stride and exact source quotas."""
+    prepare_multicore_test_environment()
+    with without_inherited_rank_environment():
+        run_multicore_case(str(Path(__file__).with_name("_test_hot_replica.py")),
+                           "test_bounded_route_physical_slots", num_proc=1, timeout=120)

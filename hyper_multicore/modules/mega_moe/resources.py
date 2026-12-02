@@ -66,6 +66,7 @@ class _MegaMoeExecutionResources:
         attached = False
         self.plan = None
         self.workspace = None
+        self.placement = None
         try:
             attached = self.heap_manager.attach_runtime()
 
@@ -91,6 +92,12 @@ class _MegaMoeExecutionResources:
                 self.workspace.heap_manager = self.heap_manager
                 self.spec = self.heap_manager.workspace_spec(self.workspace)
                 self._token_capacity = self.spec.local_num_tokens
+                if placement:
+                    from ..hot_replica.mega_moe_adapter import PlacementResources  # pylint: disable=import-outside-toplevel
+
+                    self.placement = PlacementResources(
+                        self, specification, shared, bf16_partials=replica_bf16_partials, rank_nodes=rank_nodes,
+                    )
 
             _collective.collective_call(
                 construct, stage="MegaMoe resource construction", group=self.heap_manager.root_group,
@@ -102,12 +109,6 @@ class _MegaMoeExecutionResources:
             raise
         self._closed = False
         self._workspace_closed = False
-        self.placement = None
-        if placement:
-            from hyper_multicore.modules.hot_replica.mega_moe_adapter import PlacementResources  # pylint: disable=import-outside-toplevel
-            self.placement = PlacementResources(
-                self, specification, shared, bf16_partials=replica_bf16_partials, rank_nodes=rank_nodes,
-            )
 
     def _route_spec(self, experts: int | None) -> MegaMoeSpec:
         """Change the graph's logical width within the same physical workspace."""

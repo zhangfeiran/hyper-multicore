@@ -1,0 +1,84 @@
+// Copyright 2026 Huawei Technologies Co., Ltd. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+extern "C" void hmc_bounded_route(void *, uint8_t *, uint8_t *, uint8_t *, uint8_t *, uint8_t *, int, int, int, int,
+                                  int, int, bool);
+extern "C" void hmc_bounded_publish(void *, int *, uint64_t *, int *, int *, int, int, int, int, int);
+extern "C" void hmc_bounded_gradients(void *, uint8_t *, uint8_t *, uint8_t *, int);
+
+namespace bounded_bridge {
+using Tensor = torch::Tensor;
+inline uint8_t *bytes(const Tensor &tensor) { return static_cast<uint8_t *>(tensor.data_ptr()); }
+inline void check(const Tensor &tensor, at::ScalarType dtype, at::IntArrayRef shape, at::Device device) {
+  TORCH_CHECK(device.type() == c10::DeviceType::PrivateUse1 && tensor.device() == device &&
+                tensor.scalar_type() == dtype && tensor.is_contiguous() && tensor.sizes() == shape,
+              "Invalid bounded HotReplica operand: ", tensor.sizes(), " ", tensor.scalar_type(), " ", tensor.device());
+}
+inline std::vector<Tensor> route(Tensor wire, int rank, int tokens, int source_bound, int receive_bound, int cores,
+                                 int setup, bool training) {
+  check(wire, at::kInt, {16, 131}, wire.device());
+  TORCH_CHECK(rank >= 0 && rank < 16 && tokens >= 0 && tokens <= INT_MAX / 8 && source_bound > 0 &&
+                source_bound <= 12288 && receive_bound > 0 && receive_bound <= INT_MAX / 4096 &&
+                (cores == 20 || cores == 24) && setup > 0,
+              "Invalid bounded HotReplica geometry");
+  c10::DeviceGuard guard(wire.device());
+  auto scratch = at::empty({4, 520}, wire.options());
+  auto rows = at::empty({16, 280}, wire.options());
+  auto table = at::empty({16, 256}, wire.options());
+  auto ids = at::empty({tokens * 8}, wire.options());
+  auto stream = c10_npu::getCurrentNPUStream().stream(false);
+  at_npu::native::OpCommand::RunOpApi("HyperMulticoreBoundedRoute", [=]() -> int {
+    hmc_bounded_route(stream, bytes(wire), bytes(scratch), bytes(rows), bytes(table), bytes(ids), rank, tokens,
+                      source_bound, receive_bound, cores, setup, training);
+    return 0;
+  });
+  return {rows, table, ids};
+}
+inline std::vector<int64_t> peer_bases(Tensor signals, Tensor first, Tensor second, int rank) {
+  check_runtime(rank, 16);
+  std::vector<int64_t> addresses;
+  for (int peer = 0; peer < 16; ++peer) {
+    for (const auto &tensor : {signals, first, second}) {
+      auto ptr = aclshmem_ptr(tensor.data_ptr(), peer);
+      TORCH_CHECK(ptr != nullptr, "HotReplica requires an EP-local mapped heap on peer ", peer);
+      addresses.push_back(reinterpret_cast<int64_t>(ptr));
+    }
+  }
+  return addresses;
+}
+inline void publish(Tensor rows, Tensor peers, Tensor first, Tensor second, int rank, int epoch) {
+  check(rows, at::kInt, {16, 280}, rows.device());
+  check(peers, at::kLong, {48}, rows.device());
+  check_runtime(rank, 16);
+  TORCH_CHECK(epoch > 0, "Invalid replica epoch");
+  for (const auto &weight : {first, second}) {
+    TORCH_CHECK(weight.device() == rows.device() && weight.scalar_type() == at::kBFloat16 && weight.is_contiguous() &&
+                  weight.dim() == 3 && weight.size(0) == 8,
+                "Expected eight contiguous BF16 owner matrices");
+  }
+  constexpr int area = 4096 * 1408;
+  TORCH_CHECK(first.numel() == 16 * area && second.numel() == 8 * area, "Invalid replica projection shape");
+  c10::DeviceGuard guard(rows.device());
+  auto stream = c10_npu::getCurrentNPUStream().stream(false);
+  at_npu::native::OpCommand::RunOpApi("HyperMulticoreBoundedPublish", [=]() -> int {
+    hmc_bounded_publish(stream, rows.data_ptr<int>(), reinterpret_cast<uint64_t *>(peers.data_ptr()),
+                        reinterpret_cast<int *>(first.data_ptr()), reinterpret_cast<int *>(second.data_ptr()), rank,
+                        epoch, area, area / 2, 8);
+    return 0;
+  });
+}
+inline Tensor gradients(Tensor rows, Tensor headers, int rank) {
+  check(rows, at::kInt, {16, 280}, rows.device());
+  check(headers, at::kByte, {256}, rows.device());
+  TORCH_CHECK(rank >= 0 && rank < 16, "Invalid gradient rank");
+  c10::DeviceGuard guard(rows.device());
+  auto output = at::empty({1092}, rows.options().dtype(at::kLong));
+  auto stream = c10_npu::getCurrentNPUStream().stream(false);
+  at_npu::native::OpCommand::RunOpApi("HyperMulticoreBoundedGradientTable", [=]() -> int {
+    hmc_bounded_gradients(stream, bytes(rows), bytes(headers), bytes(output), rank);
+    return 0;
+  });
+  return output;
+}
+}  // namespace bounded_bridge

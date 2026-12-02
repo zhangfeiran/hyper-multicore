@@ -97,7 +97,13 @@ static void reduce(torch::Tensor source, torch::Tensor home, torch::Tensor slots
     at_npu::native::OpCommand::RunOpApi("HyperMulticoreHotReplicaGradReduce", run);
 }
 
+#include "csrc/bounded_bridge.h"
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
+    module.def("bounded_route", &bounded_bridge::route);
+    module.def("bounded_peer_bases", &bounded_bridge::peer_bases);
+    module.def("bounded_publish", &bounded_bridge::publish);
+    module.def("bounded_gradients", &bounded_bridge::gradients);
     module.def("prefetch", &prefetch, pybind11::arg("home"), pybind11::arg("slots"),
                pybind11::arg("copies"), pybind11::arg("rank"), pybind11::arg("ranks"),
                pybind11::arg("blocks"),

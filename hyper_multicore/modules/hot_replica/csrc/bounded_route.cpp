@@ -1,0 +1,199 @@
+// Copyright 2026 Huawei Technologies Co., Ltd. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+#include "kernel_operator.h"
+#define FN __aicore__ inline
+#define UB __ubuf__
+#include "bounded_route_plan.h"
+using namespace AscendC;
+using namespace bounded_route;
+namespace {
+__global__ __aicore__ void Select(GM_ADDR raw, GM_ADDR output, int cores, int threshold, int source_bound,
+                                  bool training) {
+  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+  TPipe pipe;
+  TBuf<TPosition::VECCALC> storage;
+  pipe.InitBuffer(storage, (wire_len + candidate_len + 320) * 4);
+  auto local = storage.Get<int>();
+  GlobalTensor<int> wire, out;
+  wire.SetGlobalBuffer((__gm__ int *)raw);
+  out.SetGlobalBuffer((__gm__ int *)output + GetBlockIdx() * candidate_len);
+  DataCopy(local, wire, wire_len);
+  SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+  WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+  auto ptr = (__ubuf__ int *)local.GetPhyAddr();
+  search(ptr, ptr + wire_len, ptr + wire_len + candidate_len, GetBlockIdx(), cores, threshold, source_bound, training);
+  SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
+  WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+  DataCopy(out, local[wire_len], candidate_len);
+}
+__global__ __aicore__ void Lower(GM_ADDR raw, GM_ADDR plans, GM_ADDR output, int receive_bound) {
+  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+  constexpr int base = wire_len + 4 * candidate_len;
+  TPipe pipe;
+  TBuf<TPosition::VECCALC> storage;
+  pipe.InitBuffer(storage, (base + row_len + 2048) * 4);
+  auto local = storage.Get<int>();
+  GlobalTensor<int> wire, all, out;
+  wire.SetGlobalBuffer((__gm__ int *)raw);
+  all.SetGlobalBuffer((__gm__ int *)plans);
+  out.SetGlobalBuffer((__gm__ int *)output + GetBlockIdx() * row_len);
+  DataCopy(local, wire, wire_len);
+  DataCopy(local[wire_len], all, 4 * candidate_len);
+  SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+  WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+  auto ptr = (__ubuf__ int *)local.GetPhyAddr();
+  lower(ptr, ptr + wire_len, ptr + base, ptr + base + row_len, GetBlockIdx(), receive_bound);
+  SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
+  WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+  DataCopy(out, local[base], row_len);
+}
+}  // namespace
+
+namespace {
+constexpr int kTile = 2048;
+constexpr int kPlanWords = ranks * row_len;
+
+__global__ __aicore__ void Render(GM_ADDR raw, GM_ADDR plan, GM_ADDR packed, GM_ADDR sorted, int rank, int tokens) {
+  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+  constexpr int work = kPlanWords + wire_len;
+  TPipe pipe;
+  TBuf<TPosition::VECCALC> storage;
+  pipe.InitBuffer(storage, (work + kTile + experts) * sizeof(int));
+  auto local = storage.Get<int>();
+  GlobalTensor<int> input, rows, table, ids;
+  input.SetGlobalBuffer((__gm__ int *)raw);
+  rows.SetGlobalBuffer((__gm__ int *)plan);
+  table.SetGlobalBuffer((__gm__ int *)packed);
+  ids.SetGlobalBuffer((__gm__ int *)sorted);
+  DataCopy(local, rows, kPlanWords);
+  DataCopy(local[kPlanWords], input, wire_len);
+  SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+  WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+  auto layout = (__ubuf__ int *)local.GetPhyAddr();
+  auto source = layout + kPlanWords + rank * 131;
+  int block = GetBlockIdx();
+  auto tile = layout + work;
+  if (block < ranks) {
+    for (int dst = 0; dst < ranks; ++dst) {
+      for (int slot = 0; slot < stride; ++slot) {
+        tile[dst * stride + slot] = layout[dst * row_len + 24 + block * stride + slot];
+      }
+    }
+    SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
+    WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+    DataCopy(table[block * ranks * stride], local[work], ranks * stride);
+    SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+  }
+  if (!layout[0] || source[1] != tokens) {
+    // Leave well-defined empty dispatch descriptors even when the runtime drains queued work after an error.
+    for (int i = 0; i < kTile; ++i) tile[i] = 0;
+    SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
+    WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+    for (int start = block * kTile; start < tokens * home; start += GetBlockNum() * kTile) {
+      DataCopy(ids[start], local[work], smaller(kTile, tokens * home - start));
+    }
+    return;
+  }
+  // Match the host lowering's occurrence order within each logical expert.
+  auto next = tile + kTile;
+  for (int start = block * kTile; start < tokens * home; start += GetBlockNum() * kTile) {
+    int end = smaller(start + kTile, tokens * home), offset = 0;
+    for (int expert = 0; expert < experts; ++expert) {
+      next[expert] = offset;
+      offset += source[3 + expert];
+    }
+    for (int dst = 0; dst < ranks; ++dst) {
+      auto row = layout + dst * row_len;
+      for (int slot = 0; slot < stride; ++slot) {
+        int count = row[24 + rank * stride + slot];
+        if (!count) continue;
+        int expert = row[8 + slot];
+        int first = next[expert];
+        next[expert] += count;
+        for (int i = larger(start, first); i < smaller(end, next[expert]); ++i) {
+          tile[i - start] = dst * stride + slot;
+        }
+      }
+    }
+    SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
+    WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+    DataCopy(ids[start], local[work], end - start);
+    SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+  }
+}
+
+__global__ __aicore__ void RequireAdmitted(GM_ADDR wire, GM_ADDR plan, int rank, int tokens) {
+  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+  if (!reinterpret_cast<__gm__ int *>(plan)[0] || reinterpret_cast<__gm__ int *>(wire)[131 * rank + 1] != tokens)
+    Trap();
+}
+
+constexpr int kHeader = 16, kRecord = kHeader + 4 * ranks * home + 2 * home;
+constexpr int kGradientWords = (3 + 2 * kRecord + 3) / 4 * 4;
+
+// Pointer fields have a fixed shape. The device supplies the edge count, compact edges,
+// owner scratch mapping and ACK destinations required by replica_gradient_bands.h.
+__global__ __aicore__ void GradientTable(GM_ADDR plan, GM_ADDR headers, GM_ADDR output, int rank) {
+  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+  TPipe pipe;
+  TBuf<TPosition::VECCALC> storage;
+  pipe.InitBuffer(storage, kGradientWords * sizeof(uint64_t));
+  auto local = storage.Get<uint64_t>();
+  auto words = (__ubuf__ uint64_t *)local.GetPhyAddr();
+  auto rows = (__gm__ int *)plan;
+  auto pointers = (__gm__ uint64_t *)headers;
+  for (int i = 0; i < kGradientWords; ++i) words[i] = 0;
+  words[0] = 2;  // FP32 partials
+  words[1] = 3;
+  words[2] = 3 + kRecord;
+  for (int matrix = 0; matrix < 2; ++matrix) {
+    auto record = words + words[1 + matrix];
+    for (int i = 0; i < kHeader; ++i) record[i] = pointers[matrix * kHeader + i];
+    auto edges = record + kHeader;
+    int last[home];
+    for (int i = 0; i < home; ++i) last[i] = -1;
+    int n = 0;
+    for (int peer = 0; peer < ranks; ++peer) {
+      for (int slot = 0; slot < home; ++slot) {
+        int expert = rows[peer * row_len + 16 + slot];
+        if (expert < 0 || expert / home != rank) continue;
+        int owner = expert % home;
+        edges[n * 4] = peer;
+        edges[n * 4 + 1] = slot;
+        edges[n * 4 + 2] = owner;
+        last[owner] = n++;
+      }
+    }
+    record[11] = n;
+    auto mapping = edges + 4 * n;
+    for (int slot = 0; slot < home; ++slot) {
+      if (last[slot] >= 0) {
+        edges[4 * last[slot] + 3] = 1;
+        mapping[slot] = slot + 1;
+      }
+      int expert = rows[rank * row_len + 16 + slot];
+      mapping[home + slot] = expert < 0 ? ~uint64_t(0) : uint64_t(expert / home);
+    }
+  }
+  GlobalTensor<uint64_t> result;
+  result.SetGlobalBuffer((__gm__ uint64_t *)output);
+  SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
+  WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+  DataCopy(result, local, kGradientWords);
+}
+}  // namespace
+
+extern "C" void hmc_bounded_route(void *stream, unsigned char *wire, unsigned char *candidates, unsigned char *rows,
+                                  unsigned char *table, unsigned char *sorted, int rank, int tokens, int source_bound,
+                                  int receive_bound, int cores, int setup, bool training) {
+  Select<<<4, nullptr, stream>>>(wire, candidates, cores, setup, source_bound, training);
+  Lower<<<16, nullptr, stream>>>(wire, candidates, rows, receive_bound);
+  Render<<<32, nullptr, stream>>>(wire, rows, table, sorted, rank, tokens);
+  RequireAdmitted<<<1, nullptr, stream>>>(wire, rows, rank, tokens);
+}
+extern "C" void hmc_bounded_gradients(void *stream, unsigned char *rows, unsigned char *headers, unsigned char *output,
+                                      int rank) {
+  GradientTable<<<1, nullptr, stream>>>(rows, headers, output, rank);
+}

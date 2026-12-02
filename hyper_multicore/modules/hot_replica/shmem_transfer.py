@@ -390,7 +390,9 @@ class ExpertWeightBinding:
 
     def __post_init__(self, execution_mode, fused_slots):
         self._mode = execution_mode
-        self.edges = self.pool.pipeline.plan(self.placement, fused_slots) if self.fused else None
+        self.device_plan = getattr(self.placement, "device_plan", None)
+        self.edges = (self.pool.pipeline.plan(self.placement, fused_slots)
+                      if self.fused and self.device_plan is None else None)
 
     @property
     def mode(self) -> ReplicaExecutionMode:
@@ -408,7 +410,7 @@ class ExpertWeightBinding:
 
     @property
     def owns_returns(self):
-        return self.fused and bool(self.edges[2])
+        return self.fused and (self.device_plan is not None or bool(self.edges[2]))
 
     def acquire(
         self, weights: tuple[torch.Tensor, ...], *, backward: bool = False,

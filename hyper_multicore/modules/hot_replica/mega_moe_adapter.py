@@ -119,6 +119,8 @@ def _release_mega_bank(parent, owner):
 class PlacementResources:
     """Select BF16 routes and own their lazy expert bank."""
 
+    device_route_bounds = None
+
     def __init__(self, parent: Any, specification: dict[str, Any], shared: bool, *,
                  bf16_partials: bool = False, rank_nodes: tuple[int, ...] = ()) -> None:
         """Attach lazy placement resources to one existing BF16 owner."""
@@ -129,6 +131,7 @@ class PlacementResources:
         self.cross_node_cost = specification.get("cross_node_cost")
         self.receive_capacity_percent = specification.get("receive_capacity_percent")
         self.rank_nodes = rank_nodes
+        self.device_route_bounds = specification.get("device_route_bounds")
         built_in = _uses_builtin_planner(specification)
         spec = parent.spec
         can_split_weights = supports_bounded_placement(spec)
@@ -152,6 +155,14 @@ class PlacementResources:
                 self.bf16_partials and supports_pipeline(spec, 1, bank_experts=self.bank_extent, bf16_partials=True)
                 or not self.prefer_bf16_partials and supports_pipeline(spec, 1, bank_experts=self.bank_extent)
             )
+        if self.device_route_bounds is not None:
+            if not (built_in and can_split_weights and spec.dispatch_mode == "push" and spec.auto_tokens
+                    and not spec.batch_experts and spec.ep_size == 16 and spec.num_experts == 128
+                    and spec.hidden_size == 4096 and spec.intermediate_size == 1408 and spec.top_k == 8
+                    and spec.num_cube_cores in (20, 24) and len(rank_nodes) == 16 and len(set(rank_nodes)) == 1
+                    and self.pipeline_enabled and not self.prefer_bf16_partials):
+                raise ValueError("Bounded HotReplica requires a single-node A3 BF16 MTE Push EP16/E128/K8 "
+                                 "4096x1408 automatic per-expert route with 20 or 24 Cube cores")
         self.route_control_stream = None
         self.statistics = {
             "invocations": 0, "placement_candidates": 0, "placements": 0,
@@ -313,6 +324,8 @@ class PlacementResources:
 
     def _execution_mode(self, placement):
         """Select the protocol from the bank extent, numerics and active guest slots."""
+        if getattr(placement, "device_plan", None) is not None:
+            return ReplicaExecutionMode.FP32_BAND, self.parent.spec.local_experts
         if not self.pipeline_enabled or not placement.copies_by_rank:
             return ReplicaExecutionMode.STAGED, None
         spec = self.parent.spec
@@ -336,7 +349,7 @@ class PlacementResources:
     def bank_extent(self):
         """Keep the guest partial suffix aligned without overlapping weights."""
         spec = self.parent.spec
-        extent = (3 if self._uses_fp32_partials() else 2) * spec.local_experts
+        extent = (3 if self._uses_fp32_partials() or self.device_route_bounds is not None else 2) * spec.local_experts
         if extent % 2 and self.requires_fused_return and spec.hidden_size * spec.intermediate_size % 2:
             # One BF16 expert record makes the end of both allocations a valid FP32 base.
             extent += 1

@@ -186,6 +186,29 @@ tuning = MegaMoeTuningOptions(expert_placement=HotReplicaPlanner())
 反向把副本的梯度累加到对应原属专家。首次进入新容量或首次启用副本可能扩容 SHMEM，
 测量稳态性能前应覆盖代表性的路由和容量。
 
+#### 有界设备路由
+
+在单节点 `ascend910_93` 上，BF16 MTE Push 的 `HotReplicaPlanner` 可以用同一次 EP 计数交换在设备上规划副本。
+该实现支持 EP16、128 个专家、Top-8、H=4096、I=1408、20 或 24 个 Cube 核，以及逐专家调度。
+各 rank 可以有不同的输入长度。调用方提供的 `tokens_per_expert` 必须对应最终 Top-K IDs。省略时由执行器统计。
+
+```python
+# 两个值分别是任一 rank 的输入 token 上限和放置后任一 rank 的接收行数上限。
+planner = HotReplicaPlanner(device_route_bounds=(12288, 81920))
+tuning = MegaMoeTuningOptions(expert_placement=planner)
+```
+
+两个上限由全部 EP rank 在初始化时统一。第二个上限应覆盖实际放置后的峰值。
+每个 rank 可配置至多 12288 个输入 token，接收行数受 INT32 元素地址限制。
+超出已承诺容量或输入掩码不一致时，设备在分发前报错，该次分布式任务需要退出。
+普通前向与 `route_schedule` 使用相同的设备路由。重算会沿用 checkpoint 的 EP 一致性投票。Tensor Dump 需使用默认规划模式。
+
+每个 rank 保留 8 个 home 槽和 8 个 guest 槽。B0 时 guest 行数为零。
+放置、物理专家 ID、Push 描述符、权重发布以及反向的 owner/ACK 表都使用设备数据。
+该模式按接收上限分配中间缓冲，并为 FP32 梯度归还预留 3L bank；每个带 dW 的反向预留最多 8 个 home 专家的 FP32 scratch。
+原生精度策略最多使用 5 个活跃 guest，以保持窄槽 FP32 partial 的舍入约定。显式 `partial_weight_grad_dtype="float32"` 时可使用全部 8 个。
+评估训练时应同时记录整卡峰值和整步耗时。
+
 #### 双分支路由准备
 
 模型有两个独立 router 时，可以给两个 `MegaMoeExperts.forward` 传入 `route_schedule`。

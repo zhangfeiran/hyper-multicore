@@ -130,6 +130,8 @@ def _placement_options(planner, replica_bank, precision, ep_size, num_experts):
         if slots is not None and type(num_experts) is int and num_experts % ep_size == 0:
             replica_slot_budget(num_experts // ep_size, slots)
         options["replica_slots_per_rank"] = slots
+        if planner.device_route_bounds is not None:
+            options["device_route_bounds"] = planner.device_route_bounds
         options["cross_node_cost"] = planner.cross_node_cost
         if planner.receive_capacity_percent != "auto":
             options["receive_capacity_percent"] = planner.receive_capacity_percent

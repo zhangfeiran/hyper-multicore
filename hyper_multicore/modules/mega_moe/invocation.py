@@ -73,7 +73,14 @@ def prepare_expert_invocation(
         from hyper_multicore.modules.hot_replica.checkpoint import agree_replay, route_record  # pylint: disable=import-outside-toplevel
 
         record, replay = route_record(resources)
-    if scheduled:
+    device_route = None
+    bounded = isinstance(getattr(placement, "device_route_bounds", None), tuple)
+    if bounded:
+        from ..hot_replica.device_route import start_device_route  # pylint: disable=import-outside-toplevel
+
+        if not replay:
+            device_route = start_device_route(hidden, ids, probs, counts, resources, mask, scheduled=scheduled)
+    if scheduled and device_route is None:
         from hyper_multicore.modules.hot_replica.prefetch import start_replay_vote, start_wire  # pylint: disable=import-outside-toplevel
 
         if replay:
@@ -94,6 +101,14 @@ def prepare_expert_invocation(
             if replay:
                 placement.statistics["route_replay_misses"] += 1
                 record = None
+            if bounded:
+                pending_device = device_route
+                if pending_device is None:
+                    pending_device = start_device_route(hidden, ids, probs, counts, resources, mask, scheduled=False)
+                with torch.inference_mode(False), torch.no_grad():
+                    route = pending_device.consume(hidden, ids, resources, prepare_workspace)
+                yield _record_checkpoint_route(route, record, counts, ids, mask)
+                return
             options = {"autograd_mask": mask}
             if planner is not None:
                 options["select_placement"] = partial(placement.select, planner=planner)

@@ -32,6 +32,7 @@ class HotReplicaPlanner(BasePlanner):
         self, *, replica_slots_per_rank: int | None = None,
         receive_capacity_percent: int | Literal["auto"] | None = "auto",
         cross_node_cost: float | None = None,
+        device_route_bounds: tuple[int, int] | None = None,
     ) -> None:
         """Set optional guest and receive limits and a relative inter-node replica charge."""
         # Placement settings use exact Python scalar types in their collective configuration key.
@@ -48,6 +49,16 @@ class HotReplicaPlanner(BasePlanner):
             if type(cross_node_cost) not in (int, float) or not 0 < cross_node_cost <= float_info.max:
                 raise ValueError("cross_node_cost must be a finite positive multiplier")
             cross_node_cost = float(cross_node_cost)
+        if device_route_bounds is not None:
+            if (type(device_route_bounds) is not tuple or len(device_route_bounds) != 2
+                    or any(type(n) is not int for n in device_route_bounds)):
+                raise ValueError("device_route_bounds requires (maximum source tokens, maximum receive rows)")
+            tokens, rows = device_route_bounds
+            if not 0 < tokens <= 12288 or not 0 < rows <= (2**31 - 1) // 4096:
+                raise ValueError("Invalid A3 device route capacity in source tokens or post-placement rows")
+            if replica_slots_per_rank not in (None, 8) or receive_capacity_percent not in (None, "auto"):
+                raise ValueError("A3 device routing requires eight available guest slots and automatic placement")
+        self._device_route_bounds = device_route_bounds
         # pylint: enable=unidiomatic-typecheck
         self._replica_slots_per_rank = replica_slots_per_rank
         self._receive_capacity_percent = "auto" if receive_capacity_percent is None else receive_capacity_percent
@@ -68,6 +79,11 @@ class HotReplicaPlanner(BasePlanner):
         """Return the optional cross-node replica transfer multiplier."""
         return self._cross_node_cost
 
+    @property
+    def device_route_bounds(self) -> tuple[int, int] | None:
+        """Per-rank source-token and post-placement receive-row allocation bounds."""
+        return self._device_route_bounds
+
     def configuration_key(self) -> str:
         """Include the explicit limits in the configuration agreed by EP ranks."""
         settings = []
@@ -77,6 +93,8 @@ class HotReplicaPlanner(BasePlanner):
             settings.append(f"receive_capacity_percent={self.receive_capacity_percent}")
         if self.cross_node_cost is not None:
             settings.append(f"cross_node_cost={self.cross_node_cost}")
+        if self.device_route_bounds is not None:
+            settings.append(f"device_route_bounds={self.device_route_bounds}")
         return ",".join(settings)
 
     def _policy(self, hidden_size, intermediate_size, cube_cores, training, transport_engine,

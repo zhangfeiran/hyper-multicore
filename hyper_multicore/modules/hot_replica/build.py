@@ -67,6 +67,8 @@ def build_kernels(output: Path, sdk: Path, npu_arch: int) -> None:
         "-std=c++17",
         "-Wl,-z,relro,-z,now,-z,noexecstack",
         str(source / "hot_replica_expert_prefetch.cpp"),
+        str(source / "bounded_route.cpp"),
+        str(source / "bounded_publish.cpp"),
         str(source / "hot_replica_expert_grad_reduce_fp32.cpp"),
         "-o",
         str(output / "libhmc_hot_replica_kernels.so"),

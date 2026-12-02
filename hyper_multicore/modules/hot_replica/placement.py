@@ -41,6 +41,7 @@ class _LoweredPlacement:
     copies_by_rank: tuple[tuple[int, ...], ...]
     owner_rows: tuple[int, ...]
     route_metadata: RouteMetadata | None
+    device_plan: torch.Tensor | None = None
 
 
 def validate_quotas(result, request: PlacementRequest, *, slots: int) -> ExpertExecutionPlan | None:

@@ -705,3 +705,21 @@ def test_manifest_checks_custom_policy_settings():
     with patch.object(resource_module.dist, "all_gather_object", side_effect=mismatch):
         with pytest.raises(ValueError, match="configurations differ"):
             validate(owner, ({"planner_key": ("example", "Skew", "2.0")},))
+
+
+@pytest.mark.parametrize("bounds", [(0, 128), (12289, 128), (128, 0), (128, 1 << 19), (True, 128), (128,)])
+def test_device_route_rejects_invalid_capacity(bounds):
+    with pytest.raises(ValueError):
+        HotReplicaPlanner(device_route_bounds=bounds)
+
+
+def test_device_route_bounds_are_part_of_ep_agreement():
+    base = HotReplicaPlanner()
+    bounded = HotReplicaPlanner(device_route_bounds=(640, 6144))
+    def options(planner):
+        return module._placement_options(planner, "shared", "bf16", 16, 128)
+    assert options(bounded)["device_route_bounds"] == (640, 6144)
+    assert options(base)["planner_key"] != options(bounded)["planner_key"]
+    assert options(bounded)["planner_key"] != options(HotReplicaPlanner(device_route_bounds=(640, 8192)))["planner_key"]
+    with pytest.raises(ValueError):
+        HotReplicaPlanner(device_route_bounds=(640, 6144), receive_capacity_percent=110)

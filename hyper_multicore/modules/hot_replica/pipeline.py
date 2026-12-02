@@ -14,6 +14,7 @@ from hyper_multicore.modules.mega_moe.route import _upload_route_tensor
 from hyper_multicore.shmem._api import _put_sdma
 
 from .bounded_placement import supports_bounded_placement
+from .native import load_native_extension
 
 _LINE_WORDS = 16
 _LAUNCH_MAGIC = 0x4D4F4F4E45505752
@@ -97,6 +98,7 @@ class ReplicaPipeline:
         self.pool = pool
         self.shared_layouts = shared_layouts
         self.storage = None
+        self.device_peers = None
         self.epoch = 0
         self.resident = None
         self.streams = []
@@ -123,6 +125,7 @@ class ReplicaPipeline:
     def bind(self, storage):
         """Start a fresh epoch sequence on the current symmetric allocation."""
         self.storage = storage
+        self.device_peers = None
         self.epoch = 0
         self.resident = None
         self.storage.zero_()
@@ -133,6 +136,7 @@ class ReplicaPipeline:
         if self.storage is not None:
             shmem.free(self.storage)
         self.storage = None
+        self.device_peers = None
         self.epoch = 0
         self.resident = None
         self.streams.clear()
@@ -187,6 +191,13 @@ class ReplicaPipeline:
     def _publish_weights(self, weights, binding, ready, rank_lines, backward):
         """Transfer live owner projections after the guest credits arrive."""
         pool = self.pool
+        if getattr(binding, "device_plan", None) is not None:
+            bridge = load_native_extension("_hot_replica_shared_bridge")
+            if self.device_peers is None:
+                bases = bridge.bounded_peer_bases(self.storage, *pool.leased_banks, pool.rank)
+                self.device_peers = _upload_route_tensor(torch.tensor(bases, dtype=torch.int64), pool.device)
+            bridge.bounded_publish(binding.device_plan, self.device_peers, *weights, pool.rank, self.epoch)
+            return
         _, received, owned = binding.edges
         credit = self.storage[:rank_lines].view(pool.ranks, pool.local_experts, _LINE_WORDS)
         for slot, owner in enumerate(received):
@@ -259,15 +270,12 @@ class ReplicaPipeline:
         """Bind both projections to the current lease's gradient bands and flags."""
         pool = self.pool
         home, cubes = pool.local_experts, pool.blocks
-        slots, received, owned = binding.edges
-        if bf16_partials:
-            # Group owners while keeping their contributions in peer/slot order.
-            owned = sorted(owned, key=lambda edge: edge[2])
-        owners = sorted({edge[2] for edge in owned})
-        touched = {expert: slot + 1 for slot, expert in enumerate(owners)}
-        last = {edge[2]: index for index, edge in enumerate(owned)}
-        edges = [value for i, edge in enumerate(owned) for value in (*edge, int(i == last[edge[2]]))]
-        mapping = tuple(touched.get(expert, 0) for expert in range(home))
+        plan = getattr(binding, "device_plan", None)
+        if plan is None:
+            slots, received, edges, touched, mapping = self._host_gradient_edges(binding, bf16_partials)
+            edge_count = len(edges) // 4
+        else:
+            slots, edge_count = home, 0
         bank = pool.leased_banks
         rank_lines = pool.ranks * home * _LINE_WORDS
         bands_start = 3 * rank_lines + 2 * home * _LINE_WORDS
@@ -278,7 +286,7 @@ class ReplicaPipeline:
         done_words = cubes * _LINE_WORDS
         records, retained = [], []
         local_flags = None
-        if owned:
+        if edge_count or plan is not None:
             local_flags = torch.zeros(sum(flags) + 2 * done_words, dtype=torch.int32, device=pool.device)
             retained.append(local_flags)
         owner_rows = binding.placement.owner_rows
@@ -295,19 +303,38 @@ class ReplicaPipeline:
                 local_address = local_flags[matrix * flags[0]:].data_ptr()
                 done_address = local_flags[sum(flags) + matrix * done_words:].data_ptr()
                 if not bf16_partials:
-                    scratch = _gradient_owner_scratch(grad, touched, owner_rows)
+                    scratch = (_gradient_owner_scratch(grad, touched, owner_rows) if plan is None else
+                               grad.new_zeros((home, rows, columns), dtype=torch.float32))
                     scratch_address = scratch.data_ptr()
                     retained.append(scratch)
             ack = self.storage[(1 + matrix) * rank_lines:]
             header = (home, slots, binding.gradient_epoch, rows, columns, per_band, bands,
                       grad.data_ptr(), guest_address, local_address,
-                      self.storage[offsets[matrix]:].data_ptr(), len(owned), scratch_address,
+                      self.storage[offsets[matrix]:].data_ptr(), edge_count, scratch_address,
                       pool.rank, ack.data_ptr(), done_address)
-            records.append((*header, *edges, *mapping, *received))
-        protocol = 3 if bf16_partials else 2
-        metadata = _words_tensor((protocol, 3, 3 + len(records[0]), *records[0], *records[1]), pool.device)
+            records.append((*header, *edges, *mapping, *received) if plan is None else header)
+        if plan is None:
+            protocol = 3 if bf16_partials else 2
+            metadata = _words_tensor((protocol, 3, 3 + len(records[0]), *records[0], *records[1]), pool.device)
+        else:
+            headers = _words_tensor((*records[0], *records[1]), pool.device)
+            metadata = load_native_extension("_hot_replica_shared_bridge").bounded_gradients(plan, headers, pool.rank)
         stream = torch.npu.current_stream(pool.device)
         for tensor in (*retained, metadata):
             tensor.record_stream(stream)
         binding.gradient_storage = (*retained, metadata)
         return metadata
+
+    def _host_gradient_edges(self, binding, bf16_partials):
+        """Encode the edges of a host-selected plan in the band return order."""
+        home = self.pool.local_experts
+        slots, received, owned = binding.edges
+        if bf16_partials:
+            # Group owners while keeping their contributions in peer/slot order.
+            owned = sorted(owned, key=lambda edge: edge[2])
+        owners = sorted({edge[2] for edge in owned})
+        touched = {expert: slot + 1 for slot, expert in enumerate(owners)}
+        last = {edge[2]: index for index, edge in enumerate(owned)}
+        edges = [value for i, edge in enumerate(owned) for value in (*edge, int(i == last[edge[2]]))]
+        mapping = tuple(touched.get(expert, 0) for expert in range(home))
+        return slots, received, edges, touched, mapping
