@@ -8,6 +8,8 @@
 #endif
 namespace bounded_route {
 constexpr int ranks = 16, experts = 128, home = 8, stride = 16, wire_len = 16 * 131;
+constexpr int native_guest_slots = 2 * home / 3;
+constexpr int native_partials_mask = 1 << 11;
 constexpr int candidate_len = 8 + 128 * 4, candidates = 4, row_len = 8 + 16 + 16 * 16;
 FN int smaller(int a, int b) { return a < b ? a : b; }
 FN int larger(int a, int b) { return a > b ? a : b; }
@@ -56,7 +58,7 @@ FN void search(const UB int *wire, UB int *out, UB int *scratch, int mode, int c
   if (59 * (peak - mean) <= setup59) return;
   // Native gradients use FP32 bands for at most floor(2 * home / 3) active guests.
   // Wider native placements have a different BF16 rounding contract.
-  const int guest_limit = (wire[2] & (1 << 11)) ? 2 * home / 3 : home;
+  const int guest_limit = (wire[2] & native_partials_mask) ? native_guest_slots : home;
   int target = mode < 2 ? mean : (mean + peak + 1) / 2, slots = (mode % 2 == 0) ? guest_limit : 1;
   int width = 0, maxsent = 0, maxrecv = 0;
   for (int moves = 0; moves < ranks * slots;) {

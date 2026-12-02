@@ -3,8 +3,9 @@
 #pragma once
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 
-extern "C" void hmc_bounded_route(void *, uint8_t *, uint8_t *, uint8_t *, uint8_t *, uint8_t *, int, int, int, int,
-                                  int, int, bool);
+#include "bounded_route_plan.h"
+extern "C" void hmc_bounded_route_with_stride(void *, uint8_t *, uint8_t *, uint8_t *, uint8_t *, uint8_t *, int, int,
+                                              int, int, int, int, bool, int);
 extern "C" void hmc_bounded_publish(void *, int *, uint64_t *, int *, int *, int, int, int, int, int);
 extern "C" void hmc_bounded_gradients(void *, uint8_t *, uint8_t *, uint8_t *, int);
 
@@ -21,6 +22,7 @@ inline void check(const Tensor &tensor, at::ScalarType dtype, at::IntArrayRef sh
                 tensor.scalar_type() == dtype && tensor.is_contiguous() && tensor.sizes() == shape,
               "Invalid bounded HotReplica operand: ", tensor.sizes(), " ", tensor.scalar_type(), " ", tensor.device());
 }
+template <bool NativePartials>
 inline std::vector<Tensor> route(Tensor wire, int rank, int tokens, int source_bound, int receive_bound, int cores,
                                  int setup, bool training) {
   check(wire, at::kInt, {16, 131}, wire.device());
@@ -31,12 +33,13 @@ inline std::vector<Tensor> route(Tensor wire, int rank, int tokens, int source_b
   c10::DeviceGuard guard(wire.device());
   auto scratch = at::empty({4, 520}, wire.options());
   auto rows = at::empty({16, 280}, wire.options());
-  auto table = at::empty({16, 256}, wire.options());
+  constexpr int width = bounded_route::home + (NativePartials ? bounded_route::native_guest_slots : bounded_route::home);
+  auto table = at::empty({16, 16 * width}, wire.options());
   auto ids = at::empty({tokens * 8}, wire.options());
   auto stream = c10_npu::getCurrentNPUStream().stream(false);
   at_npu::native::OpCommand::RunOpApi("HyperMulticoreBoundedRoute", [=]() -> int {
-    hmc_bounded_route(stream, bytes(wire), bytes(scratch), bytes(rows), bytes(table), bytes(ids), rank, tokens,
-                      source_bound, receive_bound, cores, setup, training);
+    hmc_bounded_route_with_stride(stream, bytes(wire), bytes(scratch), bytes(rows), bytes(table), bytes(ids), rank,
+                                  tokens, source_bound, receive_bound, cores, setup, training, width);
     return 0;
   });
   return {rows, table, ids};

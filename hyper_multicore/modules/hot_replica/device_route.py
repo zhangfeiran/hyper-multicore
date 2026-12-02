@@ -41,9 +41,10 @@ class DeviceRoute:
         counts = self.table[spec.rank_id]
         metadata = route._compute_route_metadata(counts, self.table, None, virtual_spec, received)
         metadata = metadata.with_active_experts(False, hidden.shape[0], source)
-        guests = self.rows[:, 16:24]
-        lowered = _LoweredPlacement(virtual_ids, self.table, guests, 8, received, received,
-                                    8, (), (), metadata, device_plan=self.rows)
+        slots = virtual_spec.local_experts - spec.local_experts
+        guests = self.rows[:, 16:16 + slots]
+        lowered = _LoweredPlacement(virtual_ids, self.table, guests, slots, received, received,
+                                    slots, (), (), metadata, device_plan=self.rows)
         binding = placement.bind(hidden, lowered, tokens=source, mandatory=True)
         prepare_workspace(source, received, placed=True)
         permuted = route._materialize_route_permutation(hidden, virtual_ids, virtual_spec, resources.workspace)
@@ -80,7 +81,10 @@ def start_device_route(hidden, ids, probs, counts, resources, mask, *, scheduled
         if work is not None:
             work.wait()
         bridge = load_native_extension("_hot_replica_shared_bridge")
-        rows, table, sorted_ids = bridge.bounded_route(
+        render = bridge.bounded_route
+        if spec.partial_weight_grad_dtype != "float32":
+            render = getattr(bridge, "bounded_native_route", render)
+        rows, table, sorted_ids = render(
             gathered, spec.rank_id, hidden.shape[0], source, received, spec.num_cube_cores,
             int(59 * prices.setup), training,
         )

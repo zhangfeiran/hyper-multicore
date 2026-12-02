@@ -100,7 +100,8 @@ static void reduce(torch::Tensor source, torch::Tensor home, torch::Tensor slots
 #include "csrc/bounded_bridge.h"
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
-    module.def("bounded_route", &bounded_bridge::route);
+    module.def("bounded_route", &bounded_bridge::route<false>);
+    module.def("bounded_native_route", &bounded_bridge::route<true>);
     module.def("bounded_peer_bases", &bounded_bridge::peer_bases);
     module.def("bounded_publish", &bounded_bridge::publish);
     module.def("require_replay", &bounded_bridge::require_replay);

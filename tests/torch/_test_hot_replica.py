@@ -491,6 +491,13 @@ def test_bounded_route_physical_slots():
         assert torch.equal(sorted_ids.bincount(minlength=256), table[source].long())
         expected = torch.arange(128).repeat_interleave(wire[source, 3:].long())
         assert torch.equal(rows[:, 8:24].reshape(-1)[sorted_ids].long(), expected)
+        wire[:, 2] |= 1 << 11
+        args = (wire.npu(), source, 512 + source, 640, 6144, cores, setup, True)
+        padded, counts, ids = bridge.bounded_route(*args)
+        compact, small_counts, small_ids = bridge.bounded_native_route(*args)
+        assert torch.equal(padded, compact)
+        assert torch.equal(small_counts.view(16, 16, 13), counts.view(16, 16, 16)[:, :, :13])
+        assert torch.equal(small_ids, ids // 16 * 13 + ids % 16)
 
 
 def _check_bounded_vector_workers(bridge, rows, cubes, home_only):

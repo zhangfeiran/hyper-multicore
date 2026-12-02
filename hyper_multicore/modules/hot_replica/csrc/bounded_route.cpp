@@ -9,7 +9,7 @@ using namespace AscendC;
 using namespace bounded_route;
 namespace {
 __global__ __aicore__ void Select(GM_ADDR raw, GM_ADDR output, int cores, int threshold, int source_bound,
-                                  bool training) {
+                                  bool training, int execution_stride) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
   TPipe pipe;
   TBuf<TPosition::VECCALC> storage;
@@ -22,6 +22,8 @@ __global__ __aicore__ void Select(GM_ADDR raw, GM_ADDR output, int cores, int th
   SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
   WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
   auto ptr = (__ubuf__ int *)local.GetPhyAddr();
+  // A compact consumer can only admit the wire whose search enforces the same guest limit.
+  if (execution_stride < stride && !(ptr[2] & native_partials_mask)) ptr[0] = 1;
   search(ptr, ptr + wire_len, ptr + wire_len + candidate_len, GetBlockIdx(), cores, threshold, source_bound, training);
   SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
   WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
@@ -54,7 +56,8 @@ namespace {
 constexpr int kTile = 2048;
 constexpr int kPlanWords = ranks * row_len;
 
-__global__ __aicore__ void Render(GM_ADDR raw, GM_ADDR plan, GM_ADDR packed, GM_ADDR sorted, int rank, int tokens) {
+__global__ __aicore__ void Render(GM_ADDR raw, GM_ADDR plan, GM_ADDR packed, GM_ADDR sorted, int rank, int tokens,
+                                  int execution_stride) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
   constexpr int work = kPlanWords + wire_len;
   TPipe pipe;
@@ -76,13 +79,13 @@ __global__ __aicore__ void Render(GM_ADDR raw, GM_ADDR plan, GM_ADDR packed, GM_
   auto tile = layout + work;
   if (block < ranks) {
     for (int dst = 0; dst < ranks; ++dst) {
-      for (int slot = 0; slot < stride; ++slot) {
-        tile[dst * stride + slot] = layout[dst * row_len + 24 + block * stride + slot];
+      for (int slot = 0; slot < execution_stride; ++slot) {
+        tile[dst * execution_stride + slot] = layout[dst * row_len + 24 + block * stride + slot];
       }
     }
     SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
     WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
-    DataCopy(table[block * ranks * stride], local[work], ranks * stride);
+    DataCopy(table[block * ranks * execution_stride], local[work], ranks * execution_stride);
     SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
     WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
   }
@@ -106,14 +109,14 @@ __global__ __aicore__ void Render(GM_ADDR raw, GM_ADDR plan, GM_ADDR packed, GM_
     }
     for (int dst = 0; dst < ranks; ++dst) {
       auto row = layout + dst * row_len;
-      for (int slot = 0; slot < stride; ++slot) {
+      for (int slot = 0; slot < execution_stride; ++slot) {
         int count = row[24 + rank * stride + slot];
         if (!count) continue;
         int expert = row[8 + slot];
         int first = next[expert];
         next[expert] += count;
         for (int i = larger(start, first); i < smaller(end, next[expert]); ++i) {
-          tile[i - start] = dst * stride + slot;
+          tile[i - start] = dst * execution_stride + slot;
         }
       }
     }
@@ -263,13 +266,20 @@ __global__ __aicore__ void GradientTable(GM_ADDR plan, GM_ADDR headers, GM_ADDR 
 }
 }  // namespace
 
+extern "C" void hmc_bounded_route_with_stride(void *stream, unsigned char *wire, unsigned char *candidates,
+                                              unsigned char *rows, unsigned char *table, unsigned char *sorted,
+                                              int rank, int tokens, int source_bound, int receive_bound, int cores,
+                                              int setup, bool training, int execution_stride) {
+  Select<<<4, nullptr, stream>>>(wire, candidates, cores, setup, source_bound, training, execution_stride);
+  Lower<<<16, nullptr, stream>>>(wire, candidates, rows, receive_bound);
+  Render<<<32, nullptr, stream>>>(wire, rows, table, sorted, rank, tokens, execution_stride);
+  RequireAdmitted<<<1, nullptr, stream>>>(wire, rows, rank, tokens);
+}
 extern "C" void hmc_bounded_route(void *stream, unsigned char *wire, unsigned char *candidates, unsigned char *rows,
                                   unsigned char *table, unsigned char *sorted, int rank, int tokens, int source_bound,
                                   int receive_bound, int cores, int setup, bool training) {
-  Select<<<4, nullptr, stream>>>(wire, candidates, cores, setup, source_bound, training);
-  Lower<<<16, nullptr, stream>>>(wire, candidates, rows, receive_bound);
-  Render<<<32, nullptr, stream>>>(wire, rows, table, sorted, rank, tokens);
-  RequireAdmitted<<<1, nullptr, stream>>>(wire, rows, rank, tokens);
+  hmc_bounded_route_with_stride(stream, wire, candidates, rows, table, sorted, rank, tokens, source_bound,
+                                receive_bound, cores, setup, training, stride);
 }
 extern "C" void hmc_bounded_gradients(void *stream, unsigned char *rows, unsigned char *headers, unsigned char *output,
                                       int rank) {
