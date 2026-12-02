@@ -70,7 +70,7 @@ def prepare_expert_invocation(
     record, replay = None, False
     finish_vote, pending = None, None
     if placement is not None:
-        from hyper_multicore.modules.hot_replica.checkpoint import agree_replay, route_record  # pylint: disable=import-outside-toplevel
+        from hyper_multicore.modules.hot_replica.checkpoint import agree_replay, is_non_reentrant_replay, route_record  # pylint: disable=import-outside-toplevel
 
         record, replay = route_record(resources)
     device_route = None
@@ -80,7 +80,11 @@ def prepare_expert_invocation(
 
         if not replay:
             device_route = start_device_route(hidden, ids, probs, counts, resources, mask, scheduled=scheduled)
-    if scheduled and device_route is None:
+    if bounded and replay and is_non_reentrant_replay():
+        from ..hot_replica.prefetch import start_device_replay  # pylint: disable=import-outside-toplevel
+
+        finish_vote = start_device_replay(record, hidden, ids, probs, counts, resources, mask, scheduled=scheduled)
+    elif scheduled and device_route is None:
         from hyper_multicore.modules.hot_replica.prefetch import start_replay_vote, start_wire  # pylint: disable=import-outside-toplevel
 
         if replay:

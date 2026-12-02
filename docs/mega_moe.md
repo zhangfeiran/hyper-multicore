@@ -201,7 +201,7 @@ tuning = MegaMoeTuningOptions(expert_placement=planner)
 两个上限由全部 EP rank 在初始化时统一。第二个上限应覆盖实际放置后的峰值。
 每个 rank 可配置至多 12288 个输入 token，接收行数受 INT32 元素地址限制。
 超出已承诺容量或输入掩码不一致时，设备在分发前报错，该次分布式任务需要退出。
-普通前向与 `route_schedule` 使用相同的设备路由。重算会沿用 checkpoint 的 EP 一致性投票。Tensor Dump 需使用默认规划模式。
+普通前向与 `route_schedule` 使用相同的设备路由。有界非重入 checkpoint 在设备上比较有序 Top-K 和显式 counts，EP 全组同意后复用原布局并重算激活。失配触发全组设备错误。重入 checkpoint 保留激活复用及 Host 投票。FP32 梯度暂存按专家 bank 租约复用。Tensor Dump 需使用默认规划模式。
 
 每个 rank 保留 8 个 home 槽和 8 个 guest 槽。B0 时 guest 行数为零。
 放置、物理专家 ID、Push 描述符、权重发布以及反向的 owner/ACK 表都使用设备数据。

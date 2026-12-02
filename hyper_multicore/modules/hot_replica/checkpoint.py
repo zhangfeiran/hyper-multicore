@@ -147,6 +147,12 @@ def is_checkpointing() -> bool:
     return _ACTIVE.get() is not None
 
 
+def is_non_reentrant_replay() -> bool:
+    """Only this checkpoint mode requires every rank to restore its recorded layout."""
+    scope = _ACTIVE.get()
+    return scope is not None and scope.replay and scope.non_reentrant
+
+
 def route_record(owner: Any) -> tuple[ReplayRecord | None, bool]:
     """Get the record corresponding to the current invocation in this checkpoint."""
     scope = _ACTIVE.get()
@@ -175,7 +181,7 @@ def agree_replay(
     return resolve_replay_vote(record, gathered.tolist())
 
 
-def local_replay_vote(record, hidden, ids, probs, counts, spec, mask):
+def local_replay_vote(record, hidden, ids, probs, counts, spec, mask, *, route_only=False):
     """Compute the existing vote on the caller's computation stream."""
     scope = _ACTIVE.get()
     assert scope is not None
@@ -187,8 +193,8 @@ def local_replay_vote(record, hidden, ids, probs, counts, spec, mask):
     invalid = mask & _INVALID_ROUTE_INPUT_MASK
     with torch.no_grad():
         if not invalid and _can_replay(record, ids, counts, mask, scope):
-            return _replay_vote(record, hidden, ids, probs, counts, mask)
-        return torch.full((1,), invalid, dtype=torch.int32, device=hidden.device)
+            return _replay_vote(record, hidden, ids, probs, counts, mask, route_only=route_only)
+        return torch.full((1,), 0 if route_only else invalid, dtype=torch.int32, device=hidden.device)
 
 
 def resolve_replay_vote(record, flags):
@@ -225,13 +231,13 @@ def _can_replay(
     )
 
 
-def _replay_vote(record: ReplayRecord, hidden, ids, probs, counts, mask):
+def _replay_vote(record: ReplayRecord, hidden, ids, probs, counts, mask, *, route_only=False):
     """Vote on exact route identity and whether saved activations still match."""
     same_route = (ids == record.ids).all()
     if counts is not None:
         same_route = same_route & (counts == record.supplied_counts).all()
     flag = same_route.to(torch.int32).reshape(1) * mask
-    if record.activation is not None and record.inputs is not None:
+    if not route_only and record.activation is not None and record.inputs is not None:
         value, score = record.inputs
         if value.shape != hidden.shape or score.shape != probs.shape:
             return flag

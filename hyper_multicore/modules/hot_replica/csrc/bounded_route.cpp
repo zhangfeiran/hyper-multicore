@@ -158,6 +158,14 @@ __global__ __aicore__ void ClearEmptyOwners(__gm__ int *plan, __gm__ float *firs
   for (int offset = 0; offset < area; offset += chunk) DataCopy(target[offset], zeros, chunk);
 }
 
+__global__ __aicore__ void RequireReplay(__gm__ int *votes) {
+  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+  const int expected = votes[0];
+  if (!expected) Trap();
+  for (int peer = 1; peer < ranks; ++peer)
+    if (votes[peer] != expected) Trap();
+}
+
 constexpr int kHeader = 16, kRecord = kHeader + 4 * ranks * home + 2 * home;
 constexpr int kGradientWords = (3 + 2 * kRecord + 3) / 4 * 4;
 
@@ -228,4 +236,8 @@ extern "C" void hmc_bounded_gradients(void *stream, unsigned char *rows, unsigne
 
 extern "C" void hmc_clear_empty_owners(void *stream, int *rows, float *first, float *second, int rank) {
   ClearEmptyOwners<<<2 * home, nullptr, stream>>>(rows, first, second, rank);
+}
+
+extern "C" void hmc_require_replay(void *stream, int *votes) {
+  RequireReplay<<<1, nullptr, stream>>>(votes);
 }

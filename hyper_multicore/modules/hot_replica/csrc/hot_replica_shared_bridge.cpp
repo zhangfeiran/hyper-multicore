@@ -103,6 +103,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
     module.def("bounded_route", &bounded_bridge::route);
     module.def("bounded_peer_bases", &bounded_bridge::peer_bases);
     module.def("bounded_publish", &bounded_bridge::publish);
+    module.def("require_replay", &bounded_bridge::require_replay);
     module.def("clear_empty_owners", &bounded_bridge::clear_empty_owners);
     module.def("bounded_gradients", &bounded_bridge::gradients);
     module.def("prefetch", &prefetch, pybind11::arg("home"), pybind11::arg("slots"),

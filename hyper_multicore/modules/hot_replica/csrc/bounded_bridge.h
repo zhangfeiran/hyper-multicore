@@ -9,6 +9,8 @@ extern "C" void hmc_bounded_gradients(void *, uint8_t *, uint8_t *, uint8_t *, i
 
 extern "C" void hmc_clear_empty_owners(void *, int *, float *, float *, int);
 
+extern "C" void hmc_require_replay(void *, int *);
+
 namespace bounded_bridge {
 using Tensor = torch::Tensor;
 inline uint8_t *bytes(const Tensor &tensor) { return static_cast<uint8_t *>(tensor.data_ptr()); }
@@ -67,6 +69,15 @@ inline void publish(Tensor rows, Tensor peers, Tensor first, Tensor second, int 
     hmc_bounded_publish(stream, rows.data_ptr<int>(), reinterpret_cast<uint64_t *>(peers.data_ptr()),
                         reinterpret_cast<int *>(first.data_ptr()), reinterpret_cast<int *>(second.data_ptr()), rank,
                         epoch, area, area / 2, 8);
+    return 0;
+  });
+}
+inline void require_replay(Tensor votes) {
+  check(votes, at::kInt, {16}, votes.device());
+  c10::DeviceGuard guard(votes.device());
+  auto stream = c10_npu::getCurrentNPUStream().stream(false);
+  at_npu::native::OpCommand::RunOpApi("HyperMulticoreRequireReplay", [=]() -> int {
+    hmc_require_replay(stream, votes.data_ptr<int>());
     return 0;
   });
 }

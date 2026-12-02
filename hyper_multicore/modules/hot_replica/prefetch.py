@@ -68,6 +68,35 @@ def _gather_to_host(payload, spec, control):
     return PendingWire(payload, gathered, work, host, ready)
 
 
+def start_device_replay(record, hidden, ids, probs, counts, resources, mask, *, scheduled):
+    """Require unanimous route reuse before the expert stream can touch the saved plan."""
+    from .checkpoint import local_replay_vote
+    from .native import load_native_extension
+
+    flag = local_replay_vote(record, hidden, ids, probs, counts, resources.spec, mask, route_only=True)
+    stream = _control_stream(resources, hidden.device) if scheduled else torch.npu.current_stream(hidden.device)
+    with torch.npu.stream(stream):
+        flag.record_stream(stream)
+        gathered, work = _start_dynamic_gather(flag, resources.spec)
+        if work is not None:
+            work.wait()
+        bridge = load_native_extension("_hot_replica_shared_bridge")
+        bridge.require_replay(gathered.flatten())
+        ready = torch.npu.Event()
+        ready.record(stream)
+
+    def finish():
+        if record is None or record.route is None:
+            # There is no layout to submit locally. All ranks already submitted the rejecting vote.
+            ready.synchronize()
+            raise RuntimeError("Missing non-reentrant HotReplica replay record")
+        torch.npu.current_stream(hidden.device).wait_event(ready)
+        record.allow_activation = False
+        return True
+
+    return finish
+
+
 def start_replay_vote(record, hidden, ids, probs, counts, resources, mask):
     """Stage the existing vote and preserve the checkpoint mode's replay contract."""
     from .checkpoint import local_replay_vote, resolve_replay_vote
