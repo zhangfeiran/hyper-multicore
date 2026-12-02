@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Owner-routed communication and lookahead for distributed Newton–Schulz."""
 from collections.abc import Callable, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from math import prod
+from typing import Protocol
 
 import torch
 import torch.distributed as dist
@@ -113,9 +115,13 @@ class _OwnerBatch:
     apply: Callable
 
 
+class _ExchangeWork(Protocol):
+    def wait(self): ...
+
+
 @dataclass
 class _ReturnBatch:
-    work: dist.Work
+    work: _ExchangeWork
     received: torch.Tensor
     plan: MuonShardPlan
     apply: Callable
@@ -139,6 +145,33 @@ class DistributedMegaMuon:
         self._device = None
         self._stream = None
         self._failed = False
+        self._put = None
+
+    @classmethod
+    @contextmanager
+    def one_sided(cls, plans: Sequence[MuonShardPlan], *, heap_size_bytes: int | None = None,
+                  data_engine: str = "mte"):
+        """Use SHMEM puts on one ordered root. The sdma engine requires mapped peer addresses."""
+        from .one_sided import owner_put_workspace
+
+        with owner_put_workspace(plans, heap_size_bytes, data_engine) as transport:
+            pipeline = cls(plans[0].group)
+            pipeline._put = transport
+            try:
+                yield pipeline
+                pipeline.finish()
+            except Exception:
+                pipeline.abort()
+                raise
+            finally:
+                pipeline._put = None
+                pipeline._failed = True
+
+    def _exchange(self, plan, send, received, returning):
+        if self._put is not None:
+            return self._put.exchange(plan, send, received, returning)
+        receive_sizes, send_sizes = (plan.widths, plan.owner_splits) if returning else (plan.owner_splits, plan.widths)
+        return dist.all_to_all_single(received, send, receive_sizes, send_sizes, group=self.group, async_op=True)
 
     def _buffer(self, name, length):
         buf = self._buffers.get(name)
@@ -166,8 +199,7 @@ class DistributedMegaMuon:
         received = self._buffer("return_recv", plan.packed_size)
         with torch.profiler.record_function("hmc.muon.owner_return"):
             plan.pack_updates(updates, send)
-            work = dist.all_to_all_single(received, send, plan.widths, plan.owner_splits,
-                                          group=self.group, async_op=True)
+            work = self._exchange(plan, send, received, returning=True)
         self._pending = _ReturnBatch(work, received, plan, active.apply)
         self._active = None
 
@@ -192,8 +224,7 @@ class DistributedMegaMuon:
                 if "padding" not in self._buffers:
                     self._buffers["padding"] = torch.zeros(256, dtype=send.dtype, device=send.device)
                 plan.pack_local(shards, send, self._buffers["padding"])
-                self._gather_work = dist.all_to_all_single(received, send, plan.owner_splits, plan.widths,
-                                                          group=self.group, async_op=True)
+                self._gather_work = self._exchange(plan, send, received, returning=False)
             if self._active is None and during_first_gather is not None:
                 during_first_gather()
             self._advance()

@@ -12,13 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Single-device launcher for the optional queued Ascend C operator."""
+"""Device launchers for symmetric matmul and MegaMuon."""
 
 import os
 from pathlib import Path
 from unittest.mock import patch
 
 from tests.common.mark_utils import arg_mark
+from tests.common.port_utils import allocate_port
 from tests.common.multicore._case_launcher import run_multicore_case
 from tests.common.multicore._test_env import multicore_adapter_is_available, prepare_multicore_test_environment
 
@@ -55,3 +56,13 @@ def test_ascendc_fused_ns_step() -> None:
 def test_mega_muon_matrices() -> None:
     """Exercise multi-round, mixed-shape MegaMuon on two streams."""
     _run_case("test_mega_muon_matrices")
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1",
+          card_mark="allcards", essential_mark="unessential")
+def test_distributed_mega_muon_peer_puts(monkeypatch) -> None:
+    """Exercise both SHMEM engines and the HCCL transport with changing owners."""
+    prepare_multicore_test_environment()
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_BOOTSTRAP_ENDPOINT", f"tcp://127.0.0.1:{allocate_port()}")
+    worker = str(Path(__file__).with_name("_test_distributed_mega_muon.py"))
+    run_multicore_case(worker, "test_distributed_mega_muon_peer_puts", num_proc=2)

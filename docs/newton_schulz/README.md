@@ -154,3 +154,17 @@ except Exception:
 这里的 `compute` 示例用于二维矩阵，调用方也可提供含逻辑矩阵变换、原有 NS 选型及缩放的函数。它按 `plan.owned` 的参数顺序接收完整张量。每组两次异步 all-to-all，先将 BF16 动量更新分片送往 owner，再将 owner 的结果按原切分维度发回。计算流在相邻批次间交叠下一次 dispatch、当前计算与上一次回传，尾批以 `finish()` 收敛。同一条流上消费 `apply` 收到的临时视图，若要保留则自行复制。
 
 HyperParallel 可直接配置 `Muon(compute_backend="distributed_mega_muon")`。HP 持有参数、FP32 动量、owner 选择和写回规则；HMC 持有上述流水与缓冲。packed Swap 可跨动量分区续接同一条流水。收发使用传入的 ProcessGroup，可同时服务同一训练中的不同分片组。
+
+### 在一个分片组上使用 SHMEM Put
+
+独立调用方可以让输入和更新都经 SHMEM 单边写入。所有组员以相同顺序进入和退出上下文，并传入覆盖实际批次的计划。上下文退出时提交尾批、收敛传输并释放对称缓冲。吞吐测试可在上下文内分轮调用 `finish()`，复用同一次分配。
+
+```python
+with DistributedMegaMuon.one_sided(plans, data_engine="sdma") as pipeline:
+    for plan, shards, apply in zip(plans, local_batches, apply_callbacks):
+        pipeline.submit(plan, shards, compute=compute, apply=apply)
+```
+
+默认 `data_engine="mte"` 使用 SHMEM Put，显式选择 `"sdma"` 时，组内需要用到的对端地址必须已映射。该组的成员和顺序须与进程中已激活的 SHMEM root 兼容。每个 rank 在对称堆中分配两个 BF16 接收槽，每个槽的元素数等于所有计划中最大的 `plan.size * max(plan.widths)`。可用 `heap_size_bytes` 指定包含这两个槽和其他活跃分配的堆大小。
+
+单边路径在独立 NPU 流写入接收槽，每次 dispatch 或回传后用一个 HCCL 标量 all-reduce 确认各发送方完成，再拷出接收结果。相邻传输交替使用两个槽。HyperParallel 训练入口默认用 HCCL 收发，可直接组合多个分片组。
