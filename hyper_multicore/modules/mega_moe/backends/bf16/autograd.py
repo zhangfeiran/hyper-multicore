@@ -27,6 +27,7 @@ from types import CodeType
 from typing import Any
 
 import torch
+from torch.utils import checkpoint as checkpoint_api
 
 from hyper_multicore._loader import NativeComponentUnavailableError, get_multicore_paths, load_torch_npu
 from hyper_multicore.diagnostics.api import is_tensor_dump_active
@@ -143,45 +144,10 @@ def _restore_unweighted_output(rows: torch.Tensor, mapping: torch.Tensor, top_k:
     return multicore_ops.moe_token_permute_grad(rows, mapping, rows.shape[0] // top_k, top_k)
 
 
-def _bucket_capacity_rows(capacity: int, device: torch.device, *, cap: int | None = None) -> int:
-    """Round large dynamic NPU capacities to coarse buckets to curb CachingAllocator fragmentation."""
-    if device.type != "npu" or capacity <= 2048:
-        return capacity
-    step = 8192 if capacity > 32768 else 4096 if capacity > 16384 else 2048
-    bucketed = (capacity + step - 1) // step * step
-    if cap is not None and capacity <= cap < bucketed:
-        return cap
-    return bucketed
-
-
-def _recompute_activation(up_proj: torch.Tensor, *, can_zero_tail: bool) -> torch.Tensor:
-    """Recompute SwiGLU on NPU using up_proj's bucketed storage to keep allocator block sizes stable."""
-    rows, width = up_proj.shape
-    if can_zero_tail and up_proj.is_contiguous() and up_proj.storage_offset() == 0:
-        storage_rows = up_proj.untyped_storage().size() // (up_proj.element_size() * width)
-        if storage_rows > rows:
-            full = up_proj.new_empty((0,)).set_(up_proj.untyped_storage(), 0, (storage_rows, width))
-            full[rows:].zero_()
-            return load_torch_npu().npu_swiglu(full, dim=-1)[:rows]
-    return load_torch_npu().npu_swiglu(up_proj, dim=-1)
-
-
-def _can_recompute_activation(spec: Any, device: torch.device) -> bool:
-    """Skip saving SwiGLU output when backward can recompute it cheaply on NPU."""
-    activation_params = getattr(spec, "activation_parameters", None)
-    clamp_limit = getattr(activation_params, "clamp_limit", None)
-    return (
-        device.type == "npu"
-        and not getattr(spec, "apply_probs_before_fc2", False)
-        and clamp_limit is None
-        and not is_tensor_dump_active()
-    )
-
-
 def _can_reuse_saved_up_proj(ctx: Any, saved: _SavedBackwardState, grad_output: Any) -> bool:
     """Reuse saved up_proj storage for swiglu_grad when the graph will not replay."""
     keep_graph = getattr(torch._C._autograd, "_get_current_graph_task_keep_graph", None)  # pylint: disable=protected-access
-    if keep_graph is None or keep_graph() or is_tensor_dump_active():
+    if keep_graph is None or keep_graph() or torch.is_grad_enabled() or is_tensor_dump_active():
         return False
     if getattr(ctx, "activation_reservation", None) is not None:
         return False
@@ -239,8 +205,11 @@ def _checkpoint_pack_signatures():
         return None
     try:
         _, adapter = get_multicore_paths()
-        from torch.utils.checkpoint import _checkpoint_hook, _default_meta_extractor
     except (ImportError, NativeComponentUnavailableError):
+        return None
+    checkpoint_hook = getattr(checkpoint_api, "_checkpoint_hook", None)
+    meta_extractor = getattr(checkpoint_api, "_default_meta_extractor", None)
+    if checkpoint_hook is None or meta_extractor is None:
         return None
 
     library = adapter.with_name("_checkpoint_pack_271.so")
@@ -254,31 +223,30 @@ def _checkpoint_pack_signatures():
         spec.loader.exec_module(module)
     except ImportError:
         return None
-    code = next((part for part in _checkpoint_hook.__init__.__code__.co_consts
+    code = next((part for part in checkpoint_hook.__init__.__code__.co_consts
                  if isinstance(part, CodeType) and part.co_name == "pack_hook"
                  and part.co_freevars == ("frame",)), None)
-    return (module.active_pack, _default_meta_extractor, code) if code is not None else None
+    return (module.active_pack, meta_extractor, code) if code is not None else None
 
 
 _SINGLE_BACKWARD_PACK: ContextVar[Any] = ContextVar("hmc_single_backward_checkpoint_pack", default=None)
 
 
-def checkpoint_with_single_backward(function, *args, context_fn=None, **kwargs):
+def checkpoint_with_single_backward(function: Any, *args: Any, context_fn: Any = None, **kwargs: Any) -> Any:
     """Use Torch checkpoint with a caller guarantee that the graph is used once."""
-    from torch.utils import checkpoint as checkpoint_api
-
     options = {} if context_fn is None else {"context_fn": context_fn}
     if (os.environ.get("HMC_A3_SKIP_FIRST_F_SAVE") != "1" or kwargs.get("use_reentrant") is not False
             or torch.compiler.is_compiling() or kwargs.get("debug", False)
             or getattr(checkpoint_api, "_checkpoint_debug_enabled", False)
-            or torch._C._current_graph_task_id() != -1):
+            or torch._C._current_graph_task_id() != -1):  # pylint: disable=protected-access
         return checkpoint_api.checkpoint(function, *args, **options, **kwargs)
     signatures = _checkpoint_pack_signatures()
     if signatures is None or signatures[0]() is not None:
         return checkpoint_api.checkpoint(function, *args, **options, **kwargs)
 
     @contextmanager
-    def forward_context(context):
+    def _forward_context(context: Any) -> Any:
+        """Bind the active Torch checkpoint pack hook during first forward."""
         # Torch installs its pack hook before entering the caller context.
         pack = signatures[0]()
         with context:
@@ -288,13 +256,14 @@ def checkpoint_with_single_backward(function, *args, context_fn=None, **kwargs):
             finally:
                 _SINGLE_BACKWARD_PACK.reset(token)
 
-    def contexts():
+    def _contexts() -> tuple[Any, Any]:
+        """Wrap caller checkpoint contexts so first forward marks its pack hook."""
         if context_fn is None:
-            return forward_context(nullcontext()), nullcontext()
+            return _forward_context(nullcontext()), nullcontext()
         forward, replay = context_fn()
-        return forward_context(forward), replay
+        return _forward_context(forward), replay
 
-    return checkpoint_api.checkpoint(function, *args, context_fn=contexts, **kwargs)
+    return checkpoint_api.checkpoint(function, *args, context_fn=_contexts, **kwargs)
 
 
 def _checkpoint_storage_supported(spec, tensor):
@@ -322,27 +291,22 @@ def _allocate_forward_intermediates(
 ) -> _ForwardIntermediates:
     """Allocate outputs whose received rows are overwritten before use."""
     # GMM and SwiGLU cover the received prefix; an empty rank reads no rows.
-    # Keep ephemeral activation last so releasing it does not split saved up_proj and down_proj.
-    cap = dispatch.shape[0] if getattr(spec, "dispatch_mode", "push") == "push" and hasattr(dispatch, "shape") else None
-    alloc_rows = _bucket_capacity_rows(capacity, routed_tokens.device, cap=cap)
     up_proj = torch.empty(
-        (alloc_rows, spec.intermediate_size * 2),
+        (capacity, spec.intermediate_size * 2),
         dtype=routed_tokens.dtype,
         device=routed_tokens.device,
-    )[:capacity]
+    )
+    activation = torch.empty(
+        (capacity, spec.intermediate_size),
+        dtype=routed_tokens.dtype,
+        device=routed_tokens.device,
+    )
     padded = _align_capacity(capacity) if skip_first_save else 0
     if skip_first_save and dispatch.is_contiguous() and 2 * padded <= dispatch.shape[0]:
         # The first forward only needs the metadata of this tensor after Combine.
         down_proj = dispatch[-padded:][:capacity]
     else:
-        down_proj = torch.empty(
-            (alloc_rows, spec.hidden_size), dtype=routed_tokens.dtype, device=routed_tokens.device,
-        )[:capacity]
-    activation = torch.empty(
-        (alloc_rows, spec.intermediate_size),
-        dtype=routed_tokens.dtype,
-        device=routed_tokens.device,
-    )[:capacity]
+        down_proj = torch.empty_like(dispatch[:capacity])
     return _ForwardIntermediates(up_proj, activation, down_proj)
 
 
@@ -357,7 +321,6 @@ def _allocate_backward_intermediates(
     group_list: torch.Tensor | None = None,
     all_experts_active: bool = False,
     reusable_swiglu_grad: Any | None = None,
-    capacity_cap: int | None = None,
 ) -> _BackwardIntermediates:
     """Allocate overwritten activations and zero-safe expert gradients."""
     if group_list is None:
@@ -369,26 +332,25 @@ def _allocate_backward_intermediates(
         grad_weight2 = torch.empty_like(weight2, dtype=weight_grad_dtype, memory_format=torch.contiguous_format)
         if not all_experts_active:
             multicore_ops.zero_empty_expert_gradients(grad_weight1, grad_weight2, group_list)
-    alloc_rows = _bucket_capacity_rows(capacity, grad_output.device, cap=capacity_cap)
     act_grad = torch.empty(
-        (alloc_rows, spec.intermediate_size),
+        (capacity, spec.intermediate_size),
         dtype=grad_output.dtype,
         device=grad_output.device,
-    )[:capacity]
+    )
     swiglu_grad = (
         reusable_swiglu_grad
         if reusable_swiglu_grad is not None
         else torch.empty(
-            (alloc_rows, spec.intermediate_size * 2),
+            (capacity, spec.intermediate_size * 2),
             dtype=grad_output.dtype,
             device=grad_output.device,
-        )[:capacity]
+        )
     )
     gate_dx = reusable_dispatch if reusable_dispatch is not None else torch.empty(
-        (alloc_rows, spec.hidden_size),
+        (capacity, spec.hidden_size),
         dtype=grad_output.dtype,
         device=grad_output.device,
-    )[:capacity]
+    )
     # Empty experts must retain exact zero gradients on the baseline kernel.
     return _BackwardIntermediates(grad_weight1, grad_weight2, act_grad, swiglu_grad, gate_dx)
 
@@ -474,7 +436,6 @@ def _prepare_backward_execution(
             group_list=groups,
             all_experts_active=bool(saved.all_experts_active.item()),
             reusable_swiglu_grad=reusable_swiglu_grad,
-            capacity_cap=dispatch.shape[0] if plan.spec.dispatch_mode == "push" and hasattr(dispatch, "shape") else None,
         ),
     )
 
@@ -534,18 +495,12 @@ def _save_forward_state(
             output = output.new_empty(output.shape)
         else:
             output = output[:0]
-    saved_activation = (
-        torch.empty((0, spec.intermediate_size), dtype=intermediates.activation.dtype,
-                    device=intermediates.activation.device)
-        if _can_recompute_activation(spec, intermediates.activation.device) and plan.gmm2_recompute_config is None
-        else intermediates.activation
-    )
     ctx.plan = plan
     ctx.workspace = workspace
     ctx.save_for_backward(
         saved_dispatch,
         intermediates.up_proj if plan.gmm1_recompute_config is None else None,
-        saved_activation,
+        intermediates.activation,
         *owner_weights,
         *_backward_route_tensors(metadata),
         *permutation_inputs,
@@ -960,11 +915,6 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
             permutation_inputs = permutation_inputs[:1]
             fused_owner_weights = owner_weights if acquired and binding.fused else None
             reusable_swiglu = saved.up_proj if _can_reuse_saved_up_proj(ctx, saved, grad_output) else None
-            if saved.activation.shape[0] == 0 and saved.up_proj.shape[0] > 0:
-                saved = replace(
-                    saved,
-                    activation=_recompute_activation(saved.up_proj, can_zero_tail=reusable_swiglu is not None),
-                )
             execution = _prepare_backward_execution(
                 workspace,
                 plan,

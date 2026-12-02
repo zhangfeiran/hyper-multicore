@@ -372,8 +372,7 @@ class TestMegaMoeFunction(unittest.TestCase):
         )
         restored = torch.zeros(1, 4)
         loader = SimpleNamespace(npu_moe_token_unpermute=Mock(return_value=restored))
-        with (patch.object(function_module, "load_torch_npu", return_value=loader),
-              patch.object(function_module, "_can_recompute_activation", return_value=True)):
+        with patch.object(function_module, "load_torch_npu", return_value=loader):
             result = function_module._save_forward_state(
                 ctx, plan, workspace, execution, (activation, activation), metadata, (mapping,), probs,
             )
@@ -619,23 +618,32 @@ class TestMegaMoeFunction(unittest.TestCase):
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
     def test_backward_reuses_saved_up_proj_when_not_retaining_graph(self) -> None:
-        """In-place swiglu_grad reuses saved up_proj only when retain_graph and dump are inactive."""
+        """In-place swiglu_grad reuses saved up_proj only when retain_graph, create_graph and dump are inactive."""
         spec = SimpleNamespace(intermediate_size=4)
         ctx = SimpleNamespace(plan=SimpleNamespace(spec=spec), activation_reservation=None)
         up = torch.empty((6, 8), dtype=torch.bfloat16)
         saved = SimpleNamespace(dispatch=torch.empty((6, 4), dtype=torch.bfloat16), up_proj=up)
         grad = torch.empty((6, 4), dtype=torch.bfloat16)
         with (
+            torch.no_grad(),
             patch.object(torch._C._autograd, "_get_current_graph_task_keep_graph", return_value=False),
             patch.object(function_module, "is_tensor_dump_active", return_value=False),
         ):
             self.assertTrue(function_module._can_reuse_saved_up_proj(ctx, saved, grad))
         with (
+            torch.enable_grad(),
+            patch.object(torch._C._autograd, "_get_current_graph_task_keep_graph", return_value=False),
+            patch.object(function_module, "is_tensor_dump_active", return_value=False),
+        ):
+            self.assertFalse(function_module._can_reuse_saved_up_proj(ctx, saved, grad))
+        with (
+            torch.no_grad(),
             patch.object(torch._C._autograd, "_get_current_graph_task_keep_graph", return_value=True),
             patch.object(function_module, "is_tensor_dump_active", return_value=False),
         ):
             self.assertFalse(function_module._can_reuse_saved_up_proj(ctx, saved, grad))
         with (
+            torch.no_grad(),
             patch.object(torch._C._autograd, "_get_current_graph_task_keep_graph", return_value=False),
             patch.object(function_module, "is_tensor_dump_active", return_value=True),
         ):
@@ -663,38 +671,6 @@ class TestMegaMoeFunction(unittest.TestCase):
         self.assertEqual(tuple(source.shape), (6, 4))
         self.assertIs(unpermute.call_args.args[4], source)
         self.assertEqual(tuple(grad_probs.shape), (3, 2))
-
-    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
-              card_mark="allcards", essential_mark="essential")
-    def test_capacity_bucketing_and_activation_recompute_predicates(self) -> None:
-        """Bucket only large NPU capacities and skip saving activation only for plain NPU SwiGLU."""
-        npu_device = SimpleNamespace(type="npu")
-        cpu_device = SimpleNamespace(type="cpu")
-        self.assertEqual(function_module._bucket_capacity_rows(50175, npu_device), 57344)
-        self.assertEqual(function_module._bucket_capacity_rows(58983, npu_device, cap=59008), 59008)
-        self.assertEqual(function_module._bucket_capacity_rows(20000, npu_device), 20480)
-        self.assertEqual(function_module._bucket_capacity_rows(5000, npu_device), 6144)
-        self.assertEqual(function_module._bucket_capacity_rows(512, npu_device), 512)
-        self.assertEqual(function_module._bucket_capacity_rows(50175, cpu_device), 50175)
-        plain = SimpleNamespace(apply_probs_before_fc2=False, activation_parameters=SimpleNamespace(clamp_limit=None))
-        clamped = SimpleNamespace(apply_probs_before_fc2=False, activation_parameters=SimpleNamespace(clamp_limit=7.0))
-        pre_fc2 = SimpleNamespace(apply_probs_before_fc2=True, activation_parameters=SimpleNamespace(clamp_limit=None))
-        with patch.object(function_module, "is_tensor_dump_active", return_value=False):
-            self.assertTrue(function_module._can_recompute_activation(plain, npu_device))
-            self.assertFalse(function_module._can_recompute_activation(plain, cpu_device))
-            self.assertFalse(function_module._can_recompute_activation(clamped, npu_device))
-            self.assertFalse(function_module._can_recompute_activation(pre_fc2, npu_device))
-        base = torch.ones((8, 4), dtype=torch.bfloat16)
-        sliced = base[:5]
-        seen_shapes = []
-        fake_npu = SimpleNamespace(
-            npu_swiglu=lambda x, dim=-1: (seen_shapes.append(tuple(x.shape)), x[:, :2].clone())[1],
-        )
-        with patch.object(function_module, "load_torch_npu", return_value=fake_npu):
-            recomputed = function_module._recompute_activation(sliced, can_zero_tail=True)
-        self.assertEqual(seen_shapes, [(8, 4)])
-        self.assertEqual(tuple(recomputed.shape), (5, 2))
-        self.assertTrue(torch.all(base[5:] == 0))
 
 
 if __name__ == "__main__":
