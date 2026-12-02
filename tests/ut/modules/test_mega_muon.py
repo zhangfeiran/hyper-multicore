@@ -38,12 +38,20 @@ def test_preflight():
         mega_muon_ns([], coefficients=[(1., 0., 0.)], epsilon=-1)
 
 
-@pytest.mark.parametrize("mirror,expected", [(True, 275), (False, 255)])
-def test_schedule_credits_and_coverage(monkeypatch, mirror, expected):
+def test_a3_window_granularity():
+    shapes = [(1024, 4096)] * 2 + [(512, 2048), (1024, 1024)]
+    assert plan.tile_group_size(shapes, 24, "ascend910_9382") == 1
+    assert plan.tile_group_size(shapes, 19, "ascend910_9382") == 4
+    assert plan.tile_group_size(shapes + [(64, 64)], 32, "ascend910_9382") == 4
+    assert plan.tile_group_size(shapes, 24, "ascend950") == 4
+
+
+@pytest.mark.parametrize("mirror,group_size,expected", [(True, 4, 275), (False, 4, 255), (True, 1, 965)])
+def test_schedule_credits_and_coverage(monkeypatch, mirror, group_size, expected):
     # Inspect the actual assembled config before wire serialization.
     monkeypatch.setattr(plan, 'serialize_runtime_config', lambda cfg: cfg)
     shapes = [(64, 1024), (320, 448), (1024, 4096)]
-    cfg, capacity = plan.build_schedule(shapes, 5, 4, mirror)
+    cfg, capacity = plan.build_schedule(shapes, 5, 4, mirror, group_size)
     assert cfg.task_num == expected
     queues = []
     for i, view in enumerate(cfg.worker_queues):

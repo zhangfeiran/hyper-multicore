@@ -9,16 +9,18 @@ import torch
 from hyper_multicore._core_spec import get_device_core_spec
 from hyper_multicore.modules.newton_schulz.function import _supports_fused_ns, _validate_iteration, newton_schulz
 from hyper_multicore.torch.ops import _load_native
-from .plan import build_schedule
+from .plan import build_schedule, tile_group_size
 
 _DEFAULT_WINDOW_BYTES = 256 << 20
 
 
 @lru_cache(maxsize=16)
-def _device_plan(device, stream_id, shapes, coefficients, cubes, vector_mirror):
+def _device_plan(device, stream_id, shapes, coefficients, cubes, soc_name):
     # Stream-local immutable uploads can be reused immediately by subsequent calls.
     del stream_id
-    config, event_count = build_schedule(shapes, len(coefficients), cubes, vector_mirror)
+    group_size = tile_group_size(shapes, cubes, soc_name)
+    config, event_count = build_schedule(shapes, len(coefficients), cubes, not soc_name.startswith("ascend950"),
+                                         group_size=group_size)
     anchor = torch.empty(0, dtype=torch.uint8, device=device)
     rows, cols = zip(*shapes)
     metadata = torch.ops.hyper_multicore._mega_muon_metadata(
@@ -36,9 +38,9 @@ def _execute(matrices, coefficients, epsilon):
     cubes = min(limits.num_cube_cores, limits.num_vector_cores // 2)
     if cubes < 1:
         raise RuntimeError("MegaMuon needs one Cube and two Vector workers")
-    vector_mirror = not torch.npu.get_device_name(device).lower().startswith("ascend950")
+    soc_name = torch.npu.get_device_name(device).lower()
     stream = torch.npu.current_stream(device)
-    config, metadata, event_count = _device_plan(device, stream.stream_id, shapes, coefficients, cubes, vector_mirror)
+    config, metadata, event_count = _device_plan(device, stream.stream_id, shapes, coefficients, cubes, soc_name)
     elements = [m * n for m, n in shapes]
     even = matrices[0].new_empty(sum(elements))
     odd = torch.empty_like(even)

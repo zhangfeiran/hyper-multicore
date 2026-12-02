@@ -13,11 +13,19 @@ from hyper_multicore.scheduler.worker_queues import install_worker_queues
 
 _CUBE = TaskAiCoreType.TASK_AICORE_CUBE
 _VECTOR = TaskAiCoreType.TASK_AICORE_VECTOR
-_GROUP = 4
 _TILE = 256
 
 
-def _matrix_tasks(index, shape, rounds, vector_mirror):
+def tile_group_size(shapes, cubes, soc_name):
+    """Expose independent tiles on A3 when at most eight update tiles per Cube are available."""
+    if soc_name.startswith('ascend910_93'):
+        rectangles = sum(((m + _TILE - 1) // _TILE) * ((n + _TILE - 1) // _TILE) for m, n in shapes)
+        if rectangles <= min(160, 8 * cubes):
+            return 1
+    return 4
+
+
+def _matrix_tasks(index, shape, rounds, vector_mirror, group_size):
     """Yield groups in dependency order. An event tuple names a single generation."""
     m, n = shape
     rows = (m + _TILE - 1) // _TILE
@@ -28,8 +36,8 @@ def _matrix_tasks(index, shape, rounds, vector_mirror):
         a_full = (index, iteration, 'A')
         b_full = (index, iteration, 'B')
         x_next = (index, iteration, 'X')
-        for start in range(0, triangle, _GROUP):
-            count = min(_GROUP, triangle - start)
+        for start in range(0, triangle, group_size):
+            count = min(group_size, triangle - start)
             # Off-diagonal tiles require a visible upper half on arch22.
             last_row = (isqrt(8 * start + 1) - 1) // 2
             diagonal_only = count == 1 and start == last_row * (last_row + 1) // 2 + last_row
@@ -38,22 +46,22 @@ def _matrix_tasks(index, shape, rounds, vector_mirror):
             yield (_CUBE, TaskType.TASK_NS_GRAM, iteration, start, count, previous, ready)
             if mirror:
                 yield (_VECTOR, TaskType.TASK_NS_MIRROR, iteration, start, count, ready, a_full)
-        for start in range(0, triangle, _GROUP):
-            count = min(_GROUP, triangle - start)
+        for start in range(0, triangle, group_size):
+            count = min(group_size, triangle - start)
             ready = (index, iteration, 'poly', start)
             yield (_CUBE, TaskType.TASK_NS_SQUARE, iteration, start, count, a_full, ready)
             yield (_VECTOR, TaskType.TASK_NS_POLY, iteration, start, count, ready, b_full)
-        for start in range(0, rectangle, _GROUP):
-            count = min(_GROUP, rectangle - start)
+        for start in range(0, rectangle, group_size):
+            count = min(group_size, rectangle - start)
             ready = (index, iteration, 'add', start)
             yield (_CUBE, TaskType.TASK_NS_UPDATE, iteration, start, count, b_full, ready)
             yield (_VECTOR, TaskType.TASK_NS_ADD, iteration, start, count, ready, x_next)
         previous = x_next
 
 
-def build_schedule(shapes, rounds, cubes, vector_mirror):
+def build_schedule(shapes, rounds, cubes, vector_mirror, group_size=4):
     """Serialize disjoint matrix chains with one credit per completed group."""
-    chains = [_matrix_tasks(i, shape, rounds, vector_mirror) for i, shape in enumerate(shapes)]
+    chains = [_matrix_tasks(i, shape, rounds, vector_mirror, group_size) for i, shape in enumerate(shapes)]
     work = [(i, task) for group in zip_longest(*chains) for i, task in enumerate(group) if task is not None]
     credits = Counter(task[-1] for _, task in work)
     events = {key: index for index, key in enumerate(credits, start=1)}
