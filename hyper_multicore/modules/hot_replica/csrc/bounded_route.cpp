@@ -1,6 +1,7 @@
 // Copyright 2026 Huawei Technologies Co., Ltd. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 #include "kernel_operator.h"
+#include "../../../ops/runtime/runtime_config.hpp"
 #define FN __aicore__ inline
 #define UB __ubuf__
 #include "bounded_route_plan.h"
@@ -169,6 +170,47 @@ __global__ __aicore__ void RequireReplay(__gm__ int *votes) {
 constexpr int kHeader = 16, kRecord = kHeader + 4 * ranks * home + 2 * home;
 constexpr int kGradientWords = (3 + 2 * kRecord + 3) / 4 * 4;
 
+// The compact backward template gives the even AIVs to gradient consumers.
+// Without owned edges all lanes can process the original vector task list.
+__global__ __aicore__ void RestoreVectorWorkers(GM_ADDR image, GM_ADDR gradient, uint32_t base_bytes) {
+  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+  using MulticoreRuntime::RuntimeHeader;
+  using MulticoreRuntime::WorkerQueue;
+  const auto metadata = reinterpret_cast<__gm__ uint64_t *>(gradient);
+  if (metadata[3 + 11] != 0) return;  // owned edges in the bounded W2 record (shared with W13)
+  const auto header = reinterpret_cast<__gm__ RuntimeHeader *>(image);
+  const uint32_t workers = header->num_workers;
+  const uint32_t cubes = workers / 2;
+  const uint32_t offset = header->worker_queue_offset;
+  if (header->queue_layout != 2 || (cubes != 20 && cubes != 24) || workers != 2 * cubes ||
+      offset < sizeof(RuntimeHeader) || offset % alignof(WorkerQueue) ||
+      uint64_t(offset) + (cubes + workers) * sizeof(WorkerQueue) != base_bytes) return;
+  constexpr uint32_t max_workers = 48;
+  TPipe pipe;
+  TBuf<TPosition::VECCALC> buffer;
+  pipe.InitBuffer(buffer, max_workers * sizeof(WorkerQueue));
+  auto local = buffer.Get<uint32_t>();
+  GlobalTensor<uint32_t> vectors;
+  vectors.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(image + offset + cubes * sizeof(WorkerQueue)));
+  DataCopyExtParams copy{1, workers * static_cast<uint32_t>(sizeof(WorkerQueue)), 0, 0, 0};
+  DataCopyPad(local, vectors, copy, DataCopyPadExtParams<uint32_t>{});
+  SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+  WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+  auto queues = reinterpret_cast<__ubuf__ WorkerQueue *>(local.GetPhyAddr());
+  const uint32_t end = queues[0].end;
+  for (uint32_t i = 0; i < workers; ++i) {
+    const uint32_t reserved = i % 2 ? (i / 2 < end ? i / 2 : end) : end;
+    if (queues[i].end != end || queues[i].begin != reserved || queues[i].stride != cubes) return;
+  }
+  for (uint32_t i = 0; i < workers; ++i) {
+    queues[i].begin = i < end ? i : end;
+    queues[i].stride = workers;
+  }
+  SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
+  WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+  DataCopyPad(vectors, local, copy);
+}
+
 // Pointer fields have a fixed shape. The device supplies the edge count, compact edges,
 // owner scratch mapping and ACK destinations required by replica_gradient_bands.h.
 __global__ __aicore__ void GradientTable(GM_ADDR plan, GM_ADDR headers, GM_ADDR output, int rank) {
@@ -240,4 +282,9 @@ extern "C" void hmc_clear_empty_owners(void *stream, int *rows, float *first, fl
 
 extern "C" void hmc_require_replay(void *stream, int *votes) {
   RequireReplay<<<1, nullptr, stream>>>(votes);
+}
+
+extern "C" void hmc_restore_vector_workers(void *stream, unsigned char *runtime, unsigned char *gradient,
+                                           uint32_t base_bytes) {
+  RestoreVectorWorkers<<<1, nullptr, stream>>>(runtime, gradient, base_bytes);
 }

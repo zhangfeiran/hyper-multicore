@@ -484,9 +484,35 @@ def test_bounded_route_physical_slots():
             wire[rank, 3 + start:11 + start] = tokens
         rows, table, sorted_ids = bridge.bounded_route(wire.npu(), source, 512 + source,
                                                         640, 6144, cores, setup, True)
+        _check_bounded_vector_workers(bridge, rows, cores, home_only)
         rows, table, sorted_ids = rows.cpu(), table.cpu(), sorted_ids.cpu().long()
         assert (int(rows[0, 1]) == 0) == home_only
         assert torch.equal(table, rows[:, 24:].view(16, 16, 16).transpose(0, 1).reshape(16, 256))
         assert torch.equal(sorted_ids.bincount(minlength=256), table[source].long())
         expected = torch.arange(128).repeat_interleave(wire[source, 3:].long())
         assert torch.equal(rows[:, 8:24].reshape(-1)[sorted_ids].long(), expected)
+
+
+def _check_bounded_vector_workers(bridge, rows, cubes, home_only):
+    """Compare the complete invocation image to the two serialized host queue policies."""
+    from hyper_multicore.scheduler.runtime import allocate_runtime_config, serialize_runtime_config
+    from hyper_multicore.scheduler.worker_queues import install_strided_worker_queues
+
+    count = 2 * cubes + 3
+    config = allocate_runtime_config(count, num_workers=2 * cubes)
+    config.task_index_num[1] = count
+    install_strided_worker_queues(config)
+    ordinary = serialize_runtime_config(config)
+    for lane, queue in enumerate(config.worker_queues[cubes:]):
+        queue.begin = min(lane // 2, count) if lane % 2 else count
+        queue.stride = cubes
+    reserved = serialize_runtime_config(config)
+    extension = bytes([0xa5]) * (-len(reserved) % 8 + 80)
+    headers = torch.zeros(256, dtype=torch.uint8, device=rows.device)
+    # This fixture moves rows from rank zero. Rank one has no owner merge in either route.
+    for rank in (0, 1):
+        metadata = bridge.bounded_gradients(rows, headers, rank)
+        image = torch.frombuffer(bytearray(reserved + extension), dtype=torch.uint8).to(rows.device)
+        bridge.restore_vector_workers(image, metadata, len(reserved))
+        expected = reserved if rank == 0 and not home_only else ordinary
+        assert image.cpu().numpy().tobytes() == expected + extension

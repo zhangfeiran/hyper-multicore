@@ -413,6 +413,15 @@ def _diagnostic_runtime(runtime, ordinary, extended):
     return torch.cat((runtime, extended[ordinary.numel():]))
 
 
+def _backward_runtime(runtime, ordinary, extended, binding):
+    """Apply device placement to the invocation image the workers will actually read."""
+    if extended is None:
+        return runtime
+    image = extended if runtime is ordinary else _diagnostic_runtime(runtime, ordinary, extended)
+    binding.configure_backward_workers(image, ordinary.numel())
+    return image
+
+
 def _replica_trace_tags(plan, binding):
     if binding is None or not binding.fused:
         return None
@@ -582,7 +591,7 @@ def _launch_backward_kernel(
     if not plan.bwd_diagnostics.is_active or (
         weight_binding is not None and weight_binding.fused and is_tensor_dump_active()
     ):
-        runtime = plan.bwd_runtime_config if runtime_override is None else runtime_override
+        runtime = _backward_runtime(plan.bwd_runtime_config, plan.bwd_runtime_config, runtime_override, weight_binding)
         record_plan_stream(plan, runtime, stream=stream)
         multicore_ops.mega_moe_grad(
             *kernel_parameters,
@@ -611,7 +620,8 @@ def _launch_backward_kernel(
         fallback_event_counters=execution.event_counters,
         tags=_replica_trace_tags(plan, weight_binding),
     ) as diagnostic_call:
-        runtime = _diagnostic_runtime(diagnostic_call.runtime_config, plan.bwd_runtime_config, runtime_override)
+        runtime = _backward_runtime(diagnostic_call.runtime_config, plan.bwd_runtime_config,
+                                    runtime_override, weight_binding)
         record_plan_stream(plan, runtime, stream=stream)
         multicore_ops.mega_moe_grad_with_diagnostic_buffer(
             *kernel_parameters,

@@ -34,6 +34,7 @@ from hyper_multicore import _collective, shmem
 from hyper_multicore.shmem import _lifecycle
 
 from .bank_ops import prefetch_banks, reduce_banks
+from .native import load_native_extension
 from .placement import _LoweredPlacement
 from .pipeline import ReplicaPipeline, projection_shapes
 
@@ -450,6 +451,14 @@ class ExpertWeightBinding:
             ordinary, self, gradients,
             bf16_partials=self.mode is ReplicaExecutionMode.BF16_BAND,
         )
+
+    def configure_backward_workers(self, runtime, base_bytes):
+        """Give a non-owner rank all vector lanes in its private backward runtime."""
+        if self.device_plan is not None:
+            bridge = load_native_extension("_hot_replica_shared_bridge")
+            restore = getattr(bridge, "restore_vector_workers", None)
+            if restore is not None:
+                restore(runtime, self.gradient_storage[-1], base_bytes)
 
     def save_snapshot(self, weights: tuple[torch.Tensor, ...]) -> None:
         """Retain borrowed weights for the reentrant checkpoint path."""

@@ -106,6 +106,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
     module.def("require_replay", &bounded_bridge::require_replay);
     module.def("clear_empty_owners", &bounded_bridge::clear_empty_owners);
     module.def("bounded_gradients", &bounded_bridge::gradients);
+    module.def("restore_vector_workers", &bounded_bridge::restore_vector_workers);
     module.def("prefetch", &prefetch, pybind11::arg("home"), pybind11::arg("slots"),
                pybind11::arg("copies"), pybind11::arg("rank"), pybind11::arg("ranks"),
                pybind11::arg("blocks"),

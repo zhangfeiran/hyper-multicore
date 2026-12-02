@@ -11,6 +11,7 @@ extern "C" void hmc_bounded_gradients(void *, uint8_t *, uint8_t *, uint8_t *, i
 extern "C" void hmc_clear_empty_owners(void *, int *, float *, float *, int);
 
 extern "C" void hmc_require_replay(void *, int *);
+extern "C" void hmc_restore_vector_workers(void *, uint8_t *, uint8_t *, uint32_t);
 
 namespace bounded_bridge {
 using Tensor = torch::Tensor;
@@ -114,5 +115,18 @@ inline Tensor gradients(Tensor rows, Tensor headers, int rank) {
     return 0;
   });
   return output;
+}
+
+inline void restore_vector_workers(Tensor runtime, Tensor gradient, int64_t base_bytes) {
+  check(gradient, at::kLong, {1092}, runtime.device());
+  TORCH_CHECK(base_bytes >= 64 && base_bytes <= UINT32_MAX, "Invalid bounded backward runtime size");
+  // The caller owns this invocation's copy of the runtime and its 80-byte replica extension.
+  check(runtime, at::kByte, {((base_bytes + 7) / 8) * 8 + 80}, gradient.device());
+  c10::DeviceGuard guard(runtime.device());
+  auto stream = c10_npu::getCurrentNPUStream().stream(false);
+  at_npu::native::OpCommand::RunOpApi("HyperMulticoreBoundedVectorWorkers", [=]() -> int {
+    hmc_restore_vector_workers(stream, bytes(runtime), bytes(gradient), static_cast<uint32_t>(base_bytes));
+    return 0;
+  });
 }
 }  // namespace bounded_bridge
