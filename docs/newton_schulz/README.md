@@ -96,6 +96,21 @@ tiling 参数，分配器可以按该 stream 的访问顺序复用缓冲区。�
 索引与步幅限制的非空 BF16 矩阵或批量矩阵，矩阵的两个维度都须为 64 的倍数。
 其余输入走原生 Muon 迭代。[构建和安装](../build.md)
 
+## Ascend910_9382 上的 Muon 更新
+
+在连续 BF16 输入上，`newton_schulz` 将形状 `(8, 2816, 4096)` 按 4 个矩阵分组，将
+`(16, 4096, 1408)` 和 `(24, 4096, 1408)` 按 8 个矩阵分组。每个矩阵单独归一化。
+各组复用方阵和矩形临时缓冲，并根据迭代次数的奇偶性直接写入结果视图。
+
+`hyper_multicore.experimental.muon_nesterov_step(grad, state, first, second)` 读取独立存储的
+FP32 梯度和动量，原位保存 `second * state + grad`，返回
+`BF16(first * (grad + first * old_state) + grad)`。随后可调用
+`hyper_multicore.experimental.apply_muon_update_(param, update, scale, decay, alpha)`。
+该函数将乘过 `scale` 的更新舍入 BF16，再用 `alpha` 加到乘过 `decay` 的 FP32 参数上。
+两个接口在该芯片上对齐的普通连续存储使用 Vector 内核，其他支持的输入使用 Torch 运算。
+仅当 `update` 是由当前 NPU 流分配、且全部访问都在该流提交的临时张量时，可传入
+`update_on_current_stream=True`。使用原生缓存分配器时，这允许后续 NS 复用已经排队写回的结果缓冲。
+
 ## 混合形状与多轮调度
 
 单设备优化器可以将一组二维矩阵交给实验接口，返回值顺序与输入一致。系数和 epsilon 由调用者指定。

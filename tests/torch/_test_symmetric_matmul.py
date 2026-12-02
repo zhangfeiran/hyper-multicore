@@ -136,6 +136,9 @@ def test_mega_muon_matrices() -> None:
     from hyper_multicore.experimental import mega_muon_ns
 
     torch.npu.set_device(0)
+    if torch.npu.get_device_name().lower() == "ascend910_9382":
+        check_muon_update_stream_lifetime()
+
     streams = [torch.npu.Stream(), torch.npu.Stream()]
     pending = []
     for k in (1, 2, 5):
@@ -157,3 +160,34 @@ def test_mega_muon_matrices() -> None:
         for x, saved, actual, reference in zip(inputs, original, outputs, expected, strict=True):
             torch.testing.assert_close(x, saved, atol=0, rtol=0)
             torch.testing.assert_close(actual, reference, atol=0, rtol=0)
+
+
+def check_muon_update_stream_lifetime():
+    """Release external updates after queuing work and recycle current-stream scratch."""
+    from hyper_multicore.experimental import apply_muon_update_
+
+    producer, consumer = torch.npu.Stream(), torch.npu.Stream()
+    checks = []
+    for transpose, owned in ((False, False), (True, False), (False, True)):
+        source = consumer if owned else producer
+        with torch.npu.stream(source):
+            update = torch.randn((512, 512), dtype=torch.bfloat16, device="npu")
+            if transpose:
+                update = update.mT
+            snapshot = update.clone()
+            ready = torch.npu.Event()
+            ready.record(source)
+        with torch.npu.stream(consumer):
+            consumer.wait_event(ready)
+            weight = torch.ones(update.shape, device="npu")
+            expected = weight.clone().mul_(.999)
+            torch._foreach_add_([expected], [snapshot * 12.8], alpha=-.003)
+            apply_muon_update_(weight, update, 12.8, .999, -.003, update_on_current_stream=owned)
+            checks.append((weight, expected, snapshot))
+        del update
+        with torch.npu.stream(source):
+            torch.empty((512, 512), dtype=torch.bfloat16, device="npu").fill_(0)
+    torch.npu.empty_cache()
+    torch.npu.synchronize()
+    for value, expected, _ in checks:
+        torch.testing.assert_close(value, expected, atol=0, rtol=0)

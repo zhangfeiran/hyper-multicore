@@ -49,6 +49,36 @@ def _validate_iteration(coefficients, epsilon):
         raise ValueError("coefficients must be a nonempty sequence of finite triples")
 
 
+@lru_cache(maxsize=16)
+def _a3_batch_size(device, shape):
+    if torch.npu.get_device_name(device).lower() == "ascend910_9382":
+        if shape == (8, 2816, 4096):
+            return 4
+        if shape in ((16, 4096, 1408), (24, 4096, 1408)):
+            return 8
+    return None
+
+
+def _fused_matrix_batches(source, coefficients, epsilon, batch_size):
+    """Reuse one rectangular scratch bank and two Gram banks across matrix batches."""
+    norms = source.norm(dim=(-2, -1), keepdim=True) + epsilon
+    result = source.new_empty(source.shape)
+    scratch = source.new_empty((batch_size, *source.shape[-2:]))
+    gram = source.new_empty((batch_size, source.size(-2), source.size(-2)))
+    poly = torch.empty_like(gram)
+    for start in range(0, source.size(0), batch_size):
+        inputs = source[start:start + batch_size]
+        output = result[start:start + batch_size]
+        size = inputs.size(0)
+        # Choose the initial bank so that the final round writes directly to the result.
+        x, out = (scratch[:size], output) if len(coefficients) % 2 else (output, scratch[:size])
+        torch.div(inputs, norms[start:start + size], out=x)
+        for a, b, c in coefficients:
+            _newton_schulz_step_same_stream_out(x, a, b, c, gram=gram[:size], poly=poly[:size], out=out)
+            x, out = out, x
+    return result
+
+
 @torch.no_grad()
 def newton_schulz(
     x: torch.Tensor, *, coefficients: Sequence[tuple[float, float, float]], epsilon: float,
@@ -65,8 +95,12 @@ def newton_schulz(
     _validate_iteration(coefficients, epsilon)
     fused = _supports_fused_ns(x)
     transposed = x.size(-2) > x.size(-1)
+    batch_size = _a3_batch_size(x.device, tuple(x.shape)) if fused and x.ndim == 3 and x.is_contiguous() else None
     if transposed:
         x = x.mT
+    if batch_size is not None:
+        result = _fused_matrix_batches(x, coefficients, epsilon, batch_size)
+        return result.mT if transposed else result
     x = x / (x.norm(dim=(-2, -1), keepdim=True) + epsilon)
     if fused:
         x = x.contiguous()

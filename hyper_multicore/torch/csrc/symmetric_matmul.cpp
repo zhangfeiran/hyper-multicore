@@ -14,15 +14,14 @@
 #include <c10/core/DeviceGuard.h>
 #include <algorithm>
 #include <array>
-#include <cstdlib>
 #include <limits>
 #include <map>
-#include <string_view>
 #include <torch/library.h>
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 #include "torch_npu/csrc/core/npu/NPUFormat.h"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "torch_npu/csrc/framework/OpCommand.h"
+#include "current_stream_workspace.h"
 #include "params.h"
 
 extern "C" uint32_t HmcLaunchSymmetricGemm_arch2201(uint32_t, void *, void *, void *, void *, SymmetricPlan *);
@@ -169,14 +168,6 @@ void check_ns_buffers(const at::Tensor &x, const at::Tensor &gram, const at::Ten
               "fused Newton-Schulz buffer shapes do not match the input");
 }
 
-bool can_reuse_queued_workspace() {
-  static const bool caching_enabled = [] {
-    const char *uncached = std::getenv("PYTORCH_NO_NPU_MEMORY_CACHING");
-    return uncached == nullptr || std::string_view(uncached) == "0";
-  }();
-  return caching_enabled && c10_npu::NPUCachingAllocator::name() == "native";
-}
-
 template <bool SameStreamWorkspace>
 at::Tensor newton_schulz_step_out(const at::Tensor &x, double a, double b, double c,
                                 at::Tensor gram, at::Tensor poly, at::Tensor out) {
@@ -206,7 +197,7 @@ at::Tensor newton_schulz_step_out(const at::Tensor &x, double a, double b, doubl
   auto stream = c10_npu::getCurrentNPUStream(x.device().index());
   auto launch = get_launchers(x.get_device()).fused_ns_step;
   auto raw_stream = stream.stream(false);
-  if (SameStreamWorkspace && can_reuse_queued_workspace()) {
+  if (SameStreamWorkspace && hmc::can_reuse_queued_workspace()) {
     // Like ACLNN, snapshot addresses on the caller thread. These allocations and
     // all accesses share this stream. The task queue orders launches and the
     // native allocator orders cache reuse and physical release.

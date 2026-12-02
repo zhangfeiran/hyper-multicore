@@ -27,7 +27,7 @@ from ._mega_moe import MegaMoeTuningOptions, MegaMoeSchedulerOptions
 
 __all__ = [
     "MegaMoeTuningOptions", "MegaMoeSchedulerOptions",
-    "BasePlanner", "ExpertPlacement", "PlacementRequest", "HotReplicaPlanner", "mega_muon_ns",
+    "BasePlanner", "ExpertPlacement", "PlacementRequest", "HotReplicaPlanner", "mega_muon_ns", "muon_nesterov_step", "apply_muon_update_",
 ]
 
 
@@ -36,5 +36,13 @@ def __getattr__(name):
         from hyper_multicore.modules.mega_muon.function import mega_muon_ns
 
         return mega_muon_ns
+    if name == "apply_muon_update_":
+        from hyper_multicore.modules.mega_muon.momentum import apply_muon_update_
+
+        return apply_muon_update_
+    if name == "muon_nesterov_step":
+        from hyper_multicore.modules.mega_muon.momentum import muon_nesterov_step
+
+        return muon_nesterov_step
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 

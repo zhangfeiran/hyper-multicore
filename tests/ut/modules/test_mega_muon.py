@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from hyper_multicore import newton_schulz
-from hyper_multicore.experimental import mega_muon_ns
+from hyper_multicore.experimental import apply_muon_update_, mega_muon_ns, muon_nesterov_step
 from hyper_multicore.modules.mega_muon import plan
 from hyper_multicore.scheduler.config import EVENT_INVALID_ID, TaskType
 
@@ -83,3 +83,26 @@ def test_schedule_credits_and_coverage(monkeypatch, mirror, group_size, expected
                          TaskType.TASK_NS_UPDATE, TaskType.TASK_NS_ADD):
                 for tile in range(rect if kind in (TaskType.TASK_NS_UPDATE, TaskType.TASK_NS_ADD) else tri):
                     assert coverage[matrix, k, kind, tile] == 1
+
+
+def test_legacy_momentum_and_scaled_parameter_update():
+    """Use unequal momentum coefficients and retain BF16 scaling before the FP32 add."""
+    rng = torch.Generator().manual_seed(17)
+    grad, state, weight = (torch.randn((7, 9), generator=rng) for _ in range(3))
+    expected_state, expected_weight = state.clone(), weight.clone()
+    first, second, scale, decay, alpha = .92, .83, 12.8, .99999, -.003
+    for _ in range(3):
+        expected, = torch._foreach_add([grad], [expected_state], alpha=first)
+        expected_state.mul_(second).add_(grad)
+        expected.mul_(first).add_(grad)
+        scaled = expected.bfloat16().mul_(scale)
+        expected_weight.mul_(decay)
+        torch._foreach_add_([expected_weight], [scaled], alpha=alpha)
+        update = muon_nesterov_step(grad, state, first, second)
+        snapshot = update.clone()
+        apply_muon_update_(weight, update, scale, decay, alpha)
+        assert torch.equal(state, expected_state)
+        assert torch.equal(update, expected.bfloat16()) and torch.equal(update, snapshot)
+        assert torch.equal(weight, expected_weight)
+    with pytest.raises(ValueError, match="independent storage"):
+        muon_nesterov_step(grad, grad, first, second)
