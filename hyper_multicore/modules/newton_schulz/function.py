@@ -54,8 +54,10 @@ def _a3_batch_size(device, shape):
     if torch.npu.get_device_name(device).lower() == "ascend910_9382":
         if shape == (8, 2816, 4096):
             return 4
-        if shape in ((16, 4096, 1408), (24, 4096, 1408)):
+        if shape in ((8, 4096, 1408), (16, 4096, 1408), (24, 4096, 1408)):
             return 8
+        if shape in ((12288, 4096), (10944, 4096)):
+            return 1
     return None
 
 
@@ -95,15 +97,21 @@ def newton_schulz(
     _validate_iteration(coefficients, epsilon)
     fused = _supports_fused_ns(x)
     transposed = x.size(-2) > x.size(-1)
-    batch_size = _a3_batch_size(x.device, tuple(x.shape)) if fused and x.ndim == 3 and x.is_contiguous() else None
+    batch_size = _a3_batch_size(x.device, tuple(x.shape)) if fused and x.is_contiguous() else None
     if transposed:
         x = x.mT
-    if batch_size is not None:
+    if batch_size is not None and x.ndim == 3:
         result = _fused_matrix_batches(x, coefficients, epsilon, batch_size)
         return result.mT if transposed else result
-    x = x / (x.norm(dim=(-2, -1), keepdim=True) + epsilon)
-    if fused:
-        x = x.contiguous()
+    norms = x.norm(dim=(-2, -1), keepdim=True) + epsilon
+    if batch_size == 1:
+        source = x
+        x = source.new_empty(source.shape)
+        torch.div(source, norms, out=x)
+    else:
+        x = x / norms
+        if fused:
+            x = x.contiguous()
     gram = x.new_empty((*x.shape[:-1], x.size(-2)))
     poly = torch.empty_like(gram)
     out = x.new_empty(x.shape)

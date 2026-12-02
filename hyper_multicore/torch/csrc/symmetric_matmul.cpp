@@ -14,6 +14,7 @@
 #include <c10/core/DeviceGuard.h>
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <torch/library.h>
@@ -183,7 +184,8 @@ at::Tensor newton_schulz_step_out(const at::Tensor &x, double a, double b, doubl
   static thread_local std::map<std::array<int, 4>, FusedNsPlan> cache;
   auto it = cache.find(key);
   if (it == cache.end()) {
-    auto plan = make_fused_ns_plan(n, k, batch);
+    const char *soc = aclrtGetSocName();
+    auto plan = make_fused_ns_plan(n, k, batch, soc && std::strcmp(soc, "Ascend910_9382") == 0);
     TORCH_CHECK(plan.gram.cores > 0, "Ascend C fused Newton-Schulz tiling failed");
     if (cache.size() >= 128) {
       cache.clear();

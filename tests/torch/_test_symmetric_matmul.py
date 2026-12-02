@@ -85,8 +85,25 @@ def test_ascendc_fused_ns_step() -> None:
                 expected_input.copy_(x)
     stream.synchronize()
     _check_fused_ns_workspace_reuse()
+    if device_name == "ascend910_9382":
+        _check_hy106_rectangular_tiles()
     if device_name.startswith("ascend950"):
         _check_fused_ns_multistream()
+
+
+def _check_hy106_rectangular_tiles() -> None:
+    """Check the full-width W2 tiles and the 192-column tail of the dense update."""
+    generator = torch.Generator(device="npu").manual_seed(2273)
+    coefficients = ((4.0848, -6.8946, 2.927), (3.9505, -6.3029, 2.6377))
+    for shape in ((8, 4096, 1408), (10944, 4096)):
+        source = torch.randn(shape, dtype=torch.float32, device="npu", generator=generator).bfloat16()
+        x = source.mT
+        x = x / (x.norm(dim=(-2, -1), keepdim=True) + 1e-10)
+        for a, b, c in coefficients:
+            gram = x @ x.mT
+            x = (a * x) + ((b * gram) + (c * (gram @ gram))) @ x
+        actual = newton_schulz(source, coefficients=coefficients, epsilon=1e-10)
+        assert torch.equal(actual.view(torch.int16), x.mT.view(torch.int16))
 
 
 def _check_fused_ns_workspace_reuse() -> None:
