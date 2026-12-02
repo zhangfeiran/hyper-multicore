@@ -506,7 +506,7 @@ def _check_w13_slot_reuse(bridge):
     """Hold back a real ACK on a second stream while the next owner tries to zero the same slot."""
     area = 4096 * 1408
     w13 = torch.full((8, 2 * area), 7.0, device="npu", dtype=torch.float32)
-    w2 = torch.empty((8, area), device="npu", dtype=torch.float32)
+    w2 = torch.full((8, area), 5.0, device="npu", dtype=torch.float32)
     leases = torch.zeros((8, 16), device="npu", dtype=torch.int32)
     acks = torch.zeros(2 * 16 * 8 * 16, device="npu", dtype=torch.int32)
     lines = acks.view(2, 16, 8, 16)
@@ -542,16 +542,26 @@ def _check_w13_slot_reuse(bridge):
     ready, done = torch.npu.Event(), torch.npu.Event()
     ack = torch.tensor([5], dtype=torch.int32, pin_memory=True)
     seen = torch.empty(1, dtype=torch.float32, pin_memory=True)
+    w2_progress = torch.empty_like(seen, pin_memory=True)
     ready.record()
     ready.synchronize()
     bridge.prepare_w13(owner, w13, w2, leases, acks, 0, 8)
     done.record()
     with torch.npu.stream(publish):
-        seen.copy_(w13[1, :1], non_blocking=True)
-        publish.synchronize()
-        time.sleep(0.02)
-        blocked = not done.query()
-        lines[0, 3, 1, :1].copy_(ack, non_blocking=True)
+        try:
+            # Another block of this very launch clears W2 without waiting for W13.
+            deadline = time.monotonic() + 5
+            while True:
+                w2_progress.copy_(w2[1, :1], non_blocking=True)
+                publish.synchronize()
+                if w2_progress.item() == 0:
+                    break
+                assert time.monotonic() < deadline, "W2 did not progress while W13 was held"
+            seen.copy_(w13[1, :1], non_blocking=True)
+            publish.synchronize()
+            blocked = not done.query()
+        finally:
+            lines[0, 3, 1, :1].copy_(ack, non_blocking=True)
     done.synchronize()
     assert blocked and seen.item() == 7.0
     assert leases[1, 0].item() == 0 and w13[1].count_nonzero().item() == 0

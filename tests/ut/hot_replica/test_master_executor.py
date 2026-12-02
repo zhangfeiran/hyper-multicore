@@ -308,6 +308,38 @@ def test_bounded_owner_and_guest_partial_addresses_share_the_leased_suffix(monke
         assert band.data_ptr() + band.nbytes == bank.data_ptr() + bank.nbytes
 
 
+@pytest.mark.parametrize("closing", [True, False], ids=["close", "restart"])
+def test_w13_drain_orders_previous_stream_before_retiring_symmetric_storage(closing):
+    hidden = torch.empty((0, 8), dtype=torch.bfloat16)
+    with (patch("torch.distributed.get_rank", return_value=0),
+          patch("torch.distributed.get_world_size", return_value=16)):
+        pool = SharedExpertPool(hidden, None, 8, 4, 2, "EIO", root=None, access=nullcontext, pipeline=True)
+    pool.weights = tuple(torch.empty(shape, dtype=hidden.dtype) for shape in pool._bank_shapes())
+    pool.pipeline.storage = torch.empty(pool.pipeline.signal_words, dtype=torch.int32)
+    pool.pipeline.w13_leases = leases = Mock()
+    pool.used = True
+    pool.completion_event = Mock()
+    stream = Mock()
+    order = []
+    stream.wait_event.side_effect = lambda event: order.append(("wait", event))
+    bridge = Mock()
+    bridge.drain_w13.side_effect = lambda pending, acks: order.append(("drain", pending, acks.data_ptr()))
+    leases.record_stream.side_effect = lambda s: order.append(("retain", s))
+    pool.completion_event.record.side_effect = lambda s: order.append(("record", s))
+    pool.completion_event.synchronize.side_effect = lambda: order.append(("complete",))
+    with (patch("torch.npu.current_stream", return_value=stream),
+          patch("hyper_multicore.modules.hot_replica.pipeline.load_native_extension", return_value=bridge)):
+        if closing:
+            pool._wait_for_close()
+        else:
+            replacements = pool.describe_restart_allocations(None, hidden.dtype, 0)
+            assert pool.validate_restart_allocations(None, hidden.dtype, 0, replacements)
+    expected = [("wait", pool.completion_event), ("drain", leases, pool.pipeline.storage[2048:].data_ptr()),
+                ("retain", stream), ("record", stream)]
+    assert order == (expected + [("complete",)] if closing else expected)
+    assert pool.pipeline.w13_leases is None and pool.completion_stream is stream
+
+
 def test_fused_backward_invalidates_a_generic_bank_generation_even_with_resident_weights():
     """Retiring the BF16 weight lease also covers FP32 dW writes into the same bank."""
     bank = (torch.empty((4, 4, 8)), torch.empty((4, 8, 2)))
