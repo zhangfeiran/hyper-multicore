@@ -21,12 +21,14 @@ from torch.utils.checkpoint import checkpoint
 
 from hyper_multicore import MegaMoeActivationPolicy, MegaMoeExperts, mega_moe_checkpoint_contexts
 from hyper_multicore.modules.mega_moe.backends.bf16.plan import _build_runtime_artifacts, _build_task_values
+from hyper_multicore.modules.mega_moe.backends.mxfp8 import execution as mx
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.checkpoint import checkpoint_invocation
 from hyper_multicore.modules.mega_moe.replay import ACTIVATION_GMM2, build_stage_replay, replay_stages
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 from hyper_multicore.scheduler.config import EVENT_INVALID_ID, TaskType, validate_runtime_config
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
+from hyper_multicore.tasks.gmm import GroupedMatmulTaskMode
 
 
 def test_public_policy_and_validation():
@@ -89,6 +91,60 @@ def test_native_slices(precision, arch, mode, projections):
                     (q.ready_depth, q.wait_mode, q.poll_interval_us) for q in config.worker_queues]
         if stage in ("gmm1", "activation"):
             assert all(t.dependent_event == EVENT_INVALID_ID for t in tasks)
+
+
+def test_batched_down_projection_waits_for_every_activation_in_the_fused_tail():
+    spec = MegaMoeSpec(128, 512, 128, 8, 2, 1.25, 256, 2, None, 0, 4, batch_experts=True,
+                       activation_policy=MegaMoeActivationPolicy(activation="recompute", gmm2="recompute"))
+    graph, original, _, _ = _build_runtime_artifacts(spec)
+    cfg = build_stage_replay(spec, graph, original, ACTIVATION_GMM2, replay_stages(spec)[ACTIVATION_GMM2])
+    cube = [cfg.all_tasks[i] for i in cfg.cube_task_indices[:cfg.task_index_num[0]]]
+    vector = [cfg.all_tasks[i] for i in cfg.vector_task_indices[:cfg.task_index_num[1]]]
+    assert len(cube) == spec.num_cube_cores
+    assert all(t.extra_value_1 == GroupedMatmulTaskMode.BATCHED for t in cube)
+    first = cube[0].dependent_event
+    assert all(t.dependent_event == first for t in cube)
+    assert {t.trigger_event for t in vector if t.task_type == TaskType.TASK_SWI_GLU} == set(
+        range(first, first + spec.local_experts))
+
+
+def test_mxfp8_fused_tail_binds_both_axes_and_preserves_dw_inputs(monkeypatch):
+    """Inspect the actual launch operands and the tensors passed on to TN."""
+    rows, width = 65, 128
+    spec = MegaMoeSpec(128, 512, width, 8, 2, 1.25, 256, 2, None, 0, 4,
+                       precision="mxfp8", architecture=3510,
+                       activation_policy=MegaMoeActivationPolicy(activation="recompute", gmm2="recompute"))
+    payload = torch.zeros(64, dtype=torch.uint8)
+    forward = SimpleNamespace(host=SimpleNamespace(buffer_count=27), gmm=payload, quant=payload)
+    plan = SimpleNamespace(spec=spec, forward=forward, replay={ACTIVATION_GMM2: payload})
+    metadata = SimpleNamespace(plan=plan, capacity=rows, source_rows=6)
+    gate = torch.empty(rows, 2 * width, dtype=torch.bfloat16)
+    routed = torch.empty(256, spec.hidden_size, dtype=torch.bfloat16)
+    group = torch.tensor([0, 1, 64, 65], dtype=torch.int64)
+    offsets = (group,) * 6
+    inputs = (payload, payload, None, None, gate, None, torch.ones(3, 2), group, group, *offsets, *(None,) * 5)
+    workspace = SimpleNamespace(routed_buffer=routed, prepare_event_counters=lambda *, forward: payload)
+    w2 = SimpleNamespace(col_data=payload.clone(), col_scale=payload.clone())
+    captured = []
+
+    def launch(buffers, runtime, events, diagnostic, descriptor, *, direction):
+        assert runtime is payload and events is payload and direction == "forward"
+        assert descriptor.numel() == 592
+        assert buffers[7] is gate and buffers[9] is w2.col_data and buffers[24] is w2.col_scale
+        assert buffers[12] is routed and buffers[11].shape == (rows, spec.hidden_size)
+        row, rs, col, cs = (buffers[n] for n in (8, 20, 21, 22))
+        assert row.shape == col.shape == (rows, width) and row.data_ptr() != col.data_ptr()
+        assert rs.shape == (rows, width // 64, 2) and cs.shape == (2 + spec.local_experts, width, 2)
+        assert row.dtype == col.dtype == torch.float8_e4m3fn and rs.dtype == cs.dtype == torch.uint8
+        captured.append((col, cs))
+
+    monkeypatch.setattr(mx, "launch_mxfp8_experts", launch)
+    execution = mx.MXFP8Execution(SimpleNamespace(workspace=workspace))
+    restored = execution._restore_activations(routed[:3], inputs, metadata, None, w2)
+    assert len(captured) == 1
+    assert restored[2] is captured[0][0] and restored[3] is captured[0][1]
+    assert restored[4] is gate and restored[5].data_ptr() == routed.data_ptr()
+    assert restored[5].shape == (metadata.source_rows, spec.hidden_size)
 
 
 def test_checkpoint_keeps_original_gradient_edges_and_replays_an_opaque_call_once():
