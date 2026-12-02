@@ -22,8 +22,8 @@ import torch
 from hyper_multicore.diagnostics.api import is_tensor_dump_active
 from .heap_manager import _HeapCapacityError
 from .route import (
-    _INVALID_WEIGHT_MASK, _TENSOR_DUMP_MASK, PreparedTopKRoute, _materialize_route_permutation,
-    _prepare_placed_route, prepare_topk_route,
+    _INVALID_WEIGHT_MASK, _TENSOR_DUMP_MASK, PreparedTopKRoute, _can_push_in_place,
+    _materialize_route_permutation, _prepare_placed_route, prepare_topk_route,
 )
 
 if TYPE_CHECKING:
@@ -53,6 +53,7 @@ def prepare_expert_invocation(
     if tensor_dump:
         mask |= _TENSOR_DUMP_MASK
     pull = resources.spec.dispatch_mode == "pull"
+    push_in_place = _can_push_in_place(hidden, resources.spec, resources.workspace)
     leased_workspace = None
 
     def prepare_workspace(tokens: int, received: int, *, placed: bool = False) -> None:
@@ -64,7 +65,9 @@ def prepare_expert_invocation(
             if placed:
                 placement.statistics["heap_rejections"] += 1
             raise
-        if pull:
+        if push_in_place:
+            resources.workspace.claim()
+        if pull or push_in_place:
             leased_workspace = resources.workspace
 
     record, replay = None, False
@@ -89,7 +92,10 @@ def prepare_expert_invocation(
         try:
             if finish_vote is not None and finish_vote():
                 placement.statistics["route_replays"] += 1
-                yield _restore_checkpoint_route(record, hidden, ids, resources, prepare_workspace, tensor_dump)
+                yield _restore_checkpoint_route(
+                    record, hidden, ids, resources, prepare_workspace, tensor_dump,
+                    claim_workspace=pull or push_in_place,
+                )
                 return
             if replay:
                 placement.statistics["route_replay_misses"] += 1
@@ -118,12 +124,15 @@ def prepare_expert_invocation(
                     route = _prepare_placed_route(
                         hidden, ids, resources.spec, resources.workspace, pending.permuted, pending.payload[3:],
                         pending.gathered, None, stream, prepare_workspace, options["select_placement"], mask,
-                        reuse_placement_geometry=True, snapshot=snapshot,
+                        reuse_placement_geometry=True, snapshot=snapshot, inverse=pending.inverse,
                     )
             if not pull and not resources.spec.auto_tokens:
                 with torch.inference_mode(False):
                     resources.ensure_capacity(route.maximum_received_slots)
-            yield _record_checkpoint_route(route, record, counts, ids, mask)
+            recorded = _record_checkpoint_route(route, record, counts, ids, mask)
+            if push_in_place and leased_workspace is not None:
+                recorded = replace(recorded, workspace_claimed=True)
+            yield recorded
         finally:
             if leased_workspace is not None:
                 leased_workspace.release()
@@ -131,21 +140,24 @@ def prepare_expert_invocation(
     return consume()
 
 
-def _restore_checkpoint_route(record, hidden, ids, resources, prepare_workspace, tensor_dump):
+def _restore_checkpoint_route(record, hidden, ids, resources, prepare_workspace, tensor_dump, *,
+                              claim_workspace=False):
     """Reuse agreed descriptors, publishing a fresh permutation if recompute is required."""
     route = record.route
     if tensor_dump:
         record.allow_activation = False
     resources.workspace.wait_for_reuse()
+    claimed = False
     if not record.allow_activation:
         with torch.inference_mode(False), torch.no_grad():
-            if resources.spec.dispatch_mode == "pull":
+            if claim_workspace or resources.spec.dispatch_mode == "pull":
                 prepare_workspace(route.metadata.plan_tokens, route.maximum_received_slots)
+                claimed = True
             binding = route.weight_binding
             virtual_ids = binding.placement.virtual_ids if binding is not None else ids
             rows, mapping = _materialize_route_permutation(hidden, virtual_ids, resources.spec, resources.workspace)
         route = replace(route, routed_tokens=rows, unpermute_mapping=mapping)
-    return replace(route, checkpoint_record=record, tensor_dump=tensor_dump)
+    return replace(route, checkpoint_record=record, tensor_dump=tensor_dump, workspace_claimed=claimed)
 
 
 def _record_checkpoint_route(route, record, counts, ids, mask):

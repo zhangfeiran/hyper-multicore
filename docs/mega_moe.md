@@ -172,6 +172,7 @@ tuning = MegaMoeTuningOptions(expert_placement=HotReplicaPlanner())
   `partial_weight_grad_dtype="float32"` 要求被拆专家的 partial 从 GEMM 产出起为 FP32。显式 FP32 配置预留 3L bank。
   融合 FP32 band 中，未拆专家的 GEMM 直接写参数 dtype（BF16）的梯度。
   默认 `native` 预留 2L，可在窄槽选择 FP32 band，并在需要保留 BF16 舍入或处于真宽槽时选择 BF16 band。
+  显式设置较小的 `replica_slots_per_rank=S` 且走融合管线时，bank 按 `min(全量预留, 3S 或 2S)` 紧缩以节省 SHMEM；该紧缩 bank 仅支持融合路径，不用于 staged/Tensor Dump 的 2L 独立回传。
   两种 band 协议都以 FP32 按固定顺序归并，最后转换为参数梯度 dtype。
   A3 EIO MTE 的活跃放置在发布权重前绑定核内 dW。中间梯度带长度取 32 字节的倍数，末带按实际元素数读写。
   单专家矩阵元素数无法按 16 元素对齐时，原独立回传使用的默认 BF16 partial 在窄槽也继续使用。
@@ -202,6 +203,22 @@ forward 返回前保持专家权重有效。两组已展开的权重可能同时
 启用 HotReplica 布局重放时，重算也会提前提交两支的 Top-K 和参数版本校验投票。全组同意后复用已有路由。
 非重入重算要求所有 rank 保持原布局，校验失败时按原有约定报错。双卡前反向回归入口为
 `python -m pytest -q tests/torch/test_hot_replica.py::test_paired_routes`。
+
+#### A3 非重入 checkpoint 的首次前向
+
+对于 Torch 2.7.1 上的 A3 BF16 MTE Push，训练框架能保证同一张图只做一次反向时，
+可设置 `HMC_A3_SKIP_FIRST_F_SAVE=1`，并在原 checkpoint 调用处使用以下入口。
+已有 HotReplica 布局重放的调用继续传入原有的 `context_fn`。
+
+```python
+from hyper_multicore.modules.mega_moe.backends.bf16.autograd import checkpoint_with_single_backward
+
+output = checkpoint_with_single_backward(layer, hidden, use_reentrant=False)
+```
+
+此选项默认关闭。标准保存钩子只记录元数据时，首次前向省去 combine 输出克隆和
+dispatch 保存拷贝；重算负责生成反向所需的张量。调试模式、自定义保存钩子和缺少匹配
+Torch 扩展时走常规保存路径。需要多次反向的调用继续使用原有的 checkpoint 入口。
 
 #### 激活重算
 

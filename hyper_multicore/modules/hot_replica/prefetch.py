@@ -9,7 +9,7 @@ import numpy as np
 import torch
 
 from ..mega_moe.route import (
-    _INVALID_COUNTS_MASK, _can_fuse_count, _dynamic_route_payload, _permute_and_count,
+    _INVALID_COUNTS_MASK, _can_fuse_count, _count_and_inverse, _dynamic_route_payload,
     _route_input_mask, _start_dynamic_gather, _validate_topk_inputs,
 )
 from .bounded_placement import decode_placement_wire
@@ -25,6 +25,7 @@ class PendingWire:
     host: torch.Tensor
     ready: Any
     permuted: tuple[torch.Tensor, torch.Tensor] | None = None
+    inverse: torch.Tensor | None = None
 
     def snapshot(self, spec, workspace, stream):
         """Wait only for this readback and publish descriptors for the consumer stream."""
@@ -34,6 +35,8 @@ class PendingWire:
         if self.permuted is not None:
             for tensor in self.permuted:
                 tensor.record_stream(stream)
+        if self.inverse is not None:
+            self.inverse.record_stream(stream)
         wire = self.host.numpy()
         previous = workspace.placement_wire
         if previous is not None and previous.stream == stream and np.array_equal(previous.wire, wire):
@@ -96,11 +99,10 @@ def start_wire(hidden, ids, probs, counts, resources, mask):
         if counts is not None and not mask & _INVALID_COUNTS_MASK:
             counts.record_stream(control)
         within_limit = hidden.shape[0] * max(spec.hidden_size, spec.top_k) <= 2**31 - 1
-        permuted = None
+        inverse = None
         if within_limit and _can_fuse_count(hidden, spec, counts):
-            hidden.record_stream(control)
-            permuted, counts = _permute_and_count(hidden, ids, spec)
+            inverse, counts = _count_and_inverse(hidden, ids, spec)
         _, payload, _ = _dynamic_route_payload(hidden, flat, spec, counts, mask)
         pending = _gather_to_host(payload, spec, control)
-        pending.permuted = permuted
+        pending.inverse = inverse
         return pending
