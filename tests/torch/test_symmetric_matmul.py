@@ -48,3 +48,10 @@ def test_ascendc_symmetric_matmul() -> None:
 def test_ascendc_fused_ns_step() -> None:
     """Exercise fused Newton–Schulz on Ascend A2, A3, and A5."""
     _run_case("test_ascendc_fused_ns_step")
+
+
+@arg_mark(plat_marks=["platform_ascend", "platform_ascend910b"], level_mark="level1",
+          card_mark="onecard", essential_mark="essential")
+def test_mega_muon_matrices() -> None:
+    """Exercise multi-round, mixed-shape MegaMuon on two streams."""
+    _run_case("test_mega_muon_matrices")

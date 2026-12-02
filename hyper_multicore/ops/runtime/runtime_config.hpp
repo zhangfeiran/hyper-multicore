@@ -108,6 +108,12 @@ enum class TaskType : uint32_t {
   TASK_MX_QUANT = 143,
   TASK_MX_SWIGLU_QUANT = 145,
   TASK_MX_SWIGLU_GRAD_QUANT = 146,
+  TASK_NS_GRAM = 149,
+  TASK_NS_MIRROR = 150,
+  TASK_NS_SQUARE = 151,
+  TASK_NS_POLY = 152,
+  TASK_NS_UPDATE = 153,
+  TASK_NS_ADD = 154,
 };
 
 enum class EventType : uint32_t {

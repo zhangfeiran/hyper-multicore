@@ -1,0 +1,77 @@
+# Copyright 2026 Huawei Technologies Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+"""Compare the public list contract and the serialized matrix dependencies."""
+from collections import Counter
+
+import pytest
+import torch
+
+from hyper_multicore import newton_schulz
+from hyper_multicore.experimental import mega_muon_ns
+from hyper_multicore.modules.mega_muon import plan
+from hyper_multicore.scheduler.config import EVENT_INVALID_ID, TaskType
+
+
+@pytest.mark.parametrize("rounds", [1, 2, 5])
+def test_mixed_inputs(rounds):
+    base = torch.randn(11, 7, requires_grad=True)
+    inputs = [base, base.mT, base[:, ::2], torch.empty(0, 3), torch.zeros(3, 4)]
+    coeffs = [(1.5, -0.5, 0.25)] * rounds
+    snapshot = base.detach().clone()
+    outputs = mega_muon_ns(inputs, coefficients=coeffs, epsilon=1e-7)
+    for x, result in zip(inputs, outputs, strict=True):
+        torch.testing.assert_close(result, newton_schulz(x, coefficients=coeffs, epsilon=1e-7))
+        assert not result.requires_grad
+    outputs[0].zero_()
+    torch.testing.assert_close(base, snapshot)
+
+
+def test_preflight():
+    x = torch.ones(4, 8)
+    kwargs = dict(coefficients=[(1., 0., 0.)], epsilon=1e-7)
+    assert mega_muon_ns([], **kwargs) == []
+    with pytest.raises(ValueError, match="needs 384"):
+        mega_muon_ns([x], max_matrix_buffer_bytes=383, **kwargs)
+    with pytest.raises(ValueError, match="2D"):
+        mega_muon_ns([x, x[0]], **kwargs)
+    with pytest.raises(ValueError, match="epsilon"):
+        mega_muon_ns([], coefficients=[(1., 0., 0.)], epsilon=-1)
+
+
+@pytest.mark.parametrize("mirror,expected", [(True, 275), (False, 255)])
+def test_schedule_credits_and_coverage(monkeypatch, mirror, expected):
+    # Inspect the actual assembled config before wire serialization.
+    monkeypatch.setattr(plan, 'serialize_runtime_config', lambda cfg: cfg)
+    shapes = [(64, 1024), (320, 448), (1024, 4096)]
+    cfg, capacity = plan.build_schedule(shapes, 5, 4, mirror)
+    assert cfg.task_num == expected
+    queues = []
+    for i, view in enumerate(cfg.worker_queues):
+        table = cfg.cube_task_indices if i < 4 else cfg.vector_task_indices
+        queues.append(list(table[view.begin:view.end]))
+    assert sorted(t for q in queues for t in q) == list(range(expected))
+    counters = Counter()
+    coverage = Counter()
+    while any(queues):
+        progressed = False
+        for queue in queues:
+            if not queue:
+                continue
+            task = cfg.all_tasks[queue[0]]
+            wait = task.dependent_event
+            if wait != EVENT_INVALID_ID and counters[wait] < cfg.all_event_num_triggers[wait]:
+                continue
+            queue.pop(0)
+            progressed = True
+            assert task.trigger_event + 8 <= capacity
+            counters[task.trigger_event] += 1
+            for tile in range(task.task_index, task.task_index + task.task_split_value):
+                coverage[task.extra_value_0, task.extra_value_1, task.task_type, tile] += 1
+        assert progressed, "deadlock with FIFO workers"
+    assert all(value == cfg.all_event_num_triggers[key] for key, value in counters.items())
+    for matrix, (tri, rect) in enumerate([(1, 4), (3, 4), (10, 64)]):
+        for k in range(5):
+            for kind in (TaskType.TASK_NS_GRAM, TaskType.TASK_NS_SQUARE, TaskType.TASK_NS_POLY,
+                         TaskType.TASK_NS_UPDATE, TaskType.TASK_NS_ADD):
+                for tile in range(rect if kind in (TaskType.TASK_NS_UPDATE, TaskType.TASK_NS_ADD) else tri):
+                    assert coverage[matrix, k, kind, tile] == 1

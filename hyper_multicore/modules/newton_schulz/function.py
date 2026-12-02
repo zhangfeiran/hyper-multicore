@@ -42,6 +42,13 @@ def _supports_fused_ns(inputs: torch.Tensor) -> bool:
     )
 
 
+def _validate_iteration(coefficients, epsilon):
+    if not math.isfinite(epsilon) or epsilon < 0:
+        raise ValueError("epsilon must be finite and nonnegative")
+    if not coefficients or any(len(row) != 3 or not all(map(math.isfinite, row)) for row in coefficients):
+        raise ValueError("coefficients must be a nonempty sequence of finite triples")
+
+
 @torch.no_grad()
 def newton_schulz(
     x: torch.Tensor, *, coefficients: Sequence[tuple[float, float, float]], epsilon: float,
@@ -55,10 +62,7 @@ def newton_schulz(
     """
     if x.ndim not in (2, 3) or not x.is_floating_point():
         raise ValueError("newton_schulz requires a floating-point matrix or matrix batch")
-    if not math.isfinite(epsilon) or epsilon < 0:
-        raise ValueError("epsilon must be finite and nonnegative")
-    if not coefficients or any(len(row) != 3 or not all(map(math.isfinite, row)) for row in coefficients):
-        raise ValueError("coefficients must be a nonempty sequence of finite triples")
+    _validate_iteration(coefficients, epsilon)
     fused = _supports_fused_ns(x)
     transposed = x.size(-2) > x.size(-1)
     if transposed:

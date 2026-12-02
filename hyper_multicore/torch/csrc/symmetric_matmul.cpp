@@ -30,10 +30,15 @@ extern "C" uint32_t HmcLaunchSymmetricGemm_arch3510(uint32_t, void *, void *, vo
 extern "C" uint32_t HmcLaunchFusedNsStep_arch2201(uint32_t, void *, void *, void *, void *, void *, FusedNsPlan *);
 extern "C" uint32_t HmcLaunchFusedNsStep_arch3510(uint32_t, void *, void *, void *, void *, void *, FusedNsPlan *);
 
+using MegaMuonLauncher = uint32_t(uint32_t, void *, void **, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+extern "C" MegaMuonLauncher HmcLaunchMegaMuon_arch2201;
+extern "C" MegaMuonLauncher HmcLaunchMegaMuon_arch3510;
+
 namespace {
 struct Launchers {
   decltype(&HmcLaunchSymmetricGemm_arch2201) symmetric_gemm;
   decltype(&HmcLaunchFusedNsStep_arch2201) fused_ns_step;
+  MegaMuonLauncher *mega_muon;
 };
 
 Launchers get_launchers(int device) {
@@ -48,12 +53,12 @@ Launchers get_launchers(int device) {
   switch (arch) {
 #if HMC_NPU_ARCH2201
     case 2201:
-      return cache.emplace(device, Launchers{HmcLaunchSymmetricGemm_arch2201, HmcLaunchFusedNsStep_arch2201})
+      return cache.emplace(device, Launchers{HmcLaunchSymmetricGemm_arch2201, HmcLaunchFusedNsStep_arch2201, HmcLaunchMegaMuon_arch2201})
           .first->second;
 #endif
 #if HMC_NPU_ARCH3510
     case 3510:
-      return cache.emplace(device, Launchers{HmcLaunchSymmetricGemm_arch3510, HmcLaunchFusedNsStep_arch3510})
+      return cache.emplace(device, Launchers{HmcLaunchSymmetricGemm_arch3510, HmcLaunchFusedNsStep_arch3510, HmcLaunchMegaMuon_arch3510})
           .first->second;
 #endif
     default:
@@ -221,9 +226,69 @@ at::Tensor newton_schulz_step_out(const at::Tensor &x, double a, double b, doubl
   at_npu::native::OpCommand::RunOpApiV3("HmcFusedNsStep", submit, false, &stream);
   return out;
 }
+at::Tensor mega_muon_metadata(const at::Tensor &anchor, at::IntArrayRef rows, at::IntArrayRef cols,
+                              at::ArrayRef<double> coefficients, int64_t runtime_bytes, int64_t event_bytes) {
+  c10::DeviceGuard guard(anchor.device());
+  TORCH_CHECK(!rows.empty() && rows.size() == cols.size() && rows.size() <= UINT32_MAX &&
+              !coefficients.empty() && coefficients.size() % 3 == 0 && coefficients.size() <= UINT32_MAX,
+              "invalid MegaMuon plan dimensions");
+  const size_t bytes = sizeof(MegaMuonLayout) + rows.size() * sizeof(MegaMuonMatrix) +
+                       coefficients.size() * sizeof(float);
+  auto cpu = at::empty({static_cast<int64_t>(bytes)}, at::TensorOptions().dtype(at::kByte).device(at::kCPU));
+  auto *layout = reinterpret_cast<MegaMuonLayout *>(cpu.data_ptr());
+  *layout = {static_cast<uint64_t>(runtime_bytes), static_cast<uint64_t>(event_bytes), 0, 0,
+             static_cast<uint32_t>(rows.size()), static_cast<uint32_t>(coefficients.size() / 3)};
+  auto *matrices = reinterpret_cast<MegaMuonMatrix *>(layout + 1);
+  std::map<std::pair<int, int>, FusedNsPlan> tilings;
+  for (size_t i = 0; i < rows.size(); ++i) {
+    int64_t m = rows[i], n = cols[i];
+    TORCH_CHECK(m > 0 && m <= n && n <= UINT16_MAX * 16L + kVectorTile &&
+                m % kVectorTile == 0 && n % kVectorTile == 0 && m * n <= INT32_MAX, "invalid NS matrix shape");
+    auto key = std::make_pair(static_cast<int>(m), static_cast<int>(n));
+    auto [it, fresh] = tilings.try_emplace(key);
+    if (fresh) it->second = make_fused_ns_plan(key.first, key.second, 1);
+    TORCH_CHECK(it->second.gram.cores > 0, "MegaMuon tiling failed for ", m, " x ", n);
+    matrices[i] = {layout->rectangle_elements, layout->square_elements, it->second};
+    layout->rectangle_elements += m * n;
+    layout->square_elements += m * m;
+  }
+  auto *values = reinterpret_cast<float *>(matrices + rows.size());
+  std::copy(coefficients.begin(), coefficients.end(), values);
+  return cpu;
+}
+
+void mega_muon_run(at::Tensor x, at::Tensor alternate, at::Tensor gram, at::Tensor poly, const at::Tensor &config,
+                   const at::Tensor &metadata, at::Tensor counters, int64_t blocks) {
+  c10::DeviceGuard guard(x.device());
+  std::array<at::Tensor, 7> tensors{x, alternate, gram, poly, config, metadata, counters};
+  std::array<void *, 7> addresses;
+  auto stream = c10_npu::getCurrentNPUStream(x.device().index());
+  for (size_t i = 0; i < tensors.size(); ++i) {
+    auto &tensor = tensors[i];
+    auto dtype = i < 4 ? at::kBFloat16 : (i == 6 ? at::kInt : at::kByte);
+    TORCH_CHECK(tensor.device() == x.device() && tensor.scalar_type() == dtype && tensor.dim() == 1 &&
+                tensor.is_contiguous() && plain_format(tensor) && aligned(tensor), "invalid MegaMuon argument ", i);
+    for (size_t j = 0; j < i; ++j) TORCH_CHECK(!tensor.is_alias_of(tensors[j]), "aliased MegaMuon buffers");
+    c10_npu::NPUCachingAllocator::recordStream(tensor.storage().data_ptr(), stream);
+    addresses[i] = tensor.data_ptr();
+  }
+  TORCH_CHECK(x.numel() == alternate.numel() && gram.numel() == poly.numel() && blocks > 0 && blocks < 1024 &&
+              config.numel() >= 64 && metadata.numel() >= sizeof(MegaMuonLayout) && counters.numel() >= 1024,
+              "invalid MegaMuon launch dimensions");
+  auto launch = get_launchers(x.get_device()).mega_muon;
+  auto submit = [launch, blocks, raw_stream = stream.stream(false), addresses, tensors]() mutable -> int {
+    return launch(blocks, raw_stream, addresses.data(), tensors[4].numel(), tensors[5].numel(),
+                  tensors[6].nbytes(), tensors[0].numel(), tensors[2].numel());
+  };
+  at_npu::native::OpCommand::RunOpApiV3("HmcMegaMuon", submit, false, &stream);
+}
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
+  m.def("_mega_muon_metadata(Tensor anchor, int[] rows, int[] cols, float[] coefficients, "
+        "int runtime_bytes, int event_bytes) -> Tensor");
+  m.def("_mega_muon_run(Tensor(a!) x, Tensor(b!) alternate, Tensor(c!) gram, Tensor(d!) poly, "
+        "Tensor config, Tensor metadata, Tensor(e!) counters, int blocks) -> ()");
   m.def("symmetric_gemm_mirror.out(Tensor a, Tensor b, *, Tensor(a!) out) -> Tensor(a!)");
   m.def("newton_schulz_step_out(Tensor x, float a, float b, float c, *, "
         "Tensor(a!) gram, Tensor(b!) poly, Tensor(c!) out) -> Tensor(c!)");
@@ -231,6 +296,8 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
         "Tensor(a!) gram, Tensor(b!) poly, Tensor(c!) out) -> Tensor(c!)");
 }
 TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) {
+  m.impl("_mega_muon_metadata", TORCH_FN(mega_muon_metadata));
+  m.impl("_mega_muon_run", TORCH_FN(mega_muon_run));
   m.impl("symmetric_gemm_mirror.out", TORCH_FN(symm_out));
   m.impl("newton_schulz_step_out", TORCH_FN(newton_schulz_step_out<false>));
   m.impl("_newton_schulz_step_same_stream_out", TORCH_FN(newton_schulz_step_out<true>));

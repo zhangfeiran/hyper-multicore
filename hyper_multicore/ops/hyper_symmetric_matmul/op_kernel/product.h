@@ -69,8 +69,9 @@ __aicore__ inline void load_cube_tiling(TCubeTiling &tiling, const uint32_t *dat
   }
 }
 
-template <class T, bool TransA, bool TransB, bool NotifyAllTiles = false>
-__aicore__ inline void product(GM_ADDR a, GM_ADDR b, GM_ADDR out, SymmetricPlan &plan) {
+template <class T, bool TransA, bool TransB, bool NotifyAllTiles = false, bool Scheduled = false>
+__aicore__ inline void product(GM_ADDR a, GM_ADDR b, GM_ADDR out, SymmetricPlan &plan,
+                              int first = 0, int end = 0) {
   if ASCEND_IS_AIV {
     return;
   }
@@ -100,9 +101,10 @@ __aicore__ inline void product(GM_ADDR a, GM_ADDR b, GM_ADDR out, SymmetricPlan 
 #endif
   // Both AIVs must acknowledge a tile before the flag slot can be reused.
   int iteration = 0;
-  for (int task = GetBlockIdx(); task < tasks; task += GetBlockNum()) {
+  for (int task = Scheduled ? first : GetBlockIdx(); task < (Scheduled ? end : tasks);
+       task += Scheduled ? 1 : GetBlockNum()) {
     auto region = task_region(plan, task);
-    const bool notify = NotifyAllTiles || (vector_mirror && is_off_diagonal(region));
+    const bool notify = !Scheduled && (NotifyAllTiles || (vector_mirror && is_off_diagonal(region)));
     if (notify && iteration >= 2) {
       wait_tile_consumed(iteration % 2);
     }

@@ -27,8 +27,8 @@ __aicore__ inline void transpose_tile(LocalTensor<T> &r, LocalTensor<T> &tr) {
 }
 
 
-template <class T>
-__aicore__ inline void mirror(GM_ADDR out, const SymmetricPlan &plan) {
+template <class T, bool Scheduled = false>
+__aicore__ inline void mirror(GM_ADDR out, const SymmetricPlan &plan, int first = 0, int end = 0) {
   TPipe pipe;
   constexpr int tile = kVectorTile;
   TBuf<TPosition::VECCALC> rounded, transposed;
@@ -40,12 +40,13 @@ __aicore__ inline void mirror(GM_ADDR out, const SymmetricPlan &plan) {
   dst.SetGlobalBuffer(reinterpret_cast<__gm__ T *>(out));
   auto gap = static_cast<uint16_t>((plan.n - tile) * sizeof(T) / 32);
   int iteration = 0;
-  for (int task = GetBlockIdx() / 2; task < task_count(plan); task += plan.cores) {
+  for (int task = Scheduled ? first : GetBlockIdx() / 2; task < (Scheduled ? end : task_count(plan));
+       task += Scheduled ? 1 : plan.cores) {
     auto region = task_region(plan, task);
     if (!is_off_diagonal(region)) continue;
-    wait_tile_ready(iteration % 2);
+    if constexpr (!Scheduled) wait_tile_ready(iteration % 2);
     int64_t base = static_cast<int64_t>(region.batch) * plan.n * plan.n;
-    for (int i = GetSubBlockIdx() * tile; i < region.rows; i += 2 * tile) {
+    for (int i = Scheduled ? 0 : GetSubBlockIdx() * tile; i < region.rows; i += Scheduled ? tile : 2 * tile) {
       int row = region.row + i;
       for (int j = 0; j < region.columns; j += tile) {
         int col = region.col + j;
@@ -56,7 +57,7 @@ __aicore__ inline void mirror(GM_ADDR out, const SymmetricPlan &plan) {
         PipeBarrier<PIPE_ALL>();
       }
     }
-    signal_tile_consumed(iteration % 2);
+    if constexpr (!Scheduled) signal_tile_consumed(iteration % 2);
     ++iteration;
   }
   pipe.Destroy();

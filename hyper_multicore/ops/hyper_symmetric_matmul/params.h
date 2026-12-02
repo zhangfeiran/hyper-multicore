@@ -44,3 +44,18 @@ struct FusedNsPlan {
 static_assert(sizeof(FusedNsPlan) + 4 * sizeof(uint64_t) <= 1536);
 
 FusedNsPlan make_fused_ns_plan(int n, int k, int batch);
+
+struct MegaMuonMatrix {
+  uint64_t rectangle_offset;  // BF16 elements within each rectangular bank.
+  uint64_t square_offset;
+  FusedNsPlan tiling;
+};
+
+struct MegaMuonLayout {
+  uint64_t runtime_bytes;
+  uint64_t event_bytes;
+  uint64_t rectangle_elements;
+  uint64_t square_elements;
+  uint32_t matrices;
+  uint32_t rounds;
+};

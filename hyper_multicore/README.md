@@ -11,6 +11,7 @@ PyTorch 接口；各特性的原理、用法和限制由对应文档说明。
 | 执行四路残差流混合与归一化 | `MegaMhc` | [MegaMHC](../docs/mega_mhc.md) |
 | 根据路由结果执行专家计算 | `MegaMoeExperts` | [MegaMoE](../docs/mega_moe.md) |
 | 对本地矩阵或批量矩阵执行 Newton–Schulz 迭代 | `newton_schulz` | [用法与融合实现](../docs/newton_schulz/README.md) |
+| 对同一设备上的多种形状矩阵执行多轮 Muon NS | `experimental.mega_muon_ns` | [窗口与内核调度](../docs/newton_schulz/README.md#混合形状与多轮调度) |
 | 采集任务时间线 | `profiler.mega_kernel_profile()` | [诊断指南](../docs/diagnostics.md#采集任务时间线) |
 | 采集调用或任务边界的张量 | `dump.tensor_dump()` | [诊断指南](../docs/diagnostics.md#采集张量快照) |
 

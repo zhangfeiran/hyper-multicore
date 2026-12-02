@@ -128,3 +128,32 @@ def _check_fused_ns_multistream() -> None:
     for stream, x, out in results:
         stream.synchronize()
         torch.testing.assert_close(out, x, rtol=0, atol=0)
+
+
+@torch.no_grad()
+def test_mega_muon_matrices() -> None:
+    """Match one, two and five fused rounds, with independent overlapping stream lifetimes."""
+    from hyper_multicore.experimental import mega_muon_ns
+
+    torch.npu.set_device(0)
+    streams = [torch.npu.Stream(), torch.npu.Stream()]
+    pending = []
+    for k in (1, 2, 5):
+        coefficients = ((4.0848, -6.8946, 2.927), (3.9505, -6.3029, 2.6377),
+                        (3.7418, -5.5913, 2.3037), (2.8769, -3.1427, 1.2046),
+                        (2.8366, -3.0525, 1.2012))[:k]
+        for stream in streams:
+            with torch.npu.stream(stream):
+                inputs = [torch.randn(m, n, device="npu", dtype=torch.bfloat16)
+                          for m, n in [(64, 1024), (448, 320), (576, 640), (64, 1024)]]
+                original = [x.clone() for x in inputs]
+                expected = [newton_schulz(x, coefficients=coefficients, epsilon=1e-10) for x in inputs]
+                outputs = mega_muon_ns(inputs, coefficients=coefficients, epsilon=1e-10,
+                                       max_matrix_buffer_bytes=3 << 20)
+                pending.append((inputs, original, outputs, expected))
+    for stream in streams:
+        stream.synchronize()
+    for inputs, original, outputs, expected in pending:
+        for x, saved, actual, reference in zip(inputs, original, outputs, expected, strict=True):
+            torch.testing.assert_close(x, saved, atol=0, rtol=0)
+            torch.testing.assert_close(actual, reference, atol=0, rtol=0)

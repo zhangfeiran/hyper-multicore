@@ -89,6 +89,12 @@ foreach(utility_arch IN LISTS HP_MULTICORE_NPU_ARCHS)
                 "${SYMMETRIC_MATMUL_SOURCE}/op_kernel/product.h"
                 "${SYMMETRIC_MATMUL_SOURCE}/op_kernel/mirror.h"
                 "${SYMMETRIC_MATMUL_SOURCE}/op_kernel/schedule.h"
+                "${CMAKE_CURRENT_LIST_DIR}/../ops/runtime/worker_kernel.h"
+                "${CMAKE_CURRENT_LIST_DIR}/../ops/runtime/runtime_config.hpp"
+                "${CMAKE_CURRENT_LIST_DIR}/../ops/runtime/runtime_storage_bounds.h"
+                "${CMAKE_CURRENT_LIST_DIR}/../ops/runtime/worker_ready_queue.h"
+                "${CMAKE_CURRENT_LIST_DIR}/../ops/runtime/cycle_trace_recorder.h"
+                "${CMAKE_CURRENT_LIST_DIR}/../ops/runtime/l1_tensor_dump.h"
             VERBATIM)
         set_source_files_properties("${object}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
         list(APPEND SYMMETRIC_MATMUL_OBJECTS "${object}")
