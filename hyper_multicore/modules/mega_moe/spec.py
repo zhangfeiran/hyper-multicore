@@ -26,6 +26,7 @@ import torch.distributed as dist
 
 from hyper_multicore._core_spec import get_device_core_spec
 from hyper_multicore._loader import query_npu_arch
+from .activation_policy import DEFAULT_ACTIVATION_POLICY, MegaMoeActivationPolicy
 from .numerics import SiTUGLUParameters, SwiGLUParameters
 
 
@@ -68,6 +69,7 @@ class MegaMoeSpec:
     ready_depth: int | None = None
     schedule_policy: str = "auto"
     lowering: str = "auto"
+    activation_policy: MegaMoeActivationPolicy = DEFAULT_ACTIVATION_POLICY
 
     @property
     def dynamic_tokens(self) -> bool:
@@ -247,4 +249,5 @@ def bind_mega_moe_spec(
         ready_depth=specification.get("ready_depth"),
         schedule_policy=specification.get("schedule_policy", "auto"),
         lowering=specification.get("lowering", "auto"),
+        activation_policy=specification.get("activation_policy", DEFAULT_ACTIVATION_POLICY),
     )

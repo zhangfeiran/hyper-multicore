@@ -62,6 +62,8 @@ from ...probability import (
 from ...schedule_policy import (
     MegaMoeSchedulePolicy, compact_graph,
 )
+from ...replay import build_stage_replay, replay_stages
+from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from ...spec import MegaMoeSpec
 from ...tensor_dump import attach_mega_moe_l1_view_resolvers
 from .activation import prepare_activation_tiling
@@ -87,6 +89,7 @@ class MegaMoePlan:
     reuse_backward_dispatch: bool = False
     weight_grad_dtype: torch.dtype | None = None
     event_counter_bytes: int | None = None
+    replay_configs: dict = field(default_factory=dict, repr=False, compare=False)
     _recorded_streams: set = field(default_factory=set, repr=False, compare=False)
 
     @property
@@ -291,6 +294,11 @@ def build_mega_moe_plan(
     }
     return MegaMoePlan(
         spec=spec,
+        replay_configs={
+            stage: _tensor_from_bytes(serialize_runtime_config(
+                build_stage_replay(spec, forward_graph, forward_config, stage, nodes)), device)
+            for stage, nodes in replay_stages(spec).items()
+        },
         weight_grad_dtype=weight_grad_dtype,
         reuse_backward_dispatch=can_reuse_backward_dispatch(
             backward_config, spec.local_experts, spec.num_cube_cores,

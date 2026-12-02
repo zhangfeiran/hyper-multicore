@@ -41,6 +41,16 @@ _PRECISION_WORLD_SIZE = 2
 _PERFORMANCE_WORLD_SIZE = 4
 
 
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1", card_mark="allcards",
+          essential_mark="unessential")
+@pytest.mark.parametrize("dispatch_mode", ["push", "pull"])
+def test_mega_moe_activation_policy(monkeypatch, tmp_path, dispatch_mode):
+    """Check mixed offload/recompute choices and the public checkpoint adapter on two ranks."""
+    monkeypatch.setenv("HP_MEGA_MOE_DISPATCH_MODE", dispatch_mode)
+    _run_acceptance_worker(monkeypatch, tmp_path, "test_activation_policy", 2,
+                           "_test_mega_moe_dynamic_tokens.py", timeout=420)
+
+
 @arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1",
           card_mark="allcards", essential_mark="unessential")
 @pytest.mark.parametrize("dispatch_mode", ["push", "pull"])

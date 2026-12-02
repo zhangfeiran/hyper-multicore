@@ -14,6 +14,7 @@ from .autograd import MXFP8ForwardState
 from .diagnostics import current_mx_profile_scope, mx_profile_capture_enabled, profile_mx_launch
 from .launch import launch_mxfp8_experts, prepare_mxfp8_launch
 from .weights import MXFP8PhysicalWeight
+from ...activation_policy import DEFAULT_ACTIVATION_POLICY, load_activation, offload_completion, store_activation
 from ...route import PreparedTopKRoute
 
 
@@ -23,6 +24,9 @@ class _ExecutionMetadata:
     hidden_shape: tuple[int, ...]
     source_rows: int
     probs_dtype: torch.dtype
+    capacity: int = 0
+    policy_active: bool = False
+    offload_event: Any = None
 
 
 def _quantized_buffers(rows: int, columns: int, experts: int, device: Any) -> tuple[torch.Tensor, ...]:
@@ -97,7 +101,8 @@ class MXFP8Execution:
             events = workspace.prepare_event_counters(forward=True)
             self._launch(buffers, plan.forward, events, plan)
             expert_output = workspace.routed_buffer[:route.routed_tokens.shape[0]]
-            if retain_backward or not self.nograd_no_clone:
+            policy = getattr(spec, "activation_policy", DEFAULT_ACTIVATION_POLICY)
+            if (retain_backward and policy.gmm2 == "keep") or not self.nograd_no_clone:
                 expert_output = expert_output.clone()
             probabilities = probs.float().contiguous()
             output = torch_npu.npu_moe_token_unpermute(expert_output, route.unpermute_mapping, probs=probabilities)
@@ -108,17 +113,115 @@ class MXFP8Execution:
                       route.unpermute_mapping, metadata.group_list, metadata.dispatch_target_off,
                       metadata.dispatch_src_off, metadata.dispatch_size, metadata.combine_target_off,
                       metadata.combine_src_off, metadata.combine_size) if retain_backward else ())
+            active = retain_backward and policy.enabled
+            event = None
+            if active:
+                # The forward GMM consumes row quantization. The dW consumes an independently
+                # rounded column axis. Retain a row pair only for a requested projection replay.
+                extra_x = (x_row, x_scale) if policy.gmm1 == "recompute" else (None, None)
+                extra_a = (a_row, a_scale) if policy.gmm2 == "recompute" else (None, None)
+                saved = (
+                    *(store_activation(t, policy.dispatch) for t in (x_col, x_col_scale)),
+                    *(store_activation(t, policy.activation) for t in (a_col, a_col_scale)),
+                    store_activation(up, policy.gmm1), store_activation(expert_output, policy.gmm2), *saved[6:],
+                    *(store_activation(t, policy.dispatch) for t in extra_x),
+                    *(store_activation(t, policy.activation) for t in extra_a),
+                    hidden if policy.dispatch == "recompute" else None,
+                )
+                if "offload" in vars(policy).values():
+                    event = offload_completion(device)
             return MXFP8ForwardState(
                 output.reshape_as(hidden), saved,
-                _ExecutionMetadata(plan, tuple(hidden.shape), route.routed_tokens.shape[0], probs.dtype), workspace,
+                _ExecutionMetadata(plan, tuple(hidden.shape), route.routed_tokens.shape[0], probs.dtype,
+                                   capacity, active, event), workspace,
             )
         finally:
             if not pull:
                 workspace.release()
 
+    def _restore_activations(self, gradient, saved, meta, w1, w2):
+        """Recover routed operands before allocating the ordinary gradient temporaries."""
+        plan = meta.plan
+        spec, workspace = plan.spec, self.resources.workspace
+        policy, rows, device = spec.activation_policy, meta.capacity, gradient.device
+        x_col, xs_col, a_col, as_col, up, output, probs, mapping, group, *offsets = saved[:15]
+        x_row, xs_row, a_row, as_row, hidden = saved[15:]
+        if meta.offload_event is not None:
+            torch.npu.current_stream(device).wait_event(meta.offload_event)
+        empty = gradient.new_empty(0)
+        buffers = [empty] * plan.forward.host.buffer_count
+        buffers[6] = buffers[10] = group
+        buffers[25:27] = [plan.forward.gmm, plan.forward.quant]
+
+        def launch(stage, communication=False):
+            runtime = plan.replay[stage]
+            events = (workspace.prepare_event_counters(forward=True) if communication else
+                      torch.zeros(plan.forward.event_capacity * 4, dtype=torch.uint8, device=device))
+            record = prepare_mxfp8_launch(buffers, runtime, events, spec)
+            launch_mxfp8_experts(buffers, runtime, events, events, record, direction="forward")
+
+        def recover_axis(action, width, need_row, supplied):
+            if action != "recompute":
+                return tuple(load_activation(t, action, device) for t in supplied)
+            if need_row:
+                return _quantized_buffers(rows, width, spec.local_experts, device)
+            return (empty, empty, torch.empty((rows, width), dtype=torch.float8_e4m3fn, device=device),
+                    torch.empty(((rows + 63) // 64 + spec.local_experts, width, 2), dtype=torch.uint8, device=device))
+
+        x_row, xs_row, x_col, xs_col = recover_axis(
+            policy.dispatch, spec.hidden_size, policy.gmm1 == "recompute", (x_row, xs_row, x_col, xs_col))
+        if policy.dispatch == "recompute":
+            pull = spec.dispatch_mode == "pull"
+            source = (workspace.source_buffer[:meta.source_rows] if pull else
+                      gradient.new_empty((meta.source_rows, spec.hidden_size)))
+            if meta.source_rows:
+                multicore_ops.moe_token_permute_from_mapping_out(
+                    hidden.reshape(-1, spec.hidden_size).contiguous(), mapping, probs, source,
+                    probs.new_empty(meta.source_rows))
+            buffers[0:5] = [
+                gradient.new_empty((rows, spec.hidden_size)) if pull else workspace.expert_buffer,
+                offsets[0] * spec.hidden_size, workspace.source_buffer if pull else source,
+                offsets[1] * spec.hidden_size, offsets[2] * spec.hidden_size,
+            ]
+            buffers[16:20] = [x_row, xs_row, x_col, xs_col]
+            launch("dispatch", communication=True)
+            buffers[0:5] = [empty] * 5
+        up = load_activation(up, policy.gmm1, device)
+        if up is None:
+            up = gradient.new_empty((rows, 2 * spec.intermediate_size))
+            buffers[5], buffers[7], buffers[16], buffers[17], buffers[23] = w1.col_data, up, x_row, xs_row, w1.col_scale
+            launch("gmm1")
+        buffers[16:20] = [empty] * 4
+        del x_row, xs_row
+        a_row, as_row, a_col, as_col = recover_axis(
+            policy.activation, spec.intermediate_size, policy.gmm2 == "recompute", (a_row, as_row, a_col, as_col))
+        if policy.activation == "recompute":
+            buffers[7], buffers[8] = up, a_row
+            buffers[20:23] = [as_row, a_col, as_col]
+            launch("activation")
+        output = load_activation(output, policy.gmm2, device)
+        if output is None:
+            buffers[8], buffers[9], buffers[20], buffers[24] = a_row, w2.col_data, as_row, w2.col_scale
+            buffers[11], buffers[12] = gradient.new_empty((rows, spec.hidden_size)), workspace.routed_buffer
+            buffers[13:16] = [offset * spec.hidden_size for offset in offsets[3:]]
+            launch("gmm2", communication=True)
+            output = workspace.routed_buffer[:meta.source_rows]
+        return (x_col, xs_col, a_col, as_col, up, output, probs, mapping, group, *offsets)
+
     def backward(self, gradient: torch.Tensor, saved: tuple[torch.Tensor, ...], metadata: _ExecutionMetadata,
-                 weight1: MXFP8PhysicalWeight, weight2: MXFP8PhysicalWeight) -> tuple[torch.Tensor, ...]:
+                 weight1: MXFP8PhysicalWeight, weight2: MXFP8PhysicalWeight, *,
+                 forward_weight1=None, forward_weight2=None) -> tuple[torch.Tensor, ...]:
         """Run the backward graph on the saved route and current weights."""
+        workspace = self.resources.workspace
+        workspace.claim()
+        try:
+            if metadata.policy_active:
+                saved = self._restore_activations(gradient, saved, metadata, forward_weight1, forward_weight2)
+            return self._backward_leased(gradient, saved, metadata, weight1, weight2)
+        finally:
+            workspace.release()
+
+    def _backward_leased(self, gradient, saved, metadata, weight1, weight2):
         workspace, plan = self.resources.workspace, metadata.plan
         spec, device = plan.spec, gradient.device
         (x_col, x_col_scale, a_col, a_col_scale, up, expert_output, probs, mapping, group_list,
@@ -139,26 +242,22 @@ class MXFP8Execution:
         partial_dtype = torch.float32 if spec.partial_weight_grad_dtype == "float32" else torch.bfloat16
         dw1 = torch.zeros(weight1.logical_shape, dtype=partial_dtype, device=device)
         dw2 = torch.zeros(weight2.logical_shape, dtype=partial_dtype, device=device)
-        workspace.claim()
-        try:
-            multicore_ops.mega_moe_unpermute_grad_out(
-                expert_output, gradient.reshape(-1, spec.hidden_size).contiguous(), mapping, probs, source, grad_probs,
-            )
-            buffers = [
-                dispatch, dispatch_target * spec.hidden_size, workspace.source_buffer if pull else source,
-                dispatch_source * spec.hidden_size, dispatch_size * spec.hidden_size,
-                a_col, dw2, weight2.row_data, da, up, du_row, weight1.row_data, dx,
-                workspace.routed_buffer, combine_target * spec.hidden_size, combine_source * spec.hidden_size,
-                combine_size * spec.hidden_size, x_col, dw1, group_list, dy_row, dy_scale, dy_col, dy_col_scale,
-                a_col_scale, weight2.row_scale, du_scale, du_col, du_col_scale, weight1.row_scale, x_col_scale,
-                plan.backward.gmm, plan.backward.quant,
-            ]
-            events = workspace.prepare_event_counters(forward=False)
-            self._launch(buffers, plan.backward, events, plan, direction="backward")
-            grad_hidden = multicore_ops.moe_token_permute_grad(
-                workspace.routed_buffer[:metadata.source_rows], mapping,
-                gradient.numel() // spec.hidden_size, spec.top_k,
-            )
-            return grad_hidden.reshape(metadata.hidden_shape), grad_probs.to(metadata.probs_dtype), dw1, dw2
-        finally:
-            workspace.release()
+        multicore_ops.mega_moe_unpermute_grad_out(
+            expert_output, gradient.reshape(-1, spec.hidden_size).contiguous(), mapping, probs, source, grad_probs,
+        )
+        buffers = [
+            dispatch, dispatch_target * spec.hidden_size, workspace.source_buffer if pull else source,
+            dispatch_source * spec.hidden_size, dispatch_size * spec.hidden_size,
+            a_col, dw2, weight2.row_data, da, up, du_row, weight1.row_data, dx,
+            workspace.routed_buffer, combine_target * spec.hidden_size, combine_source * spec.hidden_size,
+            combine_size * spec.hidden_size, x_col, dw1, group_list, dy_row, dy_scale, dy_col, dy_col_scale,
+            a_col_scale, weight2.row_scale, du_scale, du_col, du_col_scale, weight1.row_scale, x_col_scale,
+            plan.backward.gmm, plan.backward.quant,
+        ]
+        events = workspace.prepare_event_counters(forward=False)
+        self._launch(buffers, plan.backward, events, plan, direction="backward")
+        grad_hidden = multicore_ops.moe_token_permute_grad(
+            workspace.routed_buffer[:metadata.source_rows], mapping,
+            gradient.numel() // spec.hidden_size, spec.top_k,
+        )
+        return grad_hidden.reshape(metadata.hidden_shape), grad_probs.to(metadata.probs_dtype), dw1, dw2

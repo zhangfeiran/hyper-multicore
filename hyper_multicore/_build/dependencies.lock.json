@@ -77,6 +77,14 @@
                 "path": "hyper_multicore/ops/patches/mx_quant_logical_workers.patch",
                 "sha256": "01389388e3b5d58cfee47f1325c70e93c1a9c5d58dcc5ee7019784b67d2f80a6",
                 "purpose": "bind task-local vector worker indices for dynamic MX quantization and SwiGLU GroupQuant"
+              },
+              {
+                "path": "hyper_multicore/ops/patches/mx_quant_column_writeback.patch",
+                "sha256": "32120e8d00542d70f87f223e2305b713c6d054f258e52a5b7994f789ca30e29e",
+                "purpose": "skip row data and scale writeback for column-only activation replay",
+                "architectures": [
+                  "arch35"
+                ]
               }
             ],
             "upgrade_policy": "compare row and column data and scales against the CANN operators before upgrading",

@@ -70,8 +70,15 @@ class _MXFP8ExpertsFunction(torch.autograd.Function):
         # Never reuse the forward-only physical views held by native launch code.
         weight1 = ctx.weight1.resolve('backward')
         weight2 = ctx.weight2.resolve('backward')
+        replay_weights = {}
+        if getattr(ctx.execution_metadata, "policy_active", False) is True:
+            policy = ctx.execution_metadata.plan.spec.activation_policy
+            if policy.gmm1 == "recompute":
+                replay_weights["forward_weight1"] = ctx.weight1.resolve("forward")
+            if policy.gmm2 == "recompute":
+                replay_weights["forward_weight2"] = ctx.weight2.resolve("forward")
         dx, dp, dw1, dw2 = ctx.execution.backward(
-            gradient, ctx.saved_tensors, ctx.execution_metadata, weight1, weight2,
+            gradient, ctx.saved_tensors, ctx.execution_metadata, weight1, weight2, **replay_weights,
         )
         dw1 = dw1.reshape(ctx.weight1.root.shape).to(dtype=ctx.weight1.root.dtype)
         dw2 = dw2.reshape(ctx.weight2.root.shape).to(dtype=ctx.weight2.root.dtype)

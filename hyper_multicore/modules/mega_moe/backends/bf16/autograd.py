@@ -26,6 +26,8 @@ import torch
 from hyper_multicore._loader import load_torch_npu
 from hyper_multicore.torch import ops as multicore_ops
 
+from ...activation_policy import DEFAULT_ACTIVATION_POLICY, load_activation, offload_completion, store_activation
+from ...probability_abi import ProbabilityPlane
 from ...probability import PROBABILITY_PLANES, probability_stride
 from .plan import MegaMoePlan, record_plan_stream
 from ...route import PreparedTopKRoute, RouteMetadata, restore_topk_output
@@ -149,8 +151,11 @@ def _stage_backward_source(ctx: Any, grad_output: Any, permutation_inputs: tuple
                 ctx.workspace.probabilities(ctx.plan.spec).slice(ctx.source_rows))
         return source, None
     if getattr(ctx.plan.spec, "dispatch_mode", "push") == "push":
-        return grad_output, None
-    source = _workspace_tensor(ctx.workspace.source_buffer, "source_buffer")[:ctx.source_rows]
+        if not ctx.has_unpermute:
+            return grad_output, None
+        source = grad_output.new_empty((ctx.source_rows, ctx.plan.spec.hidden_size))
+    else:
+        source = _workspace_tensor(ctx.workspace.source_buffer, "source_buffer")[:ctx.source_rows]
     if not ctx.has_unpermute:
         source.copy_(grad_output)
         return source, None
@@ -334,13 +339,15 @@ def _save_forward_state(
     permutation_inputs: tuple[Any, ...],
     output: Any,
     topk_weights: torch.Tensor | None,
+    original_input: torch.Tensor | None = None,
 ) -> Any:
     """Restore the owned output and save its backward state in the existing call."""
+    policy = getattr(plan.spec, "activation_policy", DEFAULT_ACTIVATION_POLICY)
     if ctx.has_unpermute:
         spec = plan.spec
         if not spec.apply_probs_before_fc2:
             probs = topk_weights.float().contiguous()
-            permutation_inputs += (output, probs)
+            permutation_inputs += (store_activation(output, policy.gmm2), probs)
         ctx.topk_dtype = topk_weights.dtype
         if spec.apply_probs_before_fc2:
             output = _restore_unweighted_output(output, permutation_inputs[0], spec.top_k)
@@ -350,6 +357,18 @@ def _save_forward_state(
     ctx.plan = plan
     ctx.all_experts_active = metadata.all_experts_active
     ctx.workspace = workspace
+    extra = ()
+    if policy.enabled:
+        ctx.replay_capacity = metadata.expert_capacity
+        if plan.spec.apply_probs_before_fc2 and policy.activation == "recompute" and policy.dispatch != "recompute":
+            received = workspace.probabilities(plan.spec).planes[ProbabilityPlane.RECEIVED]
+            extra = (received[:metadata.expert_capacity].clone(),)
+        saved_dispatch = (original_input if policy.dispatch == "recompute"
+                          else store_activation(saved_dispatch, policy.dispatch))
+        up_proj = store_activation(up_proj, policy.gmm1)
+        activation = store_activation(activation, policy.activation)
+        if "offload" in vars(policy).values():
+            ctx.offload_event = offload_completion(output.device)
     ctx.save_for_backward(
         saved_dispatch,
         up_proj,
@@ -363,7 +382,7 @@ def _save_forward_state(
         metadata.combine_src_off,
         metadata.combine_target_off,
         metadata.combine_size,
-        *permutation_inputs,
+        *permutation_inputs, *extra,
     )
     workspace.track_graph(ctx)
     if ctx.weight_binding is not None:
@@ -465,6 +484,82 @@ def _launch_forward_kernel(
         )
 
 
+def _replay_stage(ctx, saved, stage, source, destination):
+    """Launch only the selected native tasks with their original math and transfer layout."""
+    plan, workspace = ctx.plan, ctx.workspace
+    spec = plan.spec
+    runtime = plan.replay_configs[stage]
+    communication = stage in ("dispatch", "gmm2")
+    events = (_plan_events(workspace, plan, forward=True) if communication else
+              torch.zeros(workspace.event_counter_bytes, dtype=torch.uint8, device=source.device))
+    # Keep saved read-only operands off the mutable output ports of the forward op.
+    dummy = source.new_empty((1, 1))
+    dispatch = destination if stage == "dispatch" else dummy
+    up = destination if stage == "gmm1" else dummy
+    act = destination if stage == "activation" else dummy
+    down = destination if stage == "gmm2" else dummy
+    combine = workspace.routed_buffer if stage == "gmm2" else dummy
+    record_plan_stream(plan, runtime, stream=workspace.lease_stream)
+    multicore_ops.mega_moe(
+        dispatch, saved.dispatch_target_off, _native_source(source), saved.dispatch_src_off,
+        saved.dispatch_size, saved.weight1, saved.group_list, up, act, saved.weight2,
+        saved.group_list, down, combine, saved.combine_target_off, saved.combine_src_off,
+        saved.combine_size, _kernel_workspace(workspace, spec), plan.up_proj_tiling, plan.swiglu_tiling,
+        plan.down_proj_tiling, runtime, events, spec.rank_id, spec.ep_size, spec.num_experts,
+        spec.hidden_size, spec.plan_tokens,
+    )
+
+
+def _restore_activations(ctx, saved, permutation, gradient):
+    """Recover missing values in dataflow order while the backward workspace is leased."""
+    spec, workspace = ctx.plan.spec, ctx.workspace
+    policy, rows = spec.activation_policy, ctx.replay_capacity
+    device = gradient.device
+    if hasattr(ctx, "offload_event"):
+        torch.npu.current_stream(device).wait_event(ctx.offload_event)
+    dispatch = load_activation(saved.dispatch, policy.dispatch, device)
+    up = load_activation(saved.up_proj, policy.gmm1, device)
+    activation = load_activation(saved.activation, policy.activation, device)
+    mapping = permutation[0]
+    if spec.apply_probs_before_fc2:
+        probs = permutation[1]
+        if len(permutation) == 3:
+            received = workspace.probabilities(spec).planes[ProbabilityPlane.RECEIVED]
+            received[:rows].copy_(permutation[2])
+        permutation = (mapping, probs)
+    else:
+        probs = permutation[2]
+    if policy.dispatch == "recompute":
+        hidden = dispatch
+        source = (workspace.source_buffer[:ctx.source_rows] if spec.dispatch_mode == "pull" else
+                  hidden.new_empty((ctx.source_rows, spec.hidden_size)))
+        if ctx.source_rows:
+            ordered_probs = (workspace.probabilities(spec).slice(ctx.source_rows)
+                             if spec.apply_probs_before_fc2 else probs.new_empty(ctx.source_rows))
+            multicore_ops.moe_token_permute_from_mapping_out(
+                hidden.contiguous(), mapping, probs, source, ordered_probs)
+        dispatch = (workspace.expert_buffer[:rows] if spec.dispatch_mode == "push"
+                    else hidden.new_empty((rows, spec.hidden_size)))
+        _replay_stage(ctx, saved, "dispatch", source, dispatch)
+        if spec.dispatch_mode == "push":
+            # The ordinary backward Dispatch writes dY into this symmetric buffer.
+            dispatch = dispatch.clone()
+    if up is None:
+        up = gradient.new_empty((rows, 2 * spec.intermediate_size))
+        _replay_stage(ctx, saved, "gmm1", dispatch, up)
+    if activation is None:
+        activation = gradient.new_empty((rows, spec.intermediate_size))
+        _replay_stage(ctx, saved, "activation", up, activation)
+    if not spec.apply_probs_before_fc2:
+        output = load_activation(permutation[1], policy.gmm2, device)
+        if output is None:
+            down = gradient.new_empty((rows, spec.hidden_size))
+            _replay_stage(ctx, saved, "gmm2", activation, down)
+            output = workspace.routed_buffer[:ctx.source_rows]
+        permutation = (mapping, output, probs)
+    return replace(saved, dispatch=dispatch, up_proj=up, activation=activation), permutation
+
+
 def _launch_backward_kernel(
     plan: MegaMoePlan,
     saved: _SavedBackwardState,
@@ -562,7 +657,8 @@ def _native_source(tensor: torch.Tensor) -> torch.Tensor:
 def _validate_forward_probabilities(spec, permutation, topk_weights):
     """Check the selected probability placement before leasing a workspace."""
     if topk_weights is not None and (
-        permutation is None or (spec.dispatch_mode != "pull" and not spec.apply_probs_before_fc2)
+        permutation is None or (spec.dispatch_mode != "pull" and not spec.apply_probs_before_fc2
+                                and not getattr(spec, "activation_policy", DEFAULT_ACTIVATION_POLICY).enabled)
     ):
         raise ValueError("Integrated output unpermutation requires pull dispatch or pre-FC2 weighting, "
                          "and an input permutation.")
@@ -609,6 +705,7 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
         spec = plan.spec
         _validate_forward_probabilities(spec, permutation, topk_weights)
         metadata = route.for_kernel(spec.hidden_size)
+        original_input = routed_tokens
         permutation_inputs = ()
         if permutation is not None:
             routed_tokens, _, unpermute_mapping = permutation
@@ -655,7 +752,12 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
             output = execution.combine[:ctx.source_rows]
             if not spec.apply_probs_before_fc2:
                 output = output.clone()
-            if spec.dispatch_mode == "pull":
+            policy = getattr(spec, "activation_policy", DEFAULT_ACTIVATION_POLICY)
+            if policy.dispatch == "recompute":
+                saved_dispatch = None
+            elif policy.dispatch == "offload":
+                saved_dispatch = execution.dispatch[:capacity]
+            elif spec.dispatch_mode == "pull":
                 saved_dispatch = execution.dispatch
             else:
                 # Combine has consumed down_proj before SHMEM dispatch is reused.
@@ -670,7 +772,7 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
                 execution.intermediates.activation,
                 owner_weights[0],
                 owner_weights[1],
-                metadata, permutation_inputs, output, topk_weights,
+                metadata, permutation_inputs, output, topk_weights, original_input,
             )
         finally:
             if acquired:
@@ -707,6 +809,8 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
                 operands = binding.acquire(owner_weights)
                 acquired = True
                 saved = replace(saved, weight1=operands[0], weight2=operands[1])
+            if getattr(plan.spec, "activation_policy", DEFAULT_ACTIVATION_POLICY).enabled:
+                saved, permutation_inputs = _restore_activations(ctx, saved, permutation_inputs, grad_output)
             source, grad_topk_weights = _stage_backward_source(ctx, grad_output, permutation_inputs)
             saved_probabilities = permutation_inputs[-1] if plan.spec.apply_probs_before_fc2 else None
             permutation_inputs = permutation_inputs[:1]

@@ -16,6 +16,7 @@
 
 from typing import TYPE_CHECKING, Any
 
+from hyper_multicore.modules.mega_moe.activation_policy import MegaMoeActivationPolicy
 from hyper_multicore.modules.mega_moe.numerics import (
     MegaMoeNumericsOptions, SiTUGLUParameters, SwiGLUParameters,
 )
@@ -33,7 +34,7 @@ if TYPE_CHECKING:
 __all__ = [
     "BasePlanner", "ExpertPlacement", "PlacementRequest", "SiTUGLUParameters", "SwiGLUParameters",
     "MegaGate", "MegaMhc", "MegaMoeExperts", "MegaMoeNumericsOptions",
-    "MegaMoePlacementOptions", "MegaKernelDiagnostics",
+    "MegaMoePlacementOptions", "MegaMoeActivationPolicy", "mega_moe_checkpoint_contexts", "MegaKernelDiagnostics",
     "prepare_mega_kernel_diagnostics", "validate_mega_kernel_diagnostic_contract",
 ]
 
@@ -44,6 +45,8 @@ def __getattr__(name: str) -> Any:  # pylint: disable=invalid-name
         from hyper_multicore.modules import base_planner  # pylint: disable=import-outside-toplevel
 
         value = getattr(base_planner, name)
+    elif name == "mega_moe_checkpoint_contexts":
+        from hyper_multicore.modules.mega_moe.checkpoint import mega_moe_checkpoint_contexts as value  # pylint: disable=import-outside-toplevel
     elif name == "MegaMoePlacementOptions":
         from hyper_multicore.modules.mega_moe.placement_options import (  # pylint: disable=import-outside-toplevel
             MegaMoePlacementOptions as value,
