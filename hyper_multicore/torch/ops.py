@@ -36,12 +36,14 @@ from __future__ import annotations
 __all__ = [
     "cann_mhc_pre_sinkhorn",
     "cann_mhc_pre_sinkhorn_with_cache",
+    "newton_schulz_step_out",
     "hyper_mega_mhc",
     "hyper_mega_mhc_grad",
     "mega_moe",
     "mega_moe_grad",
     "moe_token_permute_grad",
     "moe_token_permute_out",
+    "symmetric_gemm_out",
     "zero_empty_expert_gradients",
 ]
 
@@ -102,6 +104,39 @@ def _load_native() -> None:
 
 # Python wrappers — thin pass-through to the registered C++ ops
 # ---------------------------------------------------------------------------
+
+
+def symmetric_gemm_out(a: torch.Tensor, b: torch.Tensor, *, out: torch.Tensor) -> torch.Tensor:
+    """Write a symmetric FP16/BF16 NPU product into a contiguous, non-aliasing output.
+
+    The caller supplies operands whose product is symmetric, such as
+    `a @ a.mT` or `a @ a` for symmetric `a`. Supports 2D and batched 3D
+    operands and runs in the current NPU stream.
+    """
+    _load_native()
+    return torch.ops.hyper_multicore.symmetric_gemm_mirror.out(a, b, out=out)
+
+
+def newton_schulz_step_out(
+    x: torch.Tensor, a: float, b: float, c: float, *,
+    gram: torch.Tensor, poly: torch.Tensor, out: torch.Tensor,
+) -> torch.Tensor:
+    """Apply one BF16 NS step using two square work buffers and a separate output.
+
+    Queue on the current NPU stream. Callers supplying buffers allocated on
+    another stream must order access and keep them live until this stream finishes.
+    """
+    _load_native()
+    return torch.ops.hyper_multicore.newton_schulz_step_out(x, a, b, c, gram=gram, poly=poly, out=out)
+
+
+def _newton_schulz_step_same_stream_out(
+    x: torch.Tensor, a: float, b: float, c: float, *,
+    gram: torch.Tensor, poly: torch.Tensor, out: torch.Tensor,
+) -> torch.Tensor:
+    """Submit with buffers allocated and used through TorchNPU on the current stream."""
+    _load_native()
+    return torch.ops.hyper_multicore._newton_schulz_step_same_stream_out(x, a, b, c, gram=gram, poly=poly, out=out)
 
 
 def cann_mhc_pre_sinkhorn(
