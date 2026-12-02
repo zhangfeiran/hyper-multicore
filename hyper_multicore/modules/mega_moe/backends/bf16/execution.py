@@ -33,7 +33,6 @@ def forward(
     route: PreparedTopKRoute,
 ) -> torch.Tensor:
     """Launch BF16 experts over the route prepared by the frontend."""
-    del module
     pull = resources.spec.dispatch_mode == "pull"
     before_fc2 = resources.spec.apply_probs_before_fc2
     binding = route.weight_binding
@@ -61,7 +60,8 @@ def forward(
             record.activation, topk_weights, binding,
         ).reshape_as(hidden_states)
     else:
-        integrated_unpermute = pull or before_fc2 or plan.gmm2_recompute_config is not None
+        integrated_unpermute = (pull or before_fc2 or plan.gmm2_recompute_config is not None
+                                or module.activation_policy.enabled)
         output = execute_mega_moe_with_permutation(
             hidden_flat, topk_ids, *weights, route, plan, resources.workspace,
             topk_weights=topk_weights if integrated_unpermute else None,

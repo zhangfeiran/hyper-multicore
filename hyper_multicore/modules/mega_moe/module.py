@@ -36,6 +36,8 @@ from .backends import get_backend
 from .invocation import prepare_expert_invocation
 from .resources import _MegaMoeExecutionResources
 from ..base_planner import BasePlanner
+from .checkpoint import checkpoint_invocation
+from .activation_policy import DEFAULT_ACTIVATION_POLICY, MegaMoeActivationPolicy
 from .spec import (
     _COMMUNICATION_SPLIT,
     _grow_source_capacity,
@@ -175,6 +177,7 @@ class MegaMoeExperts(MulticoreModule):
         activation: SwiGLUParameters | SiTUGLUParameters | None = None,
         numerics_options: MegaMoeNumericsOptions | None = None,
         tuning_options: MegaMoeTuningOptions | None = None,
+        activation_policy: MegaMoeActivationPolicy | None = None,
     ) -> None:
         """Initialize a parameterless lazy execution owner.
 
@@ -192,6 +195,7 @@ class MegaMoeExperts(MulticoreModule):
                 Passing SiTUGLUParameters raises NotImplementedError at construction.
             numerics_options: Probability placement and partial-gradient precision.
                 None uses after-FC2 probability weighting and native partial dW.
+            activation_policy: Per-stage keep, recompute or pinned CPU offload actions.
             tuning_options: Public experimental tuning controls, imported from
                 ``hyper_multicore.experimental``. None selects the default policy.
                 Options are validated and copied into the instance configuration;
@@ -213,7 +217,16 @@ class MegaMoeExperts(MulticoreModule):
             raise ValueError("A dedicated replica bank requires expert_placement")
         ep_size = _resolve_ep_size(ep_group)
         placement_options = _placement_options(planner, tuning.replica_bank, precision, ep_size, num_experts)
-        projection_recompute = precision == "bf16" and tuning.dispatch_mode == "push" and planner is None
+        projection_recompute = (activation_policy is None and planner is None
+                                and precision == "bf16" and tuning.dispatch_mode == "push")
+        if activation_policy is None:
+            activation_policy = DEFAULT_ACTIVATION_POLICY
+        if not isinstance(activation_policy, MegaMoeActivationPolicy):
+            raise TypeError("activation_policy must be a MegaMoeActivationPolicy")
+        if activation_policy.enabled and planner is not None:
+            raise ValueError("Activation policy requires ordinary expert placement")
+        if numerics.apply_probs_before_fc2 and activation_policy.gmm2 != "keep":
+            raise ValueError("Before-FC2 weighting has no saved GMM2 output for dProbs")
         specification = {
             "local_num_tokens": _COMMUNICATION_SPLIT,
             "hidden_size": hidden_size,
@@ -222,6 +235,7 @@ class MegaMoeExperts(MulticoreModule):
             "top_k": top_k,
             "partial_weight_grad_dtype": numerics.partial_weight_grad_dtype,
             "activation_parameters": activation_parameters,
+            "activation_policy": activation_policy,
             "apply_probs_before_fc2": numerics.apply_probs_before_fc2,
             "ep_size": ep_size,
             "ep_group": ep_group,
@@ -277,6 +291,11 @@ class MegaMoeExperts(MulticoreModule):
             "EIO": ((local, hidden, intermediate * 2), (local, intermediate, hidden)),
             "EOI": ((local, intermediate * 2, hidden), (local, hidden, intermediate)),
         }
+
+    @property
+    def activation_policy(self) -> MegaMoeActivationPolicy:
+        """Return the activation retention policy bound to this executor."""
+        return self._resource_group.specification.get("activation_policy", DEFAULT_ACTIVATION_POLICY)
 
     @property
     def precision(self) -> str:
@@ -512,7 +531,10 @@ class MegaMoeExperts(MulticoreModule):
             graph capture raises RuntimeError. Both transports require eager execution;
             trusted counts must match ``topk_ids`` without rebuilding the histogram.
         """
-        weights = expert_weights
+        return checkpoint_invocation(self, self._forward_experts, hidden_states, topk_ids, topk_weights,
+                                     expert_weights, tokens_per_expert, route_schedule=route_schedule)
+
+    def _forward_experts(self, hidden_states, topk_ids, topk_weights, weights, tokens_per_expert, *, route_schedule=None):
         hidden_flat, weight_error = self._prepare_forward_inputs(
             hidden_states, topk_ids, topk_weights, weights,
         )
