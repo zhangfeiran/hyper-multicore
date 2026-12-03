@@ -62,9 +62,11 @@ FusedNsPlan make_fused_ns_plan(int n, int k, int batch, bool tune_a3) {
   FusedNsPlan plan{};
   constexpr int bf16 = 1;
   const bool expert_down = tune_a3 && n == 1408 && k == 4096 && batch == 8;
+  const bool expert_gate_up = tune_a3 && n == 2816 && k == 4096 && batch == 4;
   const bool dense = tune_a3 && n == 4096 && (k == 12288 || k == 10944) && batch == 1;
+  const bool wide_update = dense || expert_gate_up;
   plan.update_rows = expert_down ? 128 : (dense ? 384 : std::min(n, kCubeTile));
-  plan.update_columns = expert_down ? 1024 : (dense ? 512 : std::min(k, kCubeTile));
+  plan.update_columns = expert_down ? 1024 : (wide_update ? 512 : std::min(k, kCubeTile));
   plan.update_column_major = dense;
   plan.gram = make_plan(n, k, batch, bf16, false, true, dense && k == 10944 ? 128 : kCubeTile);
   plan.square = make_plan(n, n, batch, bf16, false, false);
