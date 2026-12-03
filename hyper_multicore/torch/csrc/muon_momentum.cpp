@@ -38,15 +38,28 @@ void check_inputs(const at::Tensor &param, const at::Tensor &other, at::ScalarTy
 }
 #endif
 
-at::Tensor muon_nesterov(const at::Tensor &grad, at::Tensor state, double first, double second, int64_t cores) {
+template <bool ExternalOutput>
+at::Tensor run_muon_nesterov(const at::Tensor &grad, at::Tensor state, at::Tensor out,
+                             double first, double second, int64_t cores) {
 #if HMC_NPU_ARCH2201
   c10::DeviceGuard guard(grad.device());
   check_inputs(grad, state, at::kFloat, cores);
+  if constexpr (ExternalOutput) {
+    TORCH_CHECK(out.device() == grad.device() && out.sizes() == grad.sizes() && out.scalar_type() == at::kBFloat16 &&
+                out.is_contiguous() && !out.is_alias_of(grad) && !out.is_alias_of(state), "invalid Muon Nesterov output");
+    const auto format = at_npu::native::get_npu_format(out);
+    TORCH_CHECK((format == ACL_FORMAT_ND || format == ACL_FORMAT_NCHW) &&
+                reinterpret_cast<uintptr_t>(out.data_ptr()) % 32 == 0, "expected aligned plain Muon Nesterov output");
+  } else {
+    out = at::empty(grad.sizes(), grad.options().dtype(at::kBFloat16));
+  }
   const auto n = grad.numel();
-  auto out = at::empty(grad.sizes(), grad.options().dtype(at::kBFloat16));
   auto stream = c10_npu::getCurrentNPUStream(grad.get_device());
   for (const auto &tensor : {grad, state}) {
     c10_npu::NPUCachingAllocator::recordStream(tensor.storage().data_ptr(), stream);
+  }
+  if constexpr (ExternalOutput) {
+    c10_npu::NPUCachingAllocator::recordStream(out.storage().data_ptr(), stream);
   }
   // Keep caller-owned storage alive until host submission. Snapshot its address
   // now because a packed optimizer can rebind a state's TensorImpl afterwards.
@@ -59,6 +72,15 @@ at::Tensor muon_nesterov(const at::Tensor &grad, at::Tensor state, double first,
 #else
   TORCH_CHECK(false, "HMC was built without the Ascend 910B/910_93 Muon kernel");
 #endif
+}
+
+at::Tensor muon_nesterov(const at::Tensor &grad, at::Tensor state, double first, double second, int64_t cores) {
+  return run_muon_nesterov<false>(grad, state, {}, first, second, cores);
+}
+
+void muon_nesterov_out(const at::Tensor &grad, at::Tensor state, at::Tensor out,
+                       double first, double second, int64_t cores) {
+  run_muon_nesterov<true>(grad, state, out, first, second, cores);
 }
 
 template <bool StridedUpdate>
@@ -105,9 +127,11 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
   m.def("_apply_muon_strided_update_(Tensor(a!) param, Tensor update, float scale, float decay, float alpha, "
         "int cores, bool update_on_current_stream=False) -> ()");
   m.def("_muon_nesterov(Tensor grad, Tensor(a!) state, float first, float second, int cores) -> Tensor");
+  m.def("_muon_nesterov_out(Tensor grad, Tensor(a!) state, Tensor(b!) out, float first, float second, int cores) -> ()");
 }
 TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) {
   m.impl("_apply_muon_update_", TORCH_FN(apply_muon_update<false>));
   m.impl("_apply_muon_strided_update_", TORCH_FN(apply_muon_update<true>));
   m.impl("_muon_nesterov", TORCH_FN(muon_nesterov));
+  m.impl("_muon_nesterov_out", TORCH_FN(muon_nesterov_out));
 }

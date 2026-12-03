@@ -35,25 +35,43 @@ def _aligned_expert_rows(update):
 
 
 @torch.no_grad()
-def muon_nesterov_step(grad: torch.Tensor, state: torch.Tensor, first: float, second: float) -> torch.Tensor:
+def muon_nesterov_step(grad: torch.Tensor, state: torch.Tensor, first: float, second: float,
+                       *, out: torch.Tensor | None = None) -> torch.Tensor:
     """Update an independent FP32 momentum buffer in place and return the BF16 NS input.
 
     For old momentum m and gradient g, store second*m + g and return
     BF16(first*(g + first*m) + g). Each FP32 multiply and addition in the
     buffer update rounds separately. Input gradient and state must be disjoint.
+    Supply independent, contiguous BF16 storage in `out` to write directly into
+    an existing dispatch buffer.
     """
     if grad.shape != state.shape or grad.device != state.device or grad.dtype != torch.float32 or state.dtype != grad.dtype:
         raise ValueError("expected FP32 gradient and momentum with matching shape and device")
     if grad.numel() and grad.untyped_storage().data_ptr() == state.untyped_storage().data_ptr():
         raise ValueError("gradient and momentum must have independent storage")
+    if out is not None and (out.shape != grad.shape or out.device != grad.device or out.dtype != torch.bfloat16
+                            or not out.is_contiguous() or torch._C._is_alias_of(out, grad)
+                            or torch._C._is_alias_of(out, state)):
+        raise ValueError("expected independent, contiguous BF16 output with matching shape and device")
     cores = _vector_cores(grad, state)
     if cores:
         ops._load_native()
-        return torch.ops.hyper_multicore._muon_nesterov(grad, state, first, second, cores)
+        if out is not None and out.data_ptr() % 32 == 0:
+            import torch_npu
 
-    (update,) = torch._foreach_add([grad], [state], alpha=first)
-    state.mul_(second).add_(grad)
-    return update.mul_(first).add_(grad).bfloat16()
+            native_out = getattr(torch.ops.hyper_multicore, "_muon_nesterov_out", None)
+            if native_out is not None and torch_npu.get_npu_format(out) in (0, 2):
+                native_out(grad, state, out, first, second, cores)
+                return out
+        update = torch.ops.hyper_multicore._muon_nesterov(grad, state, first, second, cores)
+    else:
+        (update,) = torch._foreach_add([grad], [state], alpha=first)
+        state.mul_(second).add_(grad)
+        update = update.mul_(first).add_(grad).bfloat16()
+    if out is not None:
+        out.copy_(update)
+        return out
+    return update
 
 
 @torch.no_grad()

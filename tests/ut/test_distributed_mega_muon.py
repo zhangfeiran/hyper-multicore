@@ -49,7 +49,16 @@ def _exercise(rank, rendezvous):
                         assert torch.equal(actual, want.chunk(3, dim=dim)[rank])
                     checked.append(step)
 
-                pipeline.submit(plan, local, compute=compute, apply=apply, during_first_gather=lambda: order.append("local"))
+                if step % 2 and step != 3:
+                    def prepare(shards, source=local):
+                        for dest, value in zip(shards, source, strict=True):
+                            assert dest.is_contiguous()
+                            dest.copy_(value)
+
+                    pipeline.submit_prepacked(plan, values[0].device, prepare=prepare, compute=compute, apply=apply)
+                else:
+                    pipeline.submit(plan, local, compute=compute, apply=apply,
+                                    during_first_gather=lambda: order.append("local"))
             pipeline.finish()
         assert checked == list(range(6))
         assert order == ["exchange", "local"] + ["exchange"] * 11

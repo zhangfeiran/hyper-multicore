@@ -112,7 +112,8 @@ tiling 参数，分配器可以按该 stream 的访问顺序复用缓冲区。�
 
 `hyper_multicore.experimental.muon_nesterov_step(grad, state, first, second)` 读取独立存储的
 FP32 梯度和动量，原位保存 `second * state + grad`，返回
-`BF16(first * (grad + first * old_state) + grad)`。随后可调用
+`BF16(first * (grad + first * old_state) + grad)`。可通过 `out` 传入同形状、同设备且独立存储的连续 BF16 张量。
+随后可调用
 `hyper_multicore.experimental.apply_muon_update_(param, update, scale, decay, alpha)`。
 该函数将乘过 `scale` 的更新舍入 BF16，再用 `alpha` 加到乘过 `decay` 的 FP32 参数上。
 两个接口在该芯片上对齐的普通连续存储使用 Vector 内核，其他支持的输入使用 Torch 运算。
@@ -160,6 +161,9 @@ except Exception:
 HyperParallel 可直接配置 `Muon(compute_backend="distributed_mega_muon")`。HP 持有参数、FP32 动量、owner 选择和写回规则；HMC 持有上述流水与缓冲。packed Swap 可跨动量分区续接同一条流水。收发使用传入的 ProcessGroup，可同时服务同一训练中的不同分片组。
 
 对于行或列分片的专家矩阵，所有 rank 可在创建 `MuonShardPlan` 时传入 `contiguous_shards=True`。本地 BF16 分片以逻辑顺序发送，owner 按切分维拼出完整矩阵，再把更新按目的 rank 直接写入归还缓冲。`apply` 收到连续的本地分片视图，其有效期仍到下一次缓冲复用。
+
+未启用合并收发时，可用 `submit_prepacked(plan, device, prepare=..., compute=..., apply=...)` 将连续分片直接写入发送缓冲。
+`prepare` 按计划中的原参数顺序接收视图，在流水的计算流上填充每个视图，并在返回时交还全部视图。
 
 连续分片的两 rank HCCL 组可以在构造流水时传入 `paired_exchange=True`。每个 rank 直接使用自己的输入与更新分片。一次 all-to-all 同时承载下一批输入和前一批已算出的更新。流水内部保留待返回结果，切换布局或调用 `finish()` 时按原批次顺序清空。所有 rank 使用同一配置。其他布局继续走通用流水。
 

@@ -91,14 +91,17 @@ def test_legacy_momentum_and_scaled_parameter_update():
     grad, state, weight = (torch.randn((7, 9), generator=rng) for _ in range(3))
     expected_state, expected_weight = state.clone(), weight.clone()
     first, second, scale, decay, alpha = .92, .83, 12.8, .99999, -.003
-    for _ in range(3):
+    destination = torch.empty((7, 9), dtype=torch.bfloat16)
+    for index in range(3):
         expected, = torch._foreach_add([grad], [expected_state], alpha=first)
         expected_state.mul_(second).add_(grad)
         expected.mul_(first).add_(grad)
         scaled = expected.bfloat16().mul_(scale)
         expected_weight.mul_(decay)
         torch._foreach_add_([expected_weight], [scaled], alpha=alpha)
-        update = muon_nesterov_step(grad, state, first, second)
+        out = destination if index % 2 else None
+        update = muon_nesterov_step(grad, state, first, second, out=out)
+        assert out is None or update is out
         snapshot = update.clone()
         apply_muon_update_(weight, update, scale, decay, alpha)
         assert torch.equal(state, expected_state)

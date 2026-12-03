@@ -84,6 +84,15 @@ class MuonShardPlan:
                 pieces.append(wire.reshape(-1))
         torch.cat(pieces, out=send)
 
+    def _dispatch_views(self, send):
+        offset = 0
+        for width, indices in zip(self.widths, self.by_owner):
+            if not indices:
+                send.narrow(0, offset, width).zero_()
+            offset += width
+        return [send.narrow(0, offset, length).view(shape) for offset, length, shape
+                in zip(self.offsets, self.lengths, self.local_shapes)]
+
     def owner_inputs(self, received):
         row = received.view(self.size, self.owner_width)
         tensors = []
@@ -245,6 +254,25 @@ class DistributedMegaMuon:
         elif device != self._device or stream != self._stream:
             raise RuntimeError("Submit and finish DistributedMegaMuon on the same device and compute stream")
 
+    def _pack_local(self, plan, shards, send):
+        if "padding" not in self._buffers:
+            self._buffers["padding"] = torch.zeros(256, dtype=send.dtype, device=send.device)
+        plan.pack_local(shards, send, self._buffers["padding"])
+
+    def _submit_dispatch(self, plan, fill, compute, apply, during_first_gather):
+        with torch.profiler.record_function("hmc.muon.owner_dispatch"):
+            send = self._buffer("dispatch_send", plan.packed_size)
+            received = self._buffer(self._slot, plan.size * plan.owner_width)
+            fill(send)
+            self._gather_work = self._exchange(plan, send, received, returning=False)
+        if self._active is None and during_first_gather is not None:
+            during_first_gather()
+        self._advance()
+        self._gather_work.wait()
+        self._gather_work = None
+        self._active = _OwnerBatch(plan, plan.owner_inputs(received), compute, apply)
+        self._slot ^= 1
+
     @torch.no_grad()
     def submit(self, plan: MuonShardPlan, shards: Sequence[torch.Tensor], *,
                compute: Callable, apply: Callable, during_first_gather: Callable | None = None) -> None:
@@ -263,20 +291,27 @@ class DistributedMegaMuon:
             if self._paired is not None:
                 self._paired.finish()
                 self._paired = None
-            with torch.profiler.record_function("hmc.muon.owner_dispatch"):
-                send = self._buffer("dispatch_send", plan.packed_size)
-                received = self._buffer(self._slot, plan.size * plan.owner_width)
-                if "padding" not in self._buffers:
-                    self._buffers["padding"] = torch.zeros(256, dtype=send.dtype, device=send.device)
-                plan.pack_local(shards, send, self._buffers["padding"])
-                self._gather_work = self._exchange(plan, send, received, returning=False)
-            if self._active is None and during_first_gather is not None:
-                during_first_gather()
-            self._advance()
-            self._gather_work.wait()
-            self._gather_work = None
-            self._active = _OwnerBatch(plan, plan.owner_inputs(received), compute, apply)
-            self._slot ^= 1
+            self._submit_dispatch(plan, lambda send: self._pack_local(plan, shards, send),
+                                  compute, apply, during_first_gather)
+        except Exception:
+            self.abort()
+            raise
+
+    @torch.no_grad()
+    def submit_prepacked(self, plan: MuonShardPlan, device: torch.device, *, prepare: Callable,
+                         compute: Callable, apply: Callable, during_first_gather: Callable | None = None) -> None:
+        """Produce the local BF16 shards in the send buffer of an unpaired contiguous plan.
+
+        Prepare receives writable views in plan matrix order. Write each view
+        on the bound stream before returning and release all views after the
+        callback. The transport owns their storage and reuses it on later submissions.
+        """
+        if self._failed or plan.group is not self.group or self._paired_exchange or not plan.contiguous_shards:
+            raise ValueError("Prepacked dispatch requires a live unpaired contiguous plan on the pipeline group")
+        self._bind_stream(device)
+        try:
+            self._submit_dispatch(plan, lambda send: prepare(plan._dispatch_views(send)),
+                                  compute, apply, during_first_gather)
         except Exception:
             self.abort()
             raise
