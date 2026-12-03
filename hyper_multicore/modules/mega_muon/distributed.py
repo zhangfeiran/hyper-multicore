@@ -291,6 +291,7 @@ class DistributedMegaMuon:
         try:
             if self._paired is not None:
                 self._paired.finish()
+                self._paired = None
             else:
                 self._advance()
                 self._apply_pending()

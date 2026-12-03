@@ -3,6 +3,7 @@
 """Exercise the actual owner exchanges, including ranks with no assigned matrices."""
 from datetime import timedelta
 from unittest.mock import patch
+from weakref import ref
 
 import pytest
 import torch
@@ -106,6 +107,9 @@ def _exercise_paired(rank, rendezvous):
             pipeline.finish()
         assert checked == list(range(7))
         assert len(submitted) == 12
+        pipeline_ref = ref(pipeline)
+        del pipeline
+        assert pipeline_ref() is None
     finally:
         dist.destroy_process_group()
 
