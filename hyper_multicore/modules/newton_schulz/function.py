@@ -61,10 +61,10 @@ def _a3_batch_size(device, shape):
     return None
 
 
-def _fused_matrix_batches(source, coefficients, epsilon, batch_size):
+def _fused_matrix_batches(source, coefficients, epsilon, batch_size, *, reuse_input=False):
     """Reuse one rectangular scratch bank and two Gram banks across matrix batches."""
     norms = source.norm(dim=(-2, -1), keepdim=True) + epsilon
-    result = source.new_empty(source.shape)
+    result = source if reuse_input else source.new_empty(source.shape)
     scratch = source.new_empty((batch_size, *source.shape[-2:]))
     gram = source.new_empty((batch_size, source.size(-2), source.size(-2)))
     poly = torch.empty_like(gram)
@@ -84,6 +84,7 @@ def _fused_matrix_batches(source, coefficients, epsilon, batch_size):
 @torch.no_grad()
 def newton_schulz(
     x: torch.Tensor, *, coefficients: Sequence[tuple[float, float, float]], epsilon: float,
+    reuse_input: bool = False,
 ) -> torch.Tensor:
     """Orthogonalize a floating-point matrix or matrix batch, without tracking gradients.
 
@@ -91,6 +92,10 @@ def newton_schulz(
     quintic iteration per coefficient triple. Eligible BF16 Ascend matrices
     use the fused kernel. Other floating-point matrices use Torch matmul.
     The result preserves the input shape, dtype and device.
+
+    With reuse_input enabled, the caller transfers ownership of the input
+    storage to this operation. For contiguous A3 W13 batches with an odd
+    number of iterations, the result can use the input storage.
     """
     if x.ndim not in (2, 3) or not x.is_floating_point():
         raise ValueError("newton_schulz requires a floating-point matrix or matrix batch")
@@ -101,7 +106,8 @@ def newton_schulz(
     if transposed:
         x = x.mT
     if batch_size is not None and x.ndim == 3:
-        result = _fused_matrix_batches(x, coefficients, epsilon, batch_size)
+        overwrite = reuse_input and not transposed and len(coefficients) % 2 == 1
+        result = _fused_matrix_batches(x, coefficients, epsilon, batch_size, reuse_input=overwrite)
         return result.mT if transposed else result
     norms = x.norm(dim=(-2, -1), keepdim=True) + epsilon
     if batch_size == 1:

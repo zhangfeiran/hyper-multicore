@@ -4,7 +4,7 @@ HyperMulticore 的对称 GEMM 用于计算 `X @ X.mT` 和对称矩阵的平方 `
 Muon 的 Ascend C 后端在每轮 Newton–Schulz 迭代中复用这套实现，并将两次对称乘、
 多项式求值和矩阵更新放在一次内核提交里。
 
-从包顶层调用前向函数。每个系数三元组对应一轮，输入保持原值。
+从包顶层调用前向函数。每个系数三元组对应一轮，默认保留输入原值。
 
 ```python
 from hyper_multicore import newton_schulz
@@ -13,6 +13,8 @@ update = newton_schulz(x, coefficients=((3.4445, -4.7750, 2.0315),) * 5, epsilon
 ```
 
 融合路径使用匹配的 HyperMulticore native adapter。其他浮点矩阵或批量矩阵走 Torch 迭代。
+调用方可以对独占的临时输入启用 `reuse_input=True`。在 Ascend A3 上处理连续的 BF16
+`[8, 2816, 4096]` 输入且迭代次数为奇数时，返回值复用输入存储。
 
 ## 只计算下三角分块
 
