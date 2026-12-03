@@ -126,14 +126,17 @@ class MuonShardPlan:
                 dest.view(self.size, *local_shape).copy_(src)
                 offset += self.lengths[i]
             else:
-                pieces.append(update.movedim(dim, 0).reshape(self.size, -1))
+                wire = update.movedim(dim, 0)
+                if len(self.owned) == 1:
+                    # The send buffer has exactly this matrix's elements. Copy its
+                    # logical order directly, including transposed NS results.
+                    send.view(wire.shape).copy_(wire)
+                    return
+                pieces.append(wire.reshape(self.size, -1))
         if not self.owned:
             send.zero_()
         elif self.contiguous_shards:
             return
-        elif len(pieces) == 1:
-            # An update can alias an input that the next dispatch will overwrite.
-            send.copy_(pieces[0].reshape(-1))
         else:
             torch.cat(pieces, dim=1, out=send.view(self.size, self.owner_width))
 

@@ -39,7 +39,11 @@ def _exercise(rank, rendezvous):
                 def compute(matrices, plan=plan, refs=values):
                     assert all(torch.equal(v, refs[i]) for v, i in zip(matrices, plan.owned))
                     # The first output can alias its dispatch slot.
-                    return [v if i == 0 else v + v.flatten()[0] for v, i in zip(matrices, plan.owned)]
+                    updates = []
+                    for matrix, i in zip(matrices, plan.owned):
+                        value = matrix if i == 0 else matrix + matrix.flatten()[0]
+                        updates.append(value.mT.contiguous().mT if i == 2 else value)
+                    return updates
 
                 def apply(updates, step=step, refs=values):
                     for i, (actual, v, dim) in enumerate(zip(updates, refs, dims)):
