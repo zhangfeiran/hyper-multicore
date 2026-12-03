@@ -14,15 +14,24 @@ def _is_ascend910_9382(device):
     return torch.npu.get_device_name(device).lower() == "ascend910_9382"
 
 
-def _vector_cores(first, second):
+def _vector_cores(first, second, *, aligned_strided_update=False):
     if (first.device.type == "npu" and _is_ascend910_9382(first.device)
             and 0 < first.numel() < 2**31 and first.numel() % 16 == 0
-            and all(x.is_contiguous() and x.data_ptr() % 32 == 0 for x in (first, second))):
+            and first.is_contiguous() and (second.is_contiguous() or aligned_strided_update)
+            and all(x.data_ptr() % 32 == 0 for x in (first, second))):
         import torch_npu
 
         if all(torch_npu.get_npu_format(x) in (0, 2) for x in (first, second)):
             return min(48, get_device_core_spec(first.device.index).num_vector_cores)
     return 0
+
+
+def _aligned_expert_rows(update):
+    if update.ndim != 3 or update.stride(2) != 1 or update.stride(1) != update.size(2):
+        return False
+    span = update.size(1) * update.size(2)
+    stride = update.stride(0)
+    return span > 0 and span % 8192 == 0 and span <= stride < 2**31 and stride % 16 == 0
 
 
 @torch.no_grad()
@@ -49,11 +58,13 @@ def muon_nesterov_step(grad: torch.Tensor, state: torch.Tensor, first: float, se
 
 @torch.no_grad()
 def apply_muon_update_(param: torch.Tensor, update: torch.Tensor, scale: float, decay: float, alpha: float,
-                       *, update_on_current_stream: bool = False) -> None:
+                       *, update_on_current_stream: bool = False, allow_strided_update: bool = False) -> None:
     """Scale the BF16 update and add it to the decayed FP32 parameter.
 
     Set update_on_current_stream only for a temporary allocated and consumed
     exclusively on the current NPU stream. The default retains external inputs.
+    Set allow_strided_update to use the native A3 path for aligned expert rows
+    when the native adapter provides it.
     """
     if (param.shape != update.shape or param.device != update.device
             or param.dtype != torch.float32 or update.dtype != torch.bfloat16):
@@ -61,6 +72,14 @@ def apply_muon_update_(param: torch.Tensor, update: torch.Tensor, scale: float, 
     if param.numel() and param.untyped_storage().data_ptr() == update.untyped_storage().data_ptr():
         raise ValueError("parameter and update must have independent storage")
     if not update.is_contiguous():
+        if allow_strided_update and _aligned_expert_rows(update):
+            cores = _vector_cores(param, update, aligned_strided_update=True)
+            if cores:
+                ops._load_native()
+                native = getattr(torch.ops.hyper_multicore, "_apply_muon_strided_update_", None)
+                if native is not None:
+                    native(param, update, scale, decay, alpha, cores, update_on_current_stream)
+                    return
         if update.device.type == "npu" and not update_on_current_stream:
             update.record_stream(torch.npu.current_stream(update.device))
         update = update.contiguous()
