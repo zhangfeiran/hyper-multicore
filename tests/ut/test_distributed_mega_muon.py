@@ -68,3 +68,47 @@ def _exercise(rank, rendezvous):
 
 def test_owner_dispatch_compute_return(tmp_path):
     mp.start_processes(_exercise, args=((tmp_path / "store").as_uri(),), nprocs=3, start_method="fork")
+
+
+def _exercise_paired(rank, rendezvous):
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
+    try:
+        pg = dist.group.WORLD
+        pipeline = DistributedMegaMuon(pg, paired_exchange=True)
+        collective = dist.all_to_all_single
+        checked = []
+        submitted = []
+
+        def record(*args, **kwargs):
+            submitted.append(sum(args[3]))
+            return collective(*args, **kwargs)
+
+        with patch.object(dist, "all_to_all_single", side_effect=record):
+            for i, contiguous in enumerate((True, True, True, True, False, True, True)):
+                shapes, axes = [(5, 8), (2, 6, 3)], [1, 1]
+                owners = [(i // 2) % 2, (i + 1) % 2]
+                plan = MuonShardPlan(pg, shapes, owners, axes, contiguous_shards=contiguous)
+                full = [(torch.arange(torch.tensor(shape).prod()).view(shape) + i).bfloat16() for shape in shapes]
+                shards = [matrix.chunk(2, dim=axis)[rank] for matrix, axis in zip(full, axes)]
+
+                def compute(inputs, expected=full, plan=plan):
+                    assert all(torch.equal(x, expected[j]) for x, j in zip(inputs, plan.owned, strict=True))
+                    # The return casts FP32 to BF16 on both local and remote shards.
+                    return [x.float() + 0.101 for x in inputs]
+
+                def apply(updates, step=i, expected=shards):
+                    assert all(u.dtype == torch.bfloat16 and torch.equal(u, (v.float() + 0.101).bfloat16())
+                               for u, v in zip(updates, expected, strict=True))
+                    checked.append(step)
+
+                pipeline.submit(plan, shards, compute=compute, apply=apply)
+            pipeline.finish()
+            pipeline.finish()
+        assert checked == list(range(7))
+        assert len(submitted) == 12
+    finally:
+        dist.destroy_process_group()
+
+
+def test_paired_owner_exchange_through_layout_transitions(tmp_path):
+    mp.start_processes(_exercise_paired, args=((tmp_path / "store").as_uri(),), nprocs=2, start_method="fork")

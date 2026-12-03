@@ -157,6 +157,8 @@ HyperParallel 可直接配置 `Muon(compute_backend="distributed_mega_muon")`。
 
 对于行或列分片的专家矩阵，所有 rank 可在创建 `MuonShardPlan` 时传入 `contiguous_shards=True`。本地 BF16 分片以逻辑顺序发送，owner 按切分维拼出完整矩阵，再把更新按目的 rank 直接写入归还缓冲。`apply` 收到连续的本地分片视图，其有效期仍到下一次缓冲复用。
 
+连续分片的两 rank HCCL 组可以在构造流水时传入 `paired_exchange=True`。每个 rank 直接使用自己的输入与更新分片。一次 all-to-all 同时承载下一批输入和前一批已算出的更新。流水内部保留待返回结果，切换布局或调用 `finish()` 时按原批次顺序清空。所有 rank 使用同一配置。其他布局继续走通用流水。
+
 ### 在一个分片组上使用 SHMEM Put
 
 独立调用方可以让输入和更新都经 SHMEM 单边写入。所有组员以相同顺序进入和退出上下文，并传入覆盖实际批次的计划。上下文退出时提交尾批、收敛传输并释放对称缓冲。吞吐测试可在上下文内分轮调用 `finish()`，复用同一次分配。

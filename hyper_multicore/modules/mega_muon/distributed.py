@@ -10,6 +10,8 @@ from typing import Protocol
 import torch
 import torch.distributed as dist
 
+from .paired import _PairedOwnerExchange
+
 
 class MuonShardPlan:
     """Static group-local owners and equal contiguous slices along one axis per tensor."""
@@ -60,6 +62,14 @@ class MuonShardPlan:
         self.owner_width = self.widths[self.rank]
         self.owner_splits = [self.owner_width] * self.size
 
+    def _check_shard(self, index, shard, buffer):
+        if tuple(shard.shape) != self.local_shapes[index] or shard.dtype != torch.bfloat16 or shard.device != buffer.device:
+            raise ValueError(f"Unexpected BF16 local shard at matrix {index}")
+
+    def _check_update(self, index, update, buffer):
+        if tuple(update.shape) != self.shapes[index] or update.device != buffer.device or not update.is_floating_point():
+            raise ValueError(f"Unexpected owner update at matrix {index}")
+
     def pack_local(self, shards, send, padding):
         if len(shards) != len(self.shapes):
             raise ValueError("Pass one local shard per matrix")
@@ -69,8 +79,7 @@ class MuonShardPlan:
                 pieces.append(padding)
             for i in indices:
                 x = shards[i]
-                if tuple(x.shape) != self.local_shapes[i] or x.dtype != torch.bfloat16 or x.device != send.device:
-                    raise ValueError(f"Unexpected BF16 local shard at matrix {i}")
+                self._check_shard(i, x, send)
                 wire = x if self.contiguous_shards else x.movedim(self.dims[i], 0)
                 pieces.append(wire.reshape(-1))
         torch.cat(pieces, out=send)
@@ -98,8 +107,7 @@ class MuonShardPlan:
         pieces = []
         offset = 0
         for i, update in zip(self.owned, updates):
-            if tuple(update.shape) != self.shapes[i] or update.device != send.device or not update.is_floating_point():
-                raise ValueError(f"Unexpected owner update at matrix {i}")
+            self._check_update(i, update, send)
             dim = self.dims[i]
             if self.contiguous_shards:
                 local_shape = self.local_shapes[i]
@@ -160,8 +168,10 @@ class DistributedMegaMuon:
     next slot reuse. Both callbacks must enqueue their tensor work on the caller's stream.
     """
 
-    def __init__(self, group: dist.ProcessGroup):
+    def __init__(self, group: dist.ProcessGroup, *, paired_exchange: bool = False):
         self.group = group
+        self._paired_exchange = paired_exchange
+        self._paired = None
         self._active = None
         self._pending = None
         self._gather_work = None
@@ -243,6 +253,16 @@ class DistributedMegaMuon:
             raise ValueError("Submit a nonempty batch on the pipeline's live group")
         self._bind_stream(shards[0].device)
         try:
+            if self._paired_exchange and plan.size == 2 and plan.contiguous_shards:
+                if self._paired is None:
+                    self._advance()
+                    self._apply_pending()
+                    self._paired = _PairedOwnerExchange(self.group, self._buffer)
+                self._paired.submit(plan, shards, compute, apply, during_first_gather)
+                return
+            if self._paired is not None:
+                self._paired.finish()
+                self._paired = None
             with torch.profiler.record_function("hmc.muon.owner_dispatch"):
                 send = self._buffer("dispatch_send", plan.packed_size)
                 received = self._buffer(self._slot, plan.size * plan.owner_width)
@@ -269,8 +289,11 @@ class DistributedMegaMuon:
         if self._device is not None:
             self._bind_stream(self._device)
         try:
-            self._advance()
-            self._apply_pending()
+            if self._paired is not None:
+                self._paired.finish()
+            else:
+                self._advance()
+                self._apply_pending()
         except Exception:
             self.abort()
             raise
@@ -278,10 +301,12 @@ class DistributedMegaMuon:
     def abort(self) -> None:
         """Drain already-submitted exchanges before discarding their scratch after an exception."""
         self._failed = True
+        if self._paired is not None:
+            self._paired.join()
         for work in (self._gather_work, self._pending.work if self._pending is not None else None):
             if work is not None:
                 work.wait()
         if self._device is not None and self._device.type != "cpu":
             getattr(torch, self._device.type).synchronize(self._device)
-        self._active = self._pending = self._gather_work = None
+        self._active = self._pending = self._gather_work = self._paired = None
         self._buffers.clear()
