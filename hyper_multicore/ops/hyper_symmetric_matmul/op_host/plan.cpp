@@ -61,14 +61,16 @@ SymmetricPlan make_plan(int n, int k, int batch, int dtype, bool trans_a, bool t
 FusedNsPlan make_fused_ns_plan(int n, int k, int batch, bool tune_a3) {
   FusedNsPlan plan{};
   constexpr int bf16 = 1;
-  const bool expert_down = tune_a3 && n == 1408 && k == 4096 && batch == 8;
+  const bool expert_down_b8 = tune_a3 && n == 1408 && k == 4096 && batch == 8;
+  const bool expert_down_b4 = tune_a3 && n == 1408 && k == 4096 && batch == 4;
   const bool expert_gate_up = tune_a3 && n == 2816 && k == 4096 && batch == 4;
   const bool dense = tune_a3 && n == 4096 && (k == 12288 || k == 10944) && batch == 1;
-  const bool wide_update = dense || expert_gate_up;
-  plan.update_rows = expert_down ? 128 : (dense ? 384 : std::min(n, kCubeTile));
-  plan.update_columns = expert_down ? 1024 : (wide_update ? 512 : std::min(k, kCubeTile));
-  plan.update_column_major = dense;
-  plan.gram = make_plan(n, k, batch, bf16, false, true, dense && k == 10944 ? 128 : kCubeTile);
+  const bool wide_update = dense || expert_gate_up || expert_down_b4;
+  const int gram_tile = (dense && k == 10944) || expert_down_b4 ? 128 : kCubeTile;
+  plan.update_rows = expert_down_b8 ? 128 : (dense ? 384 : std::min(n, kCubeTile));
+  plan.update_columns = expert_down_b8 ? 1024 : (wide_update ? 512 : std::min(k, kCubeTile));
+  plan.update_column_major = dense || expert_down_b4;
+  plan.gram = make_plan(n, k, batch, bf16, false, true, gram_tile);
   plan.square = make_plan(n, n, batch, bf16, false, false);
   CubeTiling tiling;
   if (plan.gram.cores == 0 || plan.square.cores == 0 ||
