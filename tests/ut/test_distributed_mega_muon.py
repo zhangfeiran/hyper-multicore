@@ -29,8 +29,9 @@ def _exercise(rank, rendezvous):
             return collective(*args, **kwargs)
 
         with patch.object(dist, "all_to_all_single", side_effect=record):
-            for step in range(5):
-                plan = MuonShardPlan(pg, shapes, [(step + i // 2) % 3 for i in range(3)], dims)
+            for step in range(6):
+                plan = MuonShardPlan(pg, shapes, [(step + i // 2) % 3 for i in range(3)], dims,
+                                     contiguous_shards=bool(step % 2))
                 values = [((torch.arange(torch.tensor(s).prod()).reshape(s) % 29) + step).bfloat16() for s in shapes]
                 local = [v.chunk(3, dim=d)[rank] for v, d in zip(values, dims)]
 
@@ -41,14 +42,16 @@ def _exercise(rank, rendezvous):
 
                 def apply(updates, step=step, refs=values):
                     for i, (actual, v, dim) in enumerate(zip(updates, refs, dims)):
+                        if step % 2:
+                            assert actual.is_contiguous()
                         want = v if i == 0 else v + v.flatten()[0]
                         assert torch.equal(actual, want.chunk(3, dim=dim)[rank])
                     checked.append(step)
 
                 pipeline.submit(plan, local, compute=compute, apply=apply, during_first_gather=lambda: order.append("local"))
             pipeline.finish()
-        assert checked == list(range(5))
-        assert order == ["exchange", "local"] + ["exchange"] * 9
+        assert checked == list(range(6))
+        assert order == ["exchange", "local"] + ["exchange"] * 11
         with pytest.raises(ValueError, match="equal nonempty"):
             MuonShardPlan(pg, [(2, 8)], [0], [0])
         # A failed user callback must join its submitted dispatch before releasing scratch.

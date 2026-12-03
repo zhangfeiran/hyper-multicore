@@ -14,8 +14,12 @@ import torch.distributed as dist
 class MuonShardPlan:
     """Static group-local owners and equal contiguous slices along one axis per tensor."""
 
+    # All ranks in a plan must use the same wire layout.
+    contiguous_shards: bool = False
+
     def __init__(self, group: dist.ProcessGroup, shapes: Sequence[Sequence[int]],
-                 owners: Sequence[int], shard_dims: Sequence[int]):
+                 owners: Sequence[int], shard_dims: Sequence[int], *, contiguous_shards: bool = False):
+        self.contiguous_shards = contiguous_shards
         self.group = group
         self.size = dist.get_world_size(group)
         self.rank = dist.get_rank(group)
@@ -67,7 +71,8 @@ class MuonShardPlan:
                 x = shards[i]
                 if tuple(x.shape) != self.local_shapes[i] or x.dtype != torch.bfloat16 or x.device != send.device:
                     raise ValueError(f"Unexpected BF16 local shard at matrix {i}")
-                pieces.append(x.movedim(self.dims[i], 0).reshape(-1))
+                wire = x if self.contiguous_shards else x.movedim(self.dims[i], 0)
+                pieces.append(wire.reshape(-1))
         torch.cat(pieces, out=send)
 
     def owner_inputs(self, received):
@@ -77,9 +82,13 @@ class MuonShardPlan:
         for i in self.owned:
             dim = self.dims[i]
             shape = self.shapes[i]
-            dim_first = (shape[dim], *shape[:dim], *shape[dim+1:])
-            part = row.narrow(1, offset, self.lengths[i]).reshape(dim_first)
-            tensors.append(part.movedim(0, dim))
+            part = row.narrow(1, offset, self.lengths[i])
+            if self.contiguous_shards:
+                peers = part.view(self.size, *self.local_shapes[i]).unbind(0)
+                tensors.append(torch.cat(peers, dim=dim))
+            else:
+                dim_first = (shape[dim], *shape[:dim], *shape[dim+1:])
+                tensors.append(part.reshape(dim_first).movedim(0, dim))
             offset += self.lengths[i]
         return tensors
 
@@ -87,23 +96,39 @@ class MuonShardPlan:
         if len(updates) != len(self.owned):
             raise ValueError("Owner compute must return one update per owned matrix")
         pieces = []
+        offset = 0
         for i, update in zip(self.owned, updates):
             if tuple(update.shape) != self.shapes[i] or update.device != send.device or not update.is_floating_point():
                 raise ValueError(f"Unexpected owner update at matrix {i}")
-            pieces.append(update.movedim(self.dims[i], 0).reshape(self.size, -1))
-        if len(pieces) == 1:
+            dim = self.dims[i]
+            if self.contiguous_shards:
+                local_shape = self.local_shapes[i]
+                # Write each peer's logical shard directly into the leased return buffer.
+                dest = send.view(self.size, self.owner_width).narrow(1, offset, self.lengths[i])
+                src = update.unflatten(dim, (self.size, local_shape[dim])).movedim(dim, 0)
+                dest.view(self.size, *local_shape).copy_(src)
+                offset += self.lengths[i]
+            else:
+                pieces.append(update.movedim(dim, 0).reshape(self.size, -1))
+        if not self.owned:
+            send.zero_()
+        elif self.contiguous_shards:
+            return
+        elif len(pieces) == 1:
             # An update can alias an input that the next dispatch will overwrite.
             send.copy_(pieces[0].reshape(-1))
-        elif pieces:
-            torch.cat(pieces, dim=1, out=send.view(self.size, self.owner_width))
         else:
-            send.zero_()
+            torch.cat(pieces, dim=1, out=send.view(self.size, self.owner_width))
 
     def local_updates(self, received):
         updates = []
         for shape, dim, offset, n in zip(self.local_shapes, self.dims, self.offsets, self.lengths):
-            dim_first = (shape[dim], *shape[:dim], *shape[dim+1:])
-            updates.append(received.narrow(0, offset, n).view(dim_first).movedim(0, dim))
+            part = received.narrow(0, offset, n)
+            if self.contiguous_shards:
+                updates.append(part.view(shape))
+            else:
+                dim_first = (shape[dim], *shape[:dim], *shape[dim+1:])
+                updates.append(part.view(dim_first).movedim(0, dim))
         return updates
 
 

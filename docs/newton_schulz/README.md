@@ -155,6 +155,8 @@ except Exception:
 
 HyperParallel 可直接配置 `Muon(compute_backend="distributed_mega_muon")`。HP 持有参数、FP32 动量、owner 选择和写回规则；HMC 持有上述流水与缓冲。packed Swap 可跨动量分区续接同一条流水。收发使用传入的 ProcessGroup，可同时服务同一训练中的不同分片组。
 
+对于行或列分片的专家矩阵，所有 rank 可在创建 `MuonShardPlan` 时传入 `contiguous_shards=True`。本地 BF16 分片以逻辑顺序发送，owner 按切分维拼出完整矩阵，再把更新按目的 rank 直接写入归还缓冲。`apply` 收到连续的本地分片视图，其有效期仍到下一次缓冲复用。
+
 ### 在一个分片组上使用 SHMEM Put
 
 独立调用方可以让输入和更新都经 SHMEM 单边写入。所有组员以相同顺序进入和退出上下文，并传入覆盖实际批次的计划。上下文退出时提交尾批、收敛传输并释放对称缓冲。吞吐测试可在上下文内分轮调用 `finish()`，复用同一次分配。
