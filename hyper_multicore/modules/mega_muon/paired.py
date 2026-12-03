@@ -44,6 +44,9 @@ class _PairedOwnerExchange:
     def submit(self, plan, shards, compute, apply, during_first_gather):
         self._advance(plan, shards, compute, apply, during_first_gather)
 
+    def submit_prepacked(self, plan, prepare, compute, apply, during_first_gather):
+        self._advance(plan, None, compute, apply, during_first_gather, prepare=prepare)
+
     def finish(self):
         if self._ready is not None or self._computed is not None:
             self._advance()
@@ -55,9 +58,9 @@ class _PairedOwnerExchange:
             self._work.wait()
             self._work = None
 
-    def _advance(self, plan=None, shards=None, compute=None, apply=None, during_first_gather=None):
+    def _advance(self, plan=None, shards=None, compute=None, apply=None, during_first_gather=None, *, prepare=None):
         previous = self._computed
-        inputs, returned = self._exchange(plan, shards, previous)
+        inputs, returned, shards = self._exchange(plan, shards, previous, prepare)
         active = self._ready
         if active is not None:
             updates = active.compute(active.inputs) if active.plan.owned else []
@@ -71,9 +74,9 @@ class _PairedOwnerExchange:
             previous.apply(self._local_updates(previous, returned))
         self._ready = None if plan is None else _Ready(plan, self._owner_inputs(plan, shards, inputs), compute, apply)
 
-    def _exchange(self, plan, shards, previous):
+    def _exchange(self, plan, shards, previous, prepare):
         if plan is None and previous is None:
-            return None, None
+            return None, None, shards
         return_plan = previous.plan if previous is not None else None
         dispatch_send = plan.widths[self.peer] if plan is not None else 0
         dispatch_recv = plan.owner_width if plan is not None else 0
@@ -92,12 +95,30 @@ class _PairedOwnerExchange:
         peer_record = send_parts[self.peer]
         send_parts[self.rank].zero_()
         if plan is not None:
-            self._pack_dispatch(plan, shards, peer_record[:dispatch_send])
+            dispatch = peer_record[:dispatch_send]
+            if prepare is None:
+                self._pack_dispatch(plan, shards, dispatch)
+            else:
+                shards = self._dispatch_views(plan, dispatch)
+                prepare(shards)
         if previous is not None:
             self._pack_return(previous, peer_record[dispatch_send:])
         self._work = dist.all_to_all_single(recv, send, recv_splits, send_splits, group=self.group, async_op=True)
         from_peer = recv.split(recv_splits)[self.peer]
-        return from_peer[:dispatch_recv], from_peer[dispatch_recv:]
+        return from_peer[:dispatch_recv], from_peer[dispatch_recv:], shards
+
+    def _dispatch_views(self, plan, send):
+        shards = [None] * len(plan.shapes)
+        for owner, indices in enumerate(plan.by_owner):
+            if not indices:
+                if owner == self.peer:
+                    send.zero_()
+                continue
+            storage = send if owner == self.peer else send.new_empty((plan.owner_width,))
+            base = plan.offsets[indices[0]]
+            for i in indices:
+                shards[i] = storage.narrow(0, plan.offsets[i] - base, plan.lengths[i]).view(plan.local_shapes[i])
+        return shards
 
     def _pack_dispatch(self, plan, shards, send):
         if len(shards) != len(plan.shapes):

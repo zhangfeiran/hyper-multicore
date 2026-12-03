@@ -276,6 +276,17 @@ class DistributedMegaMuon:
         self._active = _OwnerBatch(plan, plan.owner_inputs(received), compute, apply)
         self._slot ^= 1
 
+    def _paired_transport(self, plan):
+        if self._paired_exchange and plan.size == 2 and plan.contiguous_shards:
+            if self._paired is None:
+                self._advance()
+                self._apply_pending()
+                self._paired = _PairedOwnerExchange(self.group, self._buffer)
+        elif self._paired is not None:
+            self._paired.finish()
+            self._paired = None
+        return self._paired
+
     @torch.no_grad()
     def submit(self, plan: MuonShardPlan, shards: Sequence[torch.Tensor], *,
                compute: Callable, apply: Callable, during_first_gather: Callable | None = None) -> None:
@@ -284,18 +295,12 @@ class DistributedMegaMuon:
             raise ValueError("Submit a nonempty batch on the pipeline's live group")
         self._bind_stream(shards[0].device)
         try:
-            if self._paired_exchange and plan.size == 2 and plan.contiguous_shards:
-                if self._paired is None:
-                    self._advance()
-                    self._apply_pending()
-                    self._paired = _PairedOwnerExchange(self.group, self._buffer)
-                self._paired.submit(plan, shards, compute, apply, during_first_gather)
-                return
-            if self._paired is not None:
-                self._paired.finish()
-                self._paired = None
-            self._submit_dispatch(plan, lambda send: self._pack_local(plan, shards, send),
-                                  compute, apply, during_first_gather)
+            paired = self._paired_transport(plan)
+            if paired is not None:
+                paired.submit(plan, shards, compute, apply, during_first_gather)
+            else:
+                self._submit_dispatch(plan, lambda send: self._pack_local(plan, shards, send),
+                                      compute, apply, during_first_gather)
         except Exception:
             self.abort()
             raise
@@ -303,18 +308,23 @@ class DistributedMegaMuon:
     @torch.no_grad()
     def submit_prepacked(self, plan: MuonShardPlan, device: torch.device, *, prepare: Callable,
                          compute: Callable, apply: Callable, during_first_gather: Callable | None = None) -> None:
-        """Produce the local BF16 shards in the send buffer of an unpaired contiguous plan.
+        """Produce the local BF16 shards directly in the dispatch storage.
 
         Prepare receives writable views in plan matrix order. Write each view
         on the bound stream before returning and release all views after the
-        callback. The transport owns their storage and reuses it on later submissions.
+        callback. With paired exchange, peer-owned shards occupy the peer record.
+        Locally owned shards stay in a temporary until owner input assembly.
         """
-        if self._failed or plan.group is not self.group or self._paired_exchange or not plan.contiguous_shards:
-            raise ValueError("Prepacked dispatch requires a live unpaired contiguous plan on the pipeline group")
+        if self._failed or plan.group is not self.group or not plan.contiguous_shards:
+            raise ValueError("Prepacked dispatch requires a live contiguous plan on the pipeline group")
         self._bind_stream(device)
         try:
-            self._submit_dispatch(plan, lambda send: prepare(plan._dispatch_views(send)),
-                                  compute, apply, during_first_gather)
+            paired = self._paired_transport(plan)
+            if paired is not None:
+                paired.submit_prepacked(plan, prepare, compute, apply, during_first_gather)
+            else:
+                self._submit_dispatch(plan, lambda send: prepare(plan._dispatch_views(send)),
+                                      compute, apply, during_first_gather)
         except Exception:
             self.abort()
             raise
