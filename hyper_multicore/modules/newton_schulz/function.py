@@ -52,7 +52,9 @@ def _validate_iteration(coefficients, epsilon):
 @lru_cache(maxsize=16)
 def _a3_batch_size(device, shape):
     if torch.npu.get_device_name(device).lower() == "ascend910_9382":
-        if shape == (8, 2816, 4096):
+        if shape in ((4, 2816, 4096), (8, 2816, 4096)):
+            return 4
+        if shape == (4, 4096, 1408):
             return 4
         if shape in ((8, 4096, 1408), (16, 4096, 1408), (24, 4096, 1408)):
             return 8

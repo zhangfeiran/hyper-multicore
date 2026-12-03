@@ -14,7 +14,7 @@ update = newton_schulz(x, coefficients=((3.4445, -4.7750, 2.0315),) * 5, epsilon
 
 融合路径使用匹配的 HyperMulticore native adapter。其他浮点矩阵或批量矩阵走 Torch 迭代。
 调用方可以对独占的临时输入启用 `reuse_input=True`。在 Ascend A3 上处理连续的 BF16
-`[8, 2816, 4096]` 输入且迭代次数为奇数时，返回值复用输入存储。
+`[4, 2816, 4096]` 或 `[8, 2816, 4096]` 输入且迭代次数为奇数时，返回值复用输入存储。
 
 ## 只计算下三角分块
 
