@@ -277,7 +277,7 @@ class DistributedMegaMuon:
         self._slot ^= 1
 
     def _paired_transport(self, plan):
-        if self._paired_exchange and plan.size == 2 and plan.contiguous_shards:
+        if self._paired_exchange and plan.size in (2, 4) and plan.contiguous_shards:
             if self._paired is None:
                 self._advance()
                 self._apply_pending()

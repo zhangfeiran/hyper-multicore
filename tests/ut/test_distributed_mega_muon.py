@@ -84,8 +84,8 @@ def test_owner_dispatch_compute_return(tmp_path):
     mp.start_processes(_exercise, args=((tmp_path / "store").as_uri(),), nprocs=3, start_method="fork")
 
 
-def _exercise_paired(rank, rendezvous, prepacked):
-    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
+def _exercise_paired(rank, rendezvous, prepacked, size):
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=size, timeout=timedelta(seconds=30))
     try:
         pg = dist.group.WORLD
         pipeline = DistributedMegaMuon(pg, paired_exchange=True)
@@ -99,11 +99,11 @@ def _exercise_paired(rank, rendezvous, prepacked):
 
         with patch.object(dist, "all_to_all_single", side_effect=record):
             for i, contiguous in enumerate((True, True, True, True, False, True, True)):
-                shapes, axes = [(5, 8), (2, 6, 3)], [1, 1]
-                owners = [(i // 2) % 2, (i + 1) % 2]
+                shapes, axes = [(5, 4 * size), (2, 3 * size, 3)], [1, 1]
+                owners = [(i // 2) % size, (i + 1) % size]
                 plan = MuonShardPlan(pg, shapes, owners, axes, contiguous_shards=contiguous)
                 full = [(torch.arange(torch.tensor(shape).prod()).view(shape) + i).bfloat16() for shape in shapes]
-                shards = [matrix.chunk(2, dim=axis)[rank] for matrix, axis in zip(full, axes)]
+                shards = [matrix.chunk(size, dim=axis)[rank] for matrix, axis in zip(full, axes)]
 
                 def compute(inputs, expected=full, plan=plan):
                     assert all(torch.equal(x, expected[j]) for x, j in zip(inputs, plan.owned, strict=True))
@@ -136,6 +136,7 @@ def _exercise_paired(rank, rendezvous, prepacked):
 
 
 @pytest.mark.parametrize("prepacked", [False, True])
-def test_paired_owner_exchange_through_layout_transitions(tmp_path, prepacked):
-    mp.start_processes(_exercise_paired, args=((tmp_path / "store").as_uri(), prepacked), nprocs=2,
+@pytest.mark.parametrize("size", [2, 4])
+def test_paired_owner_exchange_through_layout_transitions(tmp_path, prepacked, size):
+    mp.start_processes(_exercise_paired, args=((tmp_path / "store").as_uri(), prepacked, size), nprocs=size,
                        start_method="fork")

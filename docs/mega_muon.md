@@ -9,7 +9,8 @@ MegaMuon 给分片 Muon 优化器提供处理完整矩阵的 owner 流水线。�
 每个组员在同一执行顺序提交匹配的 `MuonShardPlan`。每个条目给出完整张量的形状、owner
 组内 rank 及切分维度。在该维度上使用按组内 rank 顺序排列的均匀、非空分片。
 每个本地输入是 BF16 tensor。普通交换使用当前进程组的异步 `all_to_all_single`。
-设定 `paired_exchange=True` 后，双 rank 的连续分片计划可以用一次交换携带下一批输入及上一批回包。
+设定 `paired_exchange=True` 后，2 或 4 个 rank 的连续分片计划可以在发给每个远端 rank
+的记录中同时携带下一批输入及上一批回包。本地分片直接交给计算和写回。
 
 ```python
 from hyper_multicore import newton_schulz
