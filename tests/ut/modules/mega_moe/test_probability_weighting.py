@@ -244,6 +244,13 @@ class TestProbabilityWeighting(unittest.TestCase):
                     task_ids = reduced.cube_task_indices[:reduced.task_index_num[0]]
                     outputs = {reduced.all_tasks[i].outputs[0].input_position for i in task_ids}
                     self.assertEqual(outputs, {8, 12})
+                    vector = [reduced.all_tasks[i] for i in reduced.vector_task_indices[:reduced.task_index_num[1]]]
+                    (terminal,) = [task for task in vector if task.task_type == TaskType.TASK_TERMINATE]
+                    combine = [task for task in vector if task.outputs[0].input_position == 13]
+                    self.assertGreater(len(combine), 0)
+                    self.assertEqual(len(combine), reduced.all_event_num_triggers[terminal.dependent_event])
+                    self.assertTrue(all(task.trigger_event == terminal.dependent_event for task in combine))
+                    self.assertNotEqual(terminal.trigger_event, terminal.dependent_event)
                     self.assertNotIn("w1_grad", {op.name for op in frozen.topological_sort()})
                     self.assertNotIn("w2_grad", {op.name for op in frozen.topological_sort()})
 
