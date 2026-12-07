@@ -36,6 +36,7 @@ def prepare_expert_invocation(
     counts: torch.Tensor | None, weights: tuple[torch.Tensor, torch.Tensor],
     resources: "_MegaMoeExecutionResources", *, weight_error: bool = False,
     planner: "BasePlanner | None" = None, scheduled: bool = False,
+    select_placement=None,
 ) -> AbstractContextManager[PreparedTopKRoute]:
     """Converge input errors on the existing route collective before physical binding.
 
@@ -101,7 +102,9 @@ def prepare_expert_invocation(
                 placement.statistics["route_replay_misses"] += 1
                 record = None
             options = {"autograd_mask": mask}
-            if planner is not None:
+            if select_placement is not None:
+                options.update(select_placement=select_placement, reuse_placement_geometry=True)
+            elif planner is not None:
                 options["select_placement"] = partial(placement.select, planner=planner)
                 if placement.uses_placement_wire():
                     options["reuse_placement_geometry"] = resources.spec.ep_size * resources.spec.num_experts <= 16384
@@ -158,7 +161,7 @@ def _restore_checkpoint_route(record, hidden, ids, resources, prepare_workspace,
                 prepare_workspace(route.metadata.plan_tokens, route.maximum_received_slots)
                 claimed = True
             binding = route.weight_binding
-            virtual_ids = binding.placement.virtual_ids if binding is not None else ids
+            virtual_ids = binding.route.virtual_ids if binding is not None else ids
             rows, mapping = _materialize_route_permutation(hidden, virtual_ids, resources.spec, resources.workspace)
         route = replace(route, routed_tokens=rows, unpermute_mapping=mapping)
     return replace(route, checkpoint_record=record, tensor_dump=tensor_dump, workspace_claimed=claimed)

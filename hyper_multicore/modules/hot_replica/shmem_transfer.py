@@ -390,6 +390,7 @@ class ExpertWeightBinding:
     token: object = field(default_factory=object)
     transfers: tuple = ()
     gradient_storage: tuple = ()
+    joint_route: _LoweredPlacement | None = None
     execution_mode: InitVar[ReplicaExecutionMode] = ReplicaExecutionMode.STAGED
     fused_slots: InitVar[int | None] = None
 
@@ -414,6 +415,11 @@ class ExpertWeightBinding:
     @property
     def owns_returns(self):
         return self.fused and bool(self.edges[2])
+
+    @property
+    def route(self):
+        """Use joint token routing while keeping the bank's replica slot ABI."""
+        return self.placement if self.joint_route is None else self.joint_route
 
     def acquire(
         self, weights: tuple[torch.Tensor, ...], *, backward: bool = False,

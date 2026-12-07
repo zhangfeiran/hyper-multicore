@@ -32,6 +32,7 @@ class BF16Resources(_MegaMoeExecutionResources):
         route_experts: int | None = None,
         replica_pipeline: bool = False, reserve_merge_workers: bool = False,
         weight_gradients: bool = True,
+        frozen_home_experts: int = 0,
     ) -> Any:
         """Reuse one covering plan per geometric bucket within committed capacity.
 
@@ -60,6 +61,8 @@ class BF16Resources(_MegaMoeExecutionResources):
             key = (key, replica_pipeline, reserve_merge_workers)
         if not weight_gradients:
             key = (key, weight_gradients)
+        if frozen_home_experts:
+            key = (key, "frozen_bank", frozen_home_experts)
         plan = self._plans.get(key)
         if plan is None or plan.spec.plan_tokens < tokens:
             spec = self._route_spec(route_experts)
@@ -67,6 +70,8 @@ class BF16Resources(_MegaMoeExecutionResources):
             options = {} if weight_grad_dtype is None else {"weight_grad_dtype": weight_grad_dtype}
             if not weight_gradients:
                 options["weight_gradients"] = False
+            if frozen_home_experts:
+                options["frozen_home_experts"] = frozen_home_experts
             if replica_pipeline:
                 if spec.batch_experts:
                     spec = replace(spec, batch_experts=False)
