@@ -165,6 +165,8 @@ HyperParallel 可直接配置 `Muon(compute_backend="distributed_mega_muon")`。
 
 可以用 `submit_prepacked(plan, device, prepare=..., compute=..., apply=...)` 生成连续分片。`prepare` 按参数原顺序接收视图，在流水的计算流上填充，返回后由流水接管。合并收发时，对端分片直接写入本次交换的发送缓冲，本地分片供 owner 重组完整矩阵。
 
+如果下一批输入还在预取，可以在同一条计算流调用 `precompute_ready()`，先计算已收齐分片的 paired owner 批。返回值表示是否推进了一批，回传和写回仍由后续 `submit` 或 `finish` 按原顺序完成。
+
 连续分片的两 rank HCCL 组可以在构造流水时传入 `paired_exchange=True`。每个 rank 直接使用自己的输入与更新分片。一次 all-to-all 同时承载下一批输入和前一批已算出的更新。流水内部保留待返回结果，切换布局或调用 `finish()` 时按原批次顺序清空。所有 rank 使用同一配置。其他布局继续走通用流水。
 
 ### 在一个分片组上使用 SHMEM Put
