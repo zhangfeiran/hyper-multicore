@@ -66,7 +66,7 @@ class FrozenBankJoint(MegaMoeExperts):
         self._id_maps = {}
 
     def forward(self, gen, ar, gen_ids, ar_ids, gen_probs, ar_probs, gen_weights, ar_weights, *,
-                gen_executor=None, overlap_route=None):
+                gen_executor=None, overlap_route=None, wait_for_weights=None):
         """Consume both FSDP banks while the caller holds both forward lifetimes."""
         if gen.device != ar.device or gen.dtype != ar.dtype or is_tensor_dump_active():
             raise ValueError("Joint BF16 experts require a common device and dtype outside tensor dumps")
@@ -117,6 +117,10 @@ class FrozenBankJoint(MegaMoeExperts):
                 if binding.mode is ReplicaExecutionMode.FP32_BAND:
                     options["weight_grad_dtype"] = torch.float32
             plan = resources.plan_for_tokens(route.metadata.plan_tokens, hidden.device, **options)
+            if wait_for_weights is not None:
+                # Route preparation reads only shape and storage metadata. The
+                # replica binding can read GEN weights as soon as execution starts.
+                wait_for_weights()
             output = execute_mega_moe_with_permutation(
                 hidden, ids, *gen_weights, route, plan, resources.workspace, topk_weights=probs,
                 workspace_claimed=route.workspace_claimed, weight_binding=binding, frozen_weights=ar_weights,
