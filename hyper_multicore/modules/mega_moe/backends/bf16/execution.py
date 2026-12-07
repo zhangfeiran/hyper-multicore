@@ -13,6 +13,7 @@
 # limitations under the License.
 # ============================================================================
 """BF16 autograd launch and restoration over the common invocation lifecycle."""
+import os
 from typing import Any, TYPE_CHECKING
 import torch
 
@@ -38,9 +39,18 @@ def forward(
     claimed = pull or getattr(route, "workspace_claimed", False)
     before_fc2 = resources.spec.apply_probs_before_fc2
     binding = route.weight_binding
+    weight_gradients = (
+        getattr(route, "weight_gradients_required", True)
+        or getattr(resources.spec, "architecture", None) != 2201
+        or os.environ.get("HP_MEGA_MOE_FROZEN_EXPERT_DX_ONLY", "1") != "1"
+    )
     plan_options = {}
     if binding is not None:
-        binding, plan_options = _prepare_replica_binding(binding, route.tensor_dump, resources.spec.num_experts)
+        binding, plan_options = _prepare_replica_binding(
+            binding, route.tensor_dump, resources.spec.num_experts, weight_gradients=weight_gradients,
+        )
+    if not weight_gradients:
+        plan_options["weight_gradients"] = False
     plan = resources.plan_for_tokens(route.metadata.plan_tokens, hidden_flat.device, **plan_options)
     options = {} if binding is None else {"weight_binding": binding}
     record = route.checkpoint_record
@@ -84,7 +94,7 @@ def forward(
     return output.reshape_as(hidden_states)
 
 
-def _prepare_replica_binding(binding, tensor_dump, num_experts):
+def _prepare_replica_binding(binding, tensor_dump, num_experts, *, weight_gradients=True):
     """Match the plan to the execution slots, gradient precision and diagnostic mode."""
     options = {}
     route_experts = binding.placement.counts_by_source.shape[1]
@@ -95,7 +105,7 @@ def _prepare_replica_binding(binding, tensor_dump, num_experts):
     if binding.fused and tensor_dump:
         binding = binding.for_tensor_dump()
     if binding.fused:
-        options.update(replica_pipeline=True, reserve_merge_workers=binding.owns_returns)
+        options.update(replica_pipeline=True, reserve_merge_workers=weight_gradients and binding.owns_returns)
     return binding, options
 
 

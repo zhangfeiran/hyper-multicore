@@ -98,6 +98,22 @@ class TestMegaMoeExperts(unittest.TestCase):
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
+    def test_frozen_expert_plan_keeps_its_own_cache_entry(self) -> None:
+        """Freeze and unfreeze the same invocation geometry without changing a retained plan."""
+        resources = self._cache_resources(256, automatic=True)
+        def build(spec, device, **options):
+            return SimpleNamespace(spec=spec, options=options)
+
+        with patch.object(bf16_resources, "build_mega_moe_plan", side_effect=build):
+            full = resources.plan_for_tokens(128, "cpu")
+            frozen = resources.plan_for_tokens(128, "cpu", weight_gradients=False)
+            self.assertIs(resources.plan_for_tokens(128, "cpu"), full)
+            self.assertIs(resources.plan_for_tokens(128, "cpu", weight_gradients=False), frozen)
+        self.assertEqual(full.options, {})
+        self.assertEqual(frozen.options, {"weight_gradients": False})
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
     def test_automatic_constructor_accepts_shapes_without_token_arguments(self) -> None:
         """Feature: Automatic token API.
         Description: Construct both transports without predicting token counts and reject removed keywords.

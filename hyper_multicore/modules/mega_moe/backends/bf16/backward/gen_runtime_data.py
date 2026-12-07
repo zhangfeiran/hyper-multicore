@@ -125,15 +125,14 @@ def build_config_for_rank(graph: ComputeGraph, tsv: TaskSplitValue, rank_id: int
     dispatch_op    = graph.get_op("dispatch")
     activation_op = graph.get_op("activation")
     act_grad_op    = graph.get_op("act_grad")
-    w1_grad_op     = graph.get_op("w1_grad")
-    w2_grad_op     = graph.get_op("w2_grad")
     combine_op     = graph.get_op("combine")
+    weight_tasks = sum(op.task_num for op in graph.topological_sort()
+                       if op.name in ("w1_grad", "w2_grad"))
 
-    add_terminate(cfg, tsv,
-                  w2_grad_op.task_num + w1_grad_op.task_num
-                  + combine_op.task_num // tsv.ep * tsv.ep)
+    add_terminate(cfg, tsv, weight_tasks + combine_op.task_num // tsv.ep * tsv.ep)
     revise_task_queue(cfg, tsv, dispatch_op.task_num, activation_op.task_num, combine_op.task_num)
-    revise_gmm_task_queue_bwd(cfg, tsv, act_grad_op.task_num, num_cube_cores=num_cube_cores)
+    if weight_tasks:
+        revise_gmm_task_queue_bwd(cfg, tsv, act_grad_op.task_num, num_cube_cores=num_cube_cores)
     add_dynamic_data(cfg, tsv, dynamic_input_position=19)
 
     cfg.task_num = task_num_all

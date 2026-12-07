@@ -326,9 +326,12 @@ def _allocate_backward_intermediates(
     group_list: torch.Tensor | None = None,
     all_experts_active: bool = False,
     reusable_swiglu_grad: Any | None = None,
+    weight_gradients: bool = True,
 ) -> _BackwardIntermediates:
     """Allocate overwritten activations and zero-safe expert gradients."""
-    if group_list is None:
+    if not weight_gradients:
+        grad_weight1 = grad_weight2 = None
+    elif group_list is None:
         # Without count metadata, cold rows cannot be identified; initialize every expert.
         grad_weight1 = torch.zeros_like(weight1, dtype=weight_grad_dtype)
         grad_weight2 = torch.zeros_like(weight2, dtype=weight_grad_dtype)
@@ -421,6 +424,7 @@ def _prepare_backward_execution(
     grad_x = _workspace_tensor(workspace.routed_buffer, "routed_buffer")
     weights = (saved.weight1, saved.weight2) if owner_weights is None else owner_weights
     groups = saved.group_list if owner_weights is None else saved.group_list[:weights[0].shape[0]]
+    weight_gradients = getattr(plan, "weight_gradients", True)
     return _BackwardExecution(
         dispatch=dispatch,
         grad_x=grad_x,
@@ -439,8 +443,9 @@ def _prepare_backward_execution(
             weight_grad_dtype=(plan.weight_grad_dtype if owner_weights is None
                                else weights[0].dtype),
             group_list=groups,
-            all_experts_active=bool(saved.all_experts_active.item()),
+            all_experts_active=weight_gradients and bool(saved.all_experts_active.item()),
             reusable_swiglu_grad=reusable_swiglu_grad,
+            weight_gradients=weight_gradients,
         ),
     )
 
@@ -784,6 +789,12 @@ def _launch_backward_kernel(
     """Launch the internal backward ABI with prepared buffers and metadata."""
     spec = plan.spec
     gradients = execution.intermediates
+    grad_weight2, grad_weight1 = gradients.grad_weight2, gradients.grad_weight1
+    if not getattr(plan, "weight_gradients", True):
+        # Required ports of the existing operator stay bound. No task in the
+        # frozen-weight graph reads or writes either of these tensors.
+        grad_weight2 = grad_output.new_empty((1, 1, 1))
+        grad_weight1 = grad_output.new_empty((1, 1, 1))
     kernel_parameters = (
         execution.dispatch,
         saved.dispatch_target_off,
@@ -791,7 +802,7 @@ def _launch_backward_kernel(
         saved.dispatch_src_off,
         saved.dispatch_size,
         saved.activation,
-        gradients.grad_weight2,
+        grad_weight2,
         saved.weight2,
         gradients.act_grad,
         saved.up_proj,
@@ -803,7 +814,7 @@ def _launch_backward_kernel(
         saved.combine_src_off,
         saved.combine_size,
         saved.dispatch,
-        gradients.grad_weight1,
+        grad_weight1,
         saved.group_list,
     )
     # A backward-only dump cannot materialize a fused forward's weight operands.
@@ -1027,6 +1038,7 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
             )
             grad_weight1 = execution.intermediates.grad_weight1
             grad_weight2 = execution.intermediates.grad_weight2
+            weight_grads = (grad_weight1, grad_weight2) if grad_weight1 is not None else None
             _launch_backward_kernel(
                 plan,
                 saved,
@@ -1034,7 +1046,7 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
                 execution, stream=workspace.lease_stream,
                 weight_binding=binding,
                 runtime_override=(
-                    binding.runtime(plan.bwd_runtime_config, (grad_weight1, grad_weight2))
+                    binding.runtime(plan.bwd_runtime_config, weight_grads)
                     if acquired and binding.fused else None
                 ),
             )
@@ -1046,13 +1058,14 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
                         saved_probabilities.shape, dtype=ctx.topk_dtype))
             # Release ordinary scratch before allocating the owned token gradient;
             # SHMEM remains leased until the current-stream work is recorded.
-            if binding is not None:
-                grad_weight1, grad_weight2 = binding.gradients(
-                    (grad_weight1, grad_weight2), owner_weights)
+            if binding is not None and weight_grads is not None:
+                grad_weight1, grad_weight2 = binding.gradients(weight_grads, owner_weights)
             if os.environ.get("HP_MEGA_MOE_CAPTURE_DW") == "1":
                 global _CAPTURED_WEIGHT_GRADS  # pylint: disable=global-statement
-                _CAPTURED_WEIGHT_GRADS = (grad_weight1.detach().clone(),
-                                          grad_weight2.detach().clone())
+                _CAPTURED_WEIGHT_GRADS = (
+                    None if grad_weight1 is None
+                    else (grad_weight1.detach().clone(), grad_weight2.detach().clone())
+                )
             grad_x = execution.grad_x
             del execution, saved, reusable_swiglu
             grad_input = _restore_input_gradient(ctx, grad_x, permutation_inputs)

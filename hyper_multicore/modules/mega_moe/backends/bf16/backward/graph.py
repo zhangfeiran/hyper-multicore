@@ -243,7 +243,8 @@ def build_backward_graph(tsv: TaskSplitValue, *,
                          num_cube_cores:    int = DEFAULT_CORE_SPEC.num_cube_cores,
                          activation_parameters: SwiGLUParameters | SiTUGLUParameters | None = None,
                          expert_weight_layout: str = "EIO",
-                        apply_probs_before_fc2: bool = False) -> ComputeGraph:
+                         apply_probs_before_fc2: bool = False,
+                         weight_gradients: bool = True) -> ComputeGraph:
     """Build the MoE-FFN backward DAG.
 
     Execution order:
@@ -300,14 +301,16 @@ def build_backward_graph(tsv: TaskSplitValue, *,
     )
     graph = ComputeGraph()
     graph.task_validator = validate_task_options
-    (graph.add_op(dispatch).add_op(act_grad).add_op(w2_grad)
-          .add_op(activation, alias="activation").add_op(gate_grad).add_op(combine).add_op(w1_grad)
+    graph.add_op(dispatch).add_op(act_grad)
+    if weight_gradients:
+        graph.add_op(w2_grad)
+    (graph.add_op(activation, alias="activation").add_op(gate_grad).add_op(combine)
           .add_edge(dispatch,   act_grad)
-          .add_edge(dispatch,   w2_grad)
           .add_edge(act_grad,   activation)
           .add_edge(activation, gate_grad)
-          .add_edge(gate_grad,  combine)
-          .add_edge(gate_grad,  w1_grad))
+          .add_edge(gate_grad,  combine))
+    if weight_gradients:
+        graph.add_op(w1_grad).add_edge(dispatch, w2_grad).add_edge(gate_grad, w1_grad)
     if apply_probs_before_fc2:
         declare_probability_dataflow(graph, tsv.ep * tsv.per_rank_seq,
                                      activation_op=activation,
