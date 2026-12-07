@@ -254,6 +254,29 @@ class TestProbabilityWeighting(unittest.TestCase):
                     self.assertNotIn("w1_grad", {op.name for op in frozen.topological_sort()})
                     self.assertNotIn("w2_grad", {op.name for op in frozen.topological_sort()})
 
+    def test_frozen_expert_backward_keeps_per_expert_event_dependencies(self) -> None:
+        for mode in ("push", "pull"):
+            for rank in range(2):
+                spec = MegaMoeSpec(
+                    256, 1024, 512, 4, 2, 1.25 if mode == "push" else None,
+                    640 if mode == "push" else 512, 2, None, rank, 24,
+                    dispatch_mode=mode, architecture=2201,
+                )
+                _, _, _, full = _build_runtime_artifacts(spec)
+                _, _, _, reduced = _build_runtime_artifacts(spec, weight_gradients=False)
+
+                def stages(config):
+                    return sorted(
+                        (task.outputs[0].input_position, task.task_index,
+                         task.dependent_event, task.trigger_event)
+                        for task in config.all_tasks[:config.task_num]
+                        if task.task_type != TaskType.TASK_TERMINATE
+                        and task.outputs[0].input_position not in (6, 18)
+                    )
+
+                # Removing W2Grad must leave the ActGrad to SwiGLU event group intact.
+                self.assertEqual(stages(reduced), stages(full))
+
     def test_scratch_bindings_preserve_logical_plan_strides(self) -> None:
         """Retained plans expose logical scratch bounds after physical heap growth."""
         spec = SimpleNamespace(apply_probs_before_fc2=True, ep_size=4, plan_tokens=128, top_k=2)
