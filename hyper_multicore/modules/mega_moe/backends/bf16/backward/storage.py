@@ -26,11 +26,10 @@ _SWIGLU_GRAD = 10
 _INPUT_GRAD = 12
 
 
-def _worker_read_order(outputs, task_indices, task_types, num_experts, num_cores, weight_gradients):
-    """Verify that each worker completes every dY reader before dX for its expert."""
+def _worker_read_order(outputs, task_indices, task_types, num_experts, num_cores):
+    """Each worker must run exactly one W2, activation and input gradient per expert, in order."""
     positions = []
-    readers = (_WEIGHT2_GRAD, _ACTIVATION_GRAD) if weight_gradients else (_ACTIVATION_GRAD,)
-    for output in (*readers, _INPUT_GRAD):
+    for output in (_WEIGHT2_GRAD, _ACTIVATION_GRAD, _INPUT_GRAD):
         index = np.flatnonzero(outputs == output)
         if len(index) != num_experts * num_cores or np.any(task_types[index] != TaskType.TASK_GROUPED_MATMUL):
             return False
@@ -44,7 +43,8 @@ def _worker_read_order(outputs, task_indices, task_types, num_experts, num_cores
         if np.any(by_slot < 0):
             return False
         positions.append(by_slot)
-    return all(np.all(left < right) for left, right in zip(positions, positions[1:]))
+    w2, activation, dx = positions[0], positions[1], positions[2]
+    return bool(np.all(w2 < activation) and np.all(activation < dx))
 
 
 def _joined_events(tasks, experts, task_ids, producers, thresholds, num_experts):
@@ -63,9 +63,7 @@ def _joined_events(tasks, experts, task_ids, producers, thresholds, num_experts)
     return events
 
 
-def can_reuse_backward_dispatch(
-    cfg: RuntimeConfigC, num_experts: int, num_cores: int, *, weight_gradients: bool = True,
-) -> bool:
+def can_reuse_backward_dispatch(cfg: RuntimeConfigC, num_experts: int, num_cores: int) -> bool:
     """Validate the physical reader order and event joins before aliasing dY storage as dX."""
     if cfg.task_index_num[2] or num_experts <= 0 or num_cores <= 0:
         return False
@@ -86,7 +84,7 @@ def can_reuse_backward_dispatch(
 
     indices = tasks["task_index"]
     cube_out = out[cube]
-    if not _worker_read_order(cube_out, indices[cube], kinds[cube], num_experts, num_cores, weight_gradients):
+    if not _worker_read_order(cube_out, indices[cube], kinds[cube], num_experts, num_cores):
         return False
     acts = cube[cube_out == _ACTIVATION_GRAD]
     gates = cube[cube_out == _INPUT_GRAD]

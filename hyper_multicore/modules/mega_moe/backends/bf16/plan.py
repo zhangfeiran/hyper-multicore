@@ -445,8 +445,8 @@ def build_mega_moe_plan(
         },
         weight_grad_dtype=weight_grad_dtype,
         weight_gradients=weight_gradients,
-        reuse_backward_dispatch=can_reuse_backward_dispatch(
-            backward_config, spec.local_experts, spec.num_cube_cores, weight_gradients=weight_gradients,
+        reuse_backward_dispatch=weight_gradients and can_reuse_backward_dispatch(
+            backward_config, spec.local_experts, spec.num_cube_cores,
         ),
         forward_graph=forward_graph,
         fwd_diagnostics=fwd_diagnostics,
