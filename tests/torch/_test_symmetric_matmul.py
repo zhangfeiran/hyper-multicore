@@ -185,12 +185,18 @@ def check_muon_update_stream_lifetime():
 
     producer, consumer = torch.npu.Stream(), torch.npu.Stream()
     checks = []
-    for transpose, owned in ((False, False), (True, False), (False, True)):
+    for transpose, owned, expert_rows in (
+        (False, False, False), (True, False, False), (False, True, False), (False, True, True),
+    ):
         source = consumer if owned else producer
+        storage_shape = (12, 256, 512) if expert_rows else (512, 512)
         with torch.npu.stream(source):
-            update = torch.randn((512, 512), dtype=torch.bfloat16, device="npu")
+            update = torch.randn(storage_shape, dtype=torch.bfloat16, device="npu")
             if transpose:
                 update = update.mT
+            if expert_rows:
+                # Exercise repeated vector buffer reuse across padded expert rows.
+                update = update.narrow(1, 128, 128)
             snapshot = update.clone()
             ready = torch.npu.Event()
             ready.record(source)
@@ -199,11 +205,12 @@ def check_muon_update_stream_lifetime():
             weight = torch.ones(update.shape, device="npu")
             expected = weight.clone().mul_(.999)
             torch._foreach_add_([expected], [snapshot * 12.8], alpha=-.003)
-            apply_muon_update_(weight, update, 12.8, .999, -.003, update_on_current_stream=owned)
+            apply_muon_update_(weight, update, 12.8, .999, -.003, update_on_current_stream=owned,
+                               allow_strided_update=expert_rows)
             checks.append((weight, expected, snapshot))
         del update
         with torch.npu.stream(source):
-            torch.empty((512, 512), dtype=torch.bfloat16, device="npu").fill_(0)
+            torch.empty(storage_shape, dtype=torch.bfloat16, device="npu").fill_(0)
     torch.npu.empty_cache()
     torch.npu.synchronize()
     for value, expected, _ in checks:
