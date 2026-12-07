@@ -15,7 +15,6 @@ from ..hot_replica.bounded_placement import _placement_metadata
 from ..hot_replica.placement import _LoweredPlacement, remap_expert_ids
 from ..hot_replica.checkpoint import is_checkpointing
 from ..hot_replica.planner import HotReplicaPlanner
-from ..hot_replica.render import render_plan
 from ..hot_replica.shmem_transfer import ReplicaExecutionMode
 from .backends.bf16.autograd import execute_mega_moe_with_permutation
 from .invocation import prepare_expert_invocation
@@ -23,24 +22,24 @@ from .module import MegaMoeExperts
 from .route import _upload_route_tensor
 
 
-def _joint_host_route(wire, trainable_counts, plan, rank):
+def _joint_host_route(wire, plan, rank):
     """Merge GEN quotas with home-only AR in the order of the joint logical IDs."""
-    ranks, home = plan.config.ep_size, plan.config.home_experts
-    borrowed = plan.compact_borrowed_width
-    sorted_ids, trainable, owners = render_plan(plan, rank, borrowed)
+    config = plan.config
+    ranks, home = config.ep_size, config.home_experts
+    width = home + plan.compact_borrowed_width
+    trainable = np.frombuffer(plan.dispatch_counts_bytes, dtype=np.int32).reshape(ranks, ranks, config.slots_per_rank)
+    trainable = trainable[:, :, :width]
     ar_counts = wire.reshape(ranks, ranks, 2 * home)[:, :, home:]
-    trainable = trainable.reshape(ranks, ranks, home + borrowed)
-    joint_width = 2 * home + borrowed
     counts = np.concatenate((trainable[:, :, :home], ar_counts, trainable[:, :, home:]), axis=-1)
     counts = counts.reshape(ranks, -1)
-
-    destinations, slots = np.divmod(sorted_ids, home + borrowed)
-    gen = destinations * joint_width + slots + (slots >= home) * home
-    boundaries = np.cumsum(trainable_counts[rank].reshape(ranks, home).sum(axis=1))
-    ar_ids = np.arange(ranks, dtype=np.int32)[:, None] * joint_width + home + np.arange(home, dtype=np.int32)
-    ar = [np.repeat(ar_ids[i], ar_counts[rank, i]) for i in range(ranks)]
-    sorted_joint = np.concatenate([rows for pair in zip(np.split(gen, boundaries[:-1]), ar, strict=True)
-                                   for rows in pair]).astype(np.int32, copy=False)
+    gen_logical = np.asarray(plan.slot_to_logical, dtype=np.int32)[:, :width]
+    gen_logical = gen_logical + (gen_logical // home) * home
+    ar_logical = np.arange(ranks, dtype=np.int32)[:, None] * (2 * home) + home + np.arange(home, dtype=np.int32)
+    logical = np.concatenate((gen_logical[:, :home], ar_logical, gen_logical[:, home:]), axis=-1)
+    # Stable ties preserve the physical destination order of each GEN expert's cuts.
+    slots = np.argsort(logical.reshape(-1), kind="stable").astype(np.int32, copy=False)
+    sorted_joint = np.repeat(slots, counts[rank, slots])
+    owners = tuple(row[home:width] for row in plan.slot_to_logical)
     return sorted_joint, counts, trainable.reshape(ranks, -1), owners
 
 
@@ -150,7 +149,7 @@ class FrozenBankJoint(MegaMoeExperts):
                                    cross_node_cost=bounded.cross_node_cost, limit=limit)
         if plan is None:
             return None
-        sorted_ids, joint_counts, gen_counts, owners = _joint_host_route(wire, counts, plan, rank)
+        sorted_ids, joint_counts, gen_counts, owners = _joint_host_route(wire, plan, rank)
         device = hidden.device
         raw_ids = _upload_route_tensor(torch.from_numpy(sorted_ids), device)
         virtual_ids = remap_expert_ids(hidden, ids, raw_ids, inverse)
