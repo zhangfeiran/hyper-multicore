@@ -354,12 +354,16 @@ def test_frozen_expert_input_gradients():
 
                 tape = ReplayCheckpoint(lambda: 1)
                 leaves = (x, prob, q, k, v)
+                label = f"rank{rank}-{replica}-{empty}-{before_fc2}-{enabled}-{mixed}"
+                dist.barrier()
+                print(f"Start {label}", flush=True)
                 with (patch.dict(os.environ, {"HP_MEGA_MOE_FROZEN_EXPERT_DX_ONLY": str(int(enabled))}),
                       patch.object(autograd, "_launch_backward_kernel", side_effect=recorded),
                       profiler.mega_kernel_profile() as capture):
                     out = checkpoint(experts, x, prob, w1, w2, use_reentrant=False, context_fn=tape.contexts)
                     grads = torch.autograd.grad(out, (*leaves, w1) if mixed else leaves, upstream[:tokens])
-                label = f"rank{rank}-{replica}-{empty}-{before_fc2}-{enabled}-{mixed}"
+                print(f"Complete {label}", flush=True)
+                dist.barrier()
                 trace = capture.export_chrome_trace(output_dir / f"{label}.json")
                 events = trace["traceEvents"]
                 backward = [event["name"] for event in events
