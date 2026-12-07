@@ -113,6 +113,7 @@ tiling 参数，分配器可以按该 stream 的访问顺序复用缓冲区。�
 `hyper_multicore.experimental.muon_nesterov_step(grad, state, first, second)` 读取独立存储的
 FP32 梯度和动量，原位保存 `second * state + grad`，返回
 `BF16(first * (grad + first * old_state) + grad)`。可通过 `out` 传入同形状、同设备且独立存储的连续 BF16 张量。
+传入有限的 `grad_scale` 时，两条公式中的梯度均使用乘过该系数的 FP32 值。原梯度保持不变。
 随后可调用
 `hyper_multicore.experimental.apply_muon_update_(param, update, scale, decay, alpha)`。
 该函数将乘过 `scale` 的更新舍入 BF16，再用 `alpha` 加到乘过 `decay` 的 FP32 参数上。

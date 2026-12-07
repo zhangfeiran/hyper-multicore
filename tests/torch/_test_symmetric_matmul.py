@@ -155,6 +155,7 @@ def test_mega_muon_matrices() -> None:
     torch.npu.set_device(0)
     if torch.npu.get_device_name().lower() == "ascend910_9382":
         check_muon_update_stream_lifetime()
+        check_muon_nesterov_grad_scale()
 
     streams = [torch.npu.Stream(), torch.npu.Stream()]
     pending = []
@@ -177,6 +178,26 @@ def test_mega_muon_matrices() -> None:
         for x, saved, actual, reference in zip(inputs, original, outputs, expected, strict=True):
             torch.testing.assert_close(x, saved, atol=0, rtol=0)
             torch.testing.assert_close(actual, reference, atol=0, rtol=0)
+
+
+def check_muon_nesterov_grad_scale():
+    """Compare fused scaling with a separate FP32 pass on the same vector kernel."""
+    from hyper_multicore.experimental import muon_nesterov_step
+
+    for size, use_output in ((16, False), (3 * 4096 + 16, True)):
+        grad = torch.randn(size, device="npu")
+        original = grad.clone()
+        state = torch.randn_like(grad)
+        expected_state = state.clone()
+        grad_scale = 0.137
+        expected = muon_nesterov_step(grad * grad_scale, expected_state, .92, .83)
+        out = torch.empty_like(grad, dtype=torch.bfloat16) if use_output else None
+        actual = muon_nesterov_step(grad, state, .92, .83, out=out, grad_scale=grad_scale)
+        if out is not None:
+            assert actual is out
+        torch.testing.assert_close(state, expected_state, atol=0, rtol=0)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        torch.testing.assert_close(grad, original, atol=0, rtol=0)
 
 
 def check_muon_update_stream_lifetime():
