@@ -115,3 +115,22 @@ install(CODE [[
     file(RPATH_REMOVE
         FILE "${CMAKE_INSTALL_PREFIX}/libhyper_multicore_torch.so")
 ]])
+
+# The saved-tensor hook ABI is private to this Torch patch release.
+if(TORCH_OP_PLUGIN_VERSION STREQUAL "V2R7")
+    file(STRINGS "${TORCH_INCLUDE_ROOT}/torch/csrc/api/include/torch/version.h"
+        TORCH_271_PATCH REGEX "^#define TORCH_VERSION_PATCH 1$")
+    if(TORCH_271_PATCH)
+        add_library(_checkpoint_pack_271 MODULE csrc/checkpoint_pack_271.cpp)
+        set_target_properties(_checkpoint_pack_271 PROPERTIES PREFIX "")
+        hp_apply_torch_cxx_standard(_checkpoint_pack_271 "${TORCH_CXX_STANDARD}")
+        target_compile_definitions(_checkpoint_pack_271 PRIVATE _GLIBCXX_USE_CXX11_ABI=${TORCH_CXX11_ABI})
+        target_include_directories(_checkpoint_pack_271 PRIVATE "${TORCH_INCLUDE_ROOT}")
+        target_link_libraries(_checkpoint_pack_271 PRIVATE Python3::Module
+            "${TORCH_PACKAGE_ROOT}/lib/libtorch_python.so"
+            "${TORCH_PACKAGE_ROOT}/lib/libtorch_cpu.so"
+            "${TORCH_PACKAGE_ROOT}/lib/libc10.so")
+        hp_enable_elf_hardening(_checkpoint_pack_271)
+        install(TARGETS _checkpoint_pack_271 DESTINATION .)
+    endif()
+endif()

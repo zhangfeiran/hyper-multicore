@@ -28,6 +28,7 @@ import torch.distributed as dist
 
 from hyper_multicore._device import device_ub_bytes
 from hyper_multicore._loader import load_torch_npu
+from hyper_multicore.diagnostics.api import is_tensor_dump_active
 from hyper_multicore.torch import ops as multicore_ops
 
 from .heap_manager import _HeapCapacityError
@@ -62,6 +63,7 @@ class PreparedTopKRoute:
     weight_binding: Any = field(default=None, repr=False, compare=False)
     checkpoint_record: Any = field(default=None, repr=False, compare=False)
     tensor_dump: bool = False
+    workspace_claimed: bool = False
 
 
 _record_metadata_stream = RouteMetadata.record_stream
@@ -267,6 +269,16 @@ def _permute_and_count(hidden: torch.Tensor, ids: torch.Tensor, spec: MegaMoeSpe
         active_expert_range=[0, spec.num_experts], row_idx_type=0,
     )
     return (rows, inverse.reshape(-1).int().contiguous()), counts.int().contiguous()
+
+
+def _count_and_inverse(hidden: torch.Tensor, ids: torch.Tensor, spec: MegaMoeSpec):
+    """Produce the inverse map and histogram without materializing full-width routed rows."""
+    _, inverse, counts, _ = load_torch_npu().npu_moe_init_routing_v2(
+        hidden.new_empty((hidden.shape[0], 1)), ids.int(), active_num=ids.numel(),
+        expert_num=spec.num_experts, expert_tokens_num_type=1, expert_tokens_num_flag=True,
+        quant_mode=-1, active_expert_range=[0, spec.num_experts], row_idx_type=0,
+    )
+    return inverse.reshape(-1).int().contiguous(), counts.int().contiguous()
 
 
 def _can_fuse_count(hidden: torch.Tensor, spec: MegaMoeSpec, supplied_counts) -> bool:
@@ -848,11 +860,30 @@ def _publish_staged_pull(
     return output, permuted[1]
 
 
+def _can_push_in_place(hidden: torch.Tensor, spec: MegaMoeSpec, workspace: MegaMoeWorkspace | None) -> bool:
+    """Use the leased SHMEM routed_buffer directly for Push dispatch when rows are cache-line aligned."""
+    return (
+        workspace is not None
+        and spec.dispatch_mode == "push"
+        and getattr(spec, "auto_tokens", False)
+        and getattr(spec, "precision", "bf16") == "bf16"
+        and hidden.device.type == "npu"
+        and spec.hidden_size * hidden.element_size() % 64 == 0
+        and not is_tensor_dump_active()
+    )
+
+
 def _materialize_route_permutation(hidden, ids, spec, workspace, permuted=None):
     """Prepare the selected route in the storage its dispatch will consume."""
     if spec.dispatch_mode == "pull":
         return (_permute_dynamic_pull(hidden, ids, spec, workspace) if permuted is None else
                 _publish_staged_pull(permuted, hidden, spec, workspace))
+    if (permuted is None and workspace is not None and getattr(workspace, "in_use", False)
+            and getattr(workspace, "routed_buffer", None) is not None):
+        tokens = hidden.shape[0]
+        output = workspace.routed_buffer[:tokens * spec.top_k]
+        return (_permute_topk_input_out(hidden, ids, output) if tokens
+                else (output, ids.reshape(-1)))
     return _permute_topk_input(hidden, ids) if permuted is None else permuted
 
 
@@ -978,20 +1009,26 @@ def _prepare_dynamic_route(
     route_stream = (torch.npu.current_stream(hidden_states.device)
                     if workspace is not None and hidden_states.device.type == "npu" else None)
     permuted = None
+    inverse = None
+    push_in_place = _can_push_in_place(hidden_states, spec, workspace)
     if within_limit and _can_fuse_count(hidden_states, spec, supplied_counts):
-        permuted, supplied_counts = _permute_and_count(hidden_states, topk_ids, spec)
+        if select_placement is not None:
+            inverse, supplied_counts = _count_and_inverse(hidden_states, topk_ids, spec)
+        elif not push_in_place:
+            permuted, supplied_counts = _permute_and_count(hidden_states, topk_ids, spec)
     counts, payload, invalid = _dynamic_route_payload(
         hidden_states, flat_ids, spec, supplied_counts, autograd_mask, workspace, stream=route_stream)
     if workspace is not None and spec.dispatch_mode != "pull":
         workspace.wait_for_reuse(stream=route_stream)
     gathered, work = _start_dynamic_gather(payload, spec)
     # Ordinary storage remains valid if count agreement triggers a SHMEM restart.
-    if permuted is None:
+    if permuted is None and select_placement is None and not push_in_place:
         permuted = _stage_dynamic_permutation(hidden_states, topk_ids, spec, invalid, workspace)
     if select_placement is not None:
         return _prepare_placed_route(hidden_states, topk_ids, spec, workspace, permuted,
                                      counts, gathered, work, route_stream, prepare_workspace,
-                                     select_placement, autograd_mask, reuse_placement_geometry)
+                                     select_placement, autograd_mask, reuse_placement_geometry,
+                                     inverse=inverse)
     permuted, summary, host_rows, metadata, work = _resolve_dynamic_permutation(
         hidden_states, topk_ids, spec, workspace, permuted, invalid, route_stream,
         prepare_workspace, gathered, work)
@@ -1002,11 +1039,12 @@ def _prepare_dynamic_route(
 
 def _prepare_placed_route(hidden, ids, spec, workspace, permuted, counts, gathered,
                           work, stream, prepare_workspace, select_placement, autograd_mask=0,
-                          reuse_placement_geometry=False, snapshot=None):
+                          reuse_placement_geometry=False, snapshot=None, inverse=None):
     """Select a per-call route between count validation and capacity commitment."""
     if work is not None:
         work.wait()
-    inverse = None if permuted is None else permuted[1]
+    if inverse is None and permuted is not None:
+        inverse = permuted[1]
     if reuse_placement_geometry:
         from ..hot_replica.bounded_placement import read_placement_wire  # pylint: disable=import-outside-toplevel
 
@@ -1039,6 +1077,8 @@ def _prepare_placed_route(hidden, ids, spec, workspace, permuted, counts, gather
         return _finalize_dynamic_route(
             permuted, counts, summary, host_rows, metadata, None, gathered, spec,
             workspace, hidden.device, hidden.shape[0])
+    permuted = None
+    inverse = None
     binding = selected
     placement = binding.placement
     table = placement.counts_by_source

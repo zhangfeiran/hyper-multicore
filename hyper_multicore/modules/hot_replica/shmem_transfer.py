@@ -271,6 +271,11 @@ class SharedExpertPool:
     def _generic_banks(self):
         """Expose the original 2L geometry to the two-stage transfer kernels."""
         extent = 2 * self.local_experts
+        if self.bank_experts < extent:
+            raise RuntimeError(
+                f"Staged HotReplica transfer requires a {extent}-slot bank, got {self.bank_experts} slots "
+                "(omit replica_slots_per_rank when using staged transfers or tensor dump)"
+            )
         if self.bank_experts == extent:
             return self.leased_banks
         return tuple(bank[:extent] for bank in self.leased_banks)

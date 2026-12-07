@@ -373,3 +373,49 @@ def test_fused_checkpoint_restores_locally_only_after_the_binding_is_selected():
     pool.restore_snapshot.assert_called_once_with(binding.snapshot, 0)
     assert binding.weight_epoch == 1 and binding.gradient_epoch == 2
     assert pool.statistics["fused_snapshot_restores"] == 1
+
+
+def test_compact_slot_budget_shrinks_fused_bank_and_caps_push_receive_preferred():
+    """Explicit narrow replica_slots_per_rank allocates only 3*S fused bank slots and caps preferred receive."""
+    spec = _a3_push_spec(8, "EOI", 4096, 1408, batch_experts=False, num_experts=64, ep_size=8, top_k=8,
+                         num_cube_cores=20, initial_capacity_factor=1.25, partial_weight_grad_dtype=None)
+    planner = mega_moe_adapter.HotReplicaPlanner
+    options = {
+        "planner_key": (planner.__module__, planner.__qualname__),
+        "replica_slots_per_rank": 1,
+        "receive_capacity_percent": 120,
+    }
+    parent = SimpleNamespace(spec=spec, workspace=object(), heap_manager=object())
+    owner = mega_moe_adapter.PlacementResources(parent, options, shared=True, bf16_partials=True)
+    assert owner.bank_extent == 3
+    assert supports_pipeline(spec, 1, bank_experts=owner.bank_extent)
+    placement = SimpleNamespace(
+        borrowed_capacity=1, receive_capacity=58983, counts_by_source=torch.empty((8, 72)),
+        copies_by_rank=((8,), (-1,), (-1,), (-1,), (-1,), (-1,), (-1,), (-1,)),
+    )
+    hidden = torch.empty(0, dtype=torch.bfloat16)
+    with patch.object(mega_moe_adapter, "_get_mega_bank") as get_bank:
+        get_bank.return_value = SimpleNamespace(
+            pipeline=SimpleNamespace(plan=Mock(return_value=(1, (), ()))), blocks=20,
+        )
+        binding = owner.bind(hidden, placement, tokens=6144)
+    assert binding.mode is ReplicaExecutionMode.FP32_BAND
+    assert get_bank.call_args.kwargs["preferred_receive"] == 59008
+
+    # Compact bank exposes guest views cleanly in fused begin() and rejects staged 2L transfers.
+    compact_bank = (torch.empty((3, 2816, 4096), device="meta"), torch.empty((3, 4096, 1408), device="meta"))
+    pool = SharedExpertPool.__new__(SharedExpertPool)
+    pool.local_experts, pool.bank_experts = 8, 3
+    pool.ranks, pool.rank, pool.hidden, pool.intermediate, pool.blocks = 8, 0, 4096, 1408, 20
+    pool.expert_weight_layout = "EOI"
+    pool.leased_banks = compact_bank
+    pool.generation = 0
+    pool.statistics = {}
+    pipeline = ReplicaPipeline(pool)
+    pipeline.storage = torch.empty(pipeline.signal_words, dtype=torch.int32)
+    binding_stub = SimpleNamespace(token=object(), edges=(1, (), ()), snapshot=None,
+                                   placement=SimpleNamespace(borrowed_capacity=1))
+    operands = pipeline.begin(compact_bank, binding_stub, backward=False)
+    assert all(w.shape[0] == 1 for w in operands)
+    with pytest.raises(RuntimeError, match="16-slot bank, got 3 slots"):
+        pool._generic_banks()  # pylint: disable=protected-access

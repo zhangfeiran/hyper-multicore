@@ -119,6 +119,11 @@ def _release_mega_bank(parent, owner):
 class PlacementResources:
     """Select BF16 routes and own their lazy expert bank."""
 
+    replica_slots_per_rank: int | None = None
+    bf16_partials: bool = False
+    prefer_bf16_partials: bool = False
+    requires_fused_return: bool = False
+
     def __init__(self, parent: Any, specification: dict[str, Any], shared: bool, *,
                  bf16_partials: bool = False, rank_nodes: tuple[int, ...] = ()) -> None:
         """Attach lazy placement resources to one existing BF16 owner."""
@@ -287,6 +292,11 @@ class PlacementResources:
                 preferred = _resolve_receive_capacity(
                     spec.initial_capacity_factor, source * spec.top_k, spec.ep_size,
                 )
+                if isinstance(self.receive_capacity_percent, int):
+                    limit = receive_limit(
+                        self.receive_capacity_percent, source * spec.top_k * spec.ep_size, spec.ep_size,
+                    )
+                    preferred = min(preferred, _align_capacity(limit))
             try:
                 self.pool = _get_mega_bank(
                     hidden, self.parent, self, tokens=source, received=placement.receive_capacity,
@@ -336,7 +346,14 @@ class PlacementResources:
     def bank_extent(self):
         """Keep the guest partial suffix aligned without overlapping weights."""
         spec = self.parent.spec
-        extent = (3 if self._uses_fp32_partials() else 2) * spec.local_experts
+        full_extent = (3 if self._uses_fp32_partials() else 2) * spec.local_experts
+        if (self.replica_slots_per_rank is not None and supports_bounded_placement(spec)
+                and (not self.prefer_bf16_partials or self.bf16_partials)):
+            budget = replica_slot_budget(spec.local_experts, self.replica_slots_per_rank)
+            factor = 2 if self.prefer_bf16_partials else 3
+            extent = min(full_extent, factor * budget)
+        else:
+            extent = full_extent
         if extent % 2 and self.requires_fused_return and spec.hidden_size * spec.intermediate_size % 2:
             # One BF16 expert record makes the end of both allocations a valid FP32 base.
             extent += 1
