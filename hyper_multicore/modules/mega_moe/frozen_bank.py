@@ -65,7 +65,8 @@ class FrozenBankJoint(MegaMoeExperts):
                                for layout, shapes in self._weight_shapes.items()}
         self._id_maps = {}
 
-    def forward(self, gen, ar, gen_ids, ar_ids, gen_probs, ar_probs, gen_weights, ar_weights, *, gen_executor=None):
+    def forward(self, gen, ar, gen_ids, ar_ids, gen_probs, ar_probs, gen_weights, ar_weights, *,
+                gen_executor=None, overlap_route=None):
         """Consume both FSDP banks while the caller holds both forward lifetimes."""
         if gen.device != ar.device or gen.dtype != ar.dtype or is_tensor_dump_active():
             raise ValueError("Joint BF16 experts require a common device and dtype outside tensor dumps")
@@ -102,8 +103,12 @@ class FrozenBankJoint(MegaMoeExperts):
             weight_error |= bad_gen
             gen_resources = gen_executor._get_execution_resources(gen)
             selector = partial(self._select_gen_replicas, resources, gen_resources, gen_executor._planner)
-        with prepare_expert_invocation(hidden, ids, probs, None, gen_weights, resources,
-                                       weight_error=weight_error, select_placement=selector) as route:
+        pending = prepare_expert_invocation(hidden, ids, probs, None, gen_weights, resources,
+                                            weight_error=weight_error, select_placement=selector,
+                                            scheduled=overlap_route is not None and selector is not None)
+        if overlap_route is not None:
+            overlap_route()
+        with pending as route:
             binding = route.weight_binding
             options = {"frozen_home_experts": self.bank_home, "weight_gradients": route.weight_gradients_required}
             if binding is not None:
