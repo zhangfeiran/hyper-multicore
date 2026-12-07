@@ -224,6 +224,29 @@ class TestProbabilityWeighting(unittest.TestCase):
                                 [bytes(copied.all_tasks[i]) for i in after[:length]],
                             )
 
+    def test_frozen_expert_backward_omits_both_weight_gradient_producers(self) -> None:
+        for mode in ("push", "pull"):
+            for weighted in (False, True):
+                for replica in (False, True):
+                    spec = MegaMoeSpec(
+                        256, 1024, 512, 12, 2, 1.25 if mode == "push" else None,
+                        640 if mode == "push" else 512, 4, None, 0, 24,
+                        dispatch_mode=mode, apply_probs_before_fc2=weighted, architecture=2201,
+                    )
+                    _, _, full, normal = _build_runtime_artifacts(spec, replica_pipeline=replica)
+                    _, _, frozen, reduced = _build_runtime_artifacts(
+                        spec, replica_pipeline=replica, weight_gradients=False,
+                    )
+                    self.assertEqual(
+                        normal.task_num - reduced.task_num,
+                        full.get_op("w1_grad").task_num + full.get_op("w2_grad").task_num,
+                    )
+                    task_ids = reduced.cube_task_indices[:reduced.task_index_num[0]]
+                    outputs = {reduced.all_tasks[i].outputs[0].input_position for i in task_ids}
+                    self.assertEqual(outputs, {8, 12})
+                    self.assertNotIn("w1_grad", {op.name for op in frozen.topological_sort()})
+                    self.assertNotIn("w2_grad", {op.name for op in frozen.topological_sort()})
+
     def test_scratch_bindings_preserve_logical_plan_strides(self) -> None:
         """Retained plans expose logical scratch bounds after physical heap growth."""
         spec = SimpleNamespace(apply_probs_before_fc2=True, ep_size=4, plan_tokens=128, top_k=2)

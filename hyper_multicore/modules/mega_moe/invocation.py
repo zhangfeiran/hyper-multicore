@@ -22,7 +22,7 @@ import torch
 from hyper_multicore.diagnostics.api import is_tensor_dump_active
 from .heap_manager import _HeapCapacityError
 from .route import (
-    _INVALID_WEIGHT_MASK, _TENSOR_DUMP_MASK, PreparedTopKRoute, _can_push_in_place,
+    _EXPERT_WEIGHT_GRAD_MASK, _INVALID_WEIGHT_MASK, _TENSOR_DUMP_MASK, PreparedTopKRoute, _can_push_in_place,
     _materialize_route_permutation, _prepare_placed_route, prepare_topk_route,
 )
 
@@ -129,6 +129,10 @@ def prepare_expert_invocation(
             if not pull and not resources.spec.auto_tokens:
                 with torch.inference_mode(False):
                     resources.ensure_capacity(route.maximum_received_slots)
+            # Both dynamic route entry points validate the same participation
+            # mask across EP before building the per-rank descriptors.
+            if getattr(resources.spec, "dynamic_tokens", False) and not (mask & _EXPERT_WEIGHT_GRAD_MASK):
+                route = replace(route, weight_gradients_required=False)
             recorded = _record_checkpoint_route(route, record, counts, ids, mask)
             if push_in_place and leased_workspace is not None:
                 recorded = replace(recorded, workspace_claimed=True)

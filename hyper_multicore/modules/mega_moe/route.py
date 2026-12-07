@@ -48,6 +48,7 @@ _HOST_ROUTE_CACHE_ENTRIES = 8
 _METADATA_ALIGNMENT = 512
 _PULL_STAGING_MAX_BYTES = 64 * 1024 * 1024
 _HISTC_FP32_LIMIT = 2**24
+_EXPERT_WEIGHT_GRAD_MASK = (1 << 2) | (1 << 3)
 
 
 @dataclass(frozen=True)
@@ -64,6 +65,7 @@ class PreparedTopKRoute:
     checkpoint_record: Any = field(default=None, repr=False, compare=False)
     tensor_dump: bool = False
     workspace_claimed: bool = False
+    weight_gradients_required: bool = True
 
 
 _record_metadata_stream = RouteMetadata.record_stream
