@@ -19,6 +19,15 @@ def _load_mxfp8_native() -> None:
         raise RuntimeError('MXFP8 MegaMoE adapter ABI mismatch; rebuild the local multicore component.')
 
 
+@lru_cache(maxsize=1)
+def require_column_replay() -> None:
+    """Check the quant worker capability before submitting any replay queues."""
+    _load_mxfp8_native()
+    version = getattr(torch.ops.hyper_multicore, "mega_moe_mxfp8_column_replay_version", None)
+    if version is None or version() != 1:
+        raise RuntimeError("MXFP8 column-only activation replay requires the matching native payload")
+
+
 def _byte_aliases(buffers: Sequence[torch.Tensor]) -> list[torch.Tensor]:
     aliases = []
     for tensor in buffers:

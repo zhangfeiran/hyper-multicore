@@ -24,6 +24,7 @@ import torch
 from torch.utils.checkpoint import DefaultDeviceType, checkpoint
 
 from hyper_multicore.diagnostics import MegaKernelDiagnostics
+from hyper_multicore.modules.mega_moe.activation_policy import MegaMoeActivationPolicy
 from hyper_multicore.modules.mega_moe.backends.bf16 import autograd as function_module
 from hyper_multicore.modules.mega_moe.backends.bf16.autograd import _MegaMoeFunction
 from tests.common.mark_utils import arg_mark
@@ -163,6 +164,7 @@ class TestMegaMoeFunction(unittest.TestCase):
         context.has_unpermute = False
         context.needs_input_grad = (False,) * 9
         gradient = torch.ones(1)
+        context.plan.spec.activation_policy = function_module.DEFAULT_ACTIVATION_POLICY
         context.plan.spec.dispatch_mode = "push"
         context.plan.spec.apply_probs_before_fc2 = False
         execution = function_module._BackwardExecution(
@@ -445,6 +447,19 @@ class TestMegaMoeFunction(unittest.TestCase):
             y = function_module.checkpoint_with_single_backward(lambda value: value.square(),
                                                                x, use_reentrant=False)
             self.assertEqual(torch.autograd.grad(y, x)[0].item(), 6.0)
+
+    def test_first_forward_save_skip_preserves_stage_activation_policies(self) -> None:
+        spec = SimpleNamespace(
+            architecture=2201, dispatch_mode="push", apply_probs_before_fc2=False,
+            dispatch_split=128, transport_engine="mte", activation_policy=MegaMoeActivationPolicy(),
+        )
+        tensor = SimpleNamespace(dtype=torch.bfloat16, device=SimpleNamespace(type="npu"))
+        with patch.object(function_module, "is_tensor_dump_active", return_value=False):
+            self.assertTrue(function_module._checkpoint_storage_supported(spec, tensor))
+            for action in ("offload", "recompute"):
+                with self.subTest(action=action):
+                    spec.activation_policy = MegaMoeActivationPolicy(dispatch=action)
+                    self.assertFalse(function_module._checkpoint_storage_supported(spec, tensor))
 
     def test_single_backward_preserves_checkpoint_debug(self) -> None:
         from torch.utils.checkpoint import set_checkpoint_debug_enabled

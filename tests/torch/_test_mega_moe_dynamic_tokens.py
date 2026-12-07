@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
@@ -29,7 +30,8 @@ import torch_npu  # pylint: disable=unused-import
 from torch.nn import functional
 from torch.utils.checkpoint import checkpoint
 
-from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, SwiGLUParameters
+from hyper_multicore import (MegaMoeExperts, MegaMoeNumericsOptions, SwiGLUParameters,
+                             MegaMoeActivationPolicy, mega_moe_checkpoint_contexts)
 from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
 from hyper_multicore.modules.mega_moe import route as route_module
 from hyper_multicore.modules.mega_moe.backends.bf16 import autograd as bf16_autograd
@@ -886,6 +888,109 @@ def test_projection_recompute() -> None:
                                 "batch_experts": bool(scheduler.batch_experts), "gmm1_requested": up,
                                 "gmm2_requested": down, "gmm1_hits": run_up.call_count,
                                 "gmm2_hits": run_down.call_count, "tensors_bitwise": sum(map(len, snapshots))})
+        write_evidence({"status": "passed", "cases": records})
+    finally:
+        dist.destroy_process_group()
+
+
+def _policy_snapshots(layer, weights, inputs, rank, device, checkpoint_output):
+    hidden, ids, probs, dy = (values[rank].to(device) for values in inputs)
+    hidden.requires_grad_()
+    probs.requires_grad_()
+
+    def block(x, p):
+        value = layer(x, ids, p, expert_weights=weights)
+        return value, value.sin()
+
+    if checkpoint_output:
+        value, output = checkpoint(block, hidden, probs, use_reentrant=False,
+                                   context_fn=partial(mega_moe_checkpoint_contexts, output=checkpoint_output))
+    else:
+        value, output = block(hidden, probs)
+    operands = (hidden, probs, *weights)
+    first = torch.autograd.grad(output, operands, dy, retain_graph=True)
+    second = torch.autograd.grad(output, operands, dy)
+    return tuple(t.detach().cpu().contiguous().view(torch.uint8) for t in (value, *first, *second))
+
+
+def test_activation_policy():
+    """Require full byte equality and exact replay launches, including ranks with zero source rows."""
+    torch.set_num_threads(2)
+    rank = int(os.environ["LOCAL_RANK"])
+    torch.npu.set_device(rank)
+    device = torch.device("npu", rank)
+    dist.init_process_group("hccl")
+    start_shmem_lifetime()
+    mode = os.environ["HP_MEGA_MOE_DISPATCH_MODE"]
+    world = dist.get_world_size()
+    weights = tuple(t[rank * 6:(rank + 1) * 6].contiguous().to(device).requires_grad_()
+                    for t in _weights(world * 6))
+    inputs = (_inputs([17] * world, world * 6, 2),
+              _inputs([0] + [129] * (world - 1), world * 6, 2, hot=True))
+    records = []
+    try:
+        for before in (False, True):
+            refs = None
+            cases = [
+                (("keep", "keep", "keep", "keep"), None),
+                (("keep", "recompute", "keep", "keep"), None),
+                (("recompute", "keep", "offload", "keep"), None),
+                (("keep", "offload", "recompute", "keep"), "keep"),
+                (("offload", "recompute", "offload", "keep" if before else "recompute"), "offload"),
+                (("recompute", "recompute", "recompute", "keep" if before else "recompute"), None),
+                (("offload", "offload", "offload", "keep" if before else "offload"), None),
+            ]
+            if not before:
+                cases.extend([
+                    (("keep", "offload", "recompute", "recompute"), None),
+                    (("keep", "keep", "keep", "recompute"), None),
+                    (("keep", "recompute", "keep", "recompute"), None),
+                ])
+            for actions, checkpoint_output in cases:
+                policy = MegaMoeActivationPolicy(*actions)
+                if rank == 0:
+                    print("activation policy", mode, before, actions, checkpoint_output, flush=True)
+                layer = MegaMoeExperts(hidden_size=_HIDDEN, intermediate_size=_INTERMEDIATE,
+                                       num_experts=world * 6, top_k=2, ep_group=dist.group.WORLD,
+                                       activation_policy=policy,
+                                       numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=before),
+                                       tuning_options=MegaMoeTuningOptions(dispatch_mode=mode))
+                try:
+                    copied = []
+                    store = bf16_autograd.store_activation
+
+                    def pack(operand, action):
+                        result = store(operand, action)
+                        if action == "offload":
+                            assert result.device.type == "cpu"
+                            assert not result.numel() or result.is_pinned()
+                            assert result.dtype == operand.dtype and result.shape == operand.shape
+                            copied.append(result.nbytes)
+                        return result
+
+                    with (patch.object(bf16_autograd, "_replay_stage", wraps=bf16_autograd._replay_stage) as launches,
+                          patch.object(bf16_autograd, "store_activation", side_effect=pack)):
+                        snapshots = [_policy_snapshots(layer, weights, batch, rank, device, checkpoint_output)
+                                     for batch in inputs]
+                    stages = [call.args[2] for call in launches.call_args_list]
+                    expected = [name for name, value in vars(policy).items() if value == "recompute"]
+                    if expected[-2:] == ["activation", "gmm2"]:
+                        expected[-2:] = ["activation_gmm2"]
+                    assert stages == expected * (2 * len(inputs)), stages
+                    assert bool(copied) == ("offload" in actions)
+                finally:
+                    layer.close()
+                if refs is None:
+                    refs = snapshots
+                    continue
+                mismatches = [(i, j) for i, (ref, actual) in enumerate(zip(refs, snapshots))
+                              for j, (a, b) in enumerate(zip(ref, actual)) if not torch.equal(a, b)]
+                failures = [None] * world
+                dist.all_gather_object(failures, mismatches)
+                assert not any(failures), (mode, before, actions, failures)
+                records.append({"actions": actions, "before_fc2": before, "stages": stages,
+                                "checkpoint_output": checkpoint_output, "pinned_bytes_copied": sum(copied),
+                                "bitwise_tensors": sum(map(len, snapshots))})
         write_evidence({"status": "passed", "cases": records})
     finally:
         dist.destroy_process_group()
