@@ -1103,14 +1103,14 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
                 grad_input,
                 grad_weight1,
                 grad_weight2,
-                None,
-                None,
-                None,
-                None,
-                None,
+                None,  # route
+                None,  # plan
+                None,  # workspace
+                None,  # permutation
                 grad_topk_weights,
-                None,
-                None,
+                None,  # workspace_claimed
+                None,  # weight_binding
+                None,  # frozen_weights
             )
             return gradients[:len(ctx.needs_input_grad)]
         finally:
