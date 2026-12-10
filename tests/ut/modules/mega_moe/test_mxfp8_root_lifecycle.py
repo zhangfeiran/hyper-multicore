@@ -1,4 +1,7 @@
 """Backward must resolve freshly gathered physical storage on the original root."""
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 import torch
 
@@ -9,6 +12,7 @@ from hyper_multicore.modules.mega_moe.numerics import MegaMoeNumericsOptions
 
 from hyper_multicore.modules.mega_moe.backends.mxfp8.autograd import MXFP8ForwardState, execute_mxfp8_experts
 from hyper_multicore.modules.mega_moe.backends.mxfp8.weights import MXFP8ExpertWeightBinding
+from hyper_multicore.modules.mega_moe.hot_replica import mx_gradient
 
 
 def physical(root, shape):
@@ -57,6 +61,30 @@ def test_missing_backward_storage_reports_required_axis():
     binding.resolve('forward')
     with pytest.raises(ValueError, match='missing required row data/scale'):
         binding.resolve('backward')
+
+
+def test_first_native_gradient_return_records_completion(monkeypatch):
+    """An active MX gradient lease must release after its first return."""
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group: 0)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(mx_gradient.shmem, "host_barrier", Mock())
+    monkeypatch.setattr(mx_gradient.shmem, "debug_state", lambda: {
+        "config": {"data_engine": "mte_udma", "udma_qp_num": 8}})
+    hidden = torch.empty(1, 2, dtype=torch.bfloat16)
+    pool = mx_gradient.MXGradientPool(hidden, None, 1, 4, 1, "k-major", root=None, access=None, guest_slots=1)
+    pool.chunk_elements = 8
+    pool.claim, pool.release = Mock(), Mock()
+    pool.leased_banks = (torch.empty(2, 4, 2, dtype=torch.bfloat16), torch.empty(2, 4, 2, dtype=torch.bfloat16),
+                         torch.empty(pool._bank_shapes()[-1], dtype=torch.bfloat16))
+    placement = SimpleNamespace(borrowed_capacity=1, copies_by_rank=((1,), (0,)), owner_rows=(8, 8))
+    runtime = SimpleNamespace(host=SimpleNamespace(gradient_ready_events=((1, 2), (1, 2))))
+    owners = (torch.empty(1, 4, 2), torch.empty(1, 4, 2))
+
+    with pool.native_return(placement, runtime, owners) as (down, up, metadata):
+        assert down.dtype == up.dtype == torch.float32
+        assert metadata.numel() > 0
+    assert pool.statistics["gradient_returns"] == 1
+    pool.release.assert_called_once()
 
 
 @pytest.mark.parametrize("row_only", [True, False])

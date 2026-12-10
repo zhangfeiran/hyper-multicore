@@ -86,6 +86,7 @@ class MXGradientPool(SharedExpertPool):
         super().__init__(hidden, group, local_experts, intermediate_size, blocks, layout, root=root, access=access)
         self.guest_slots = guest_slots
         self.prefetch = None
+        self.statistics['gradient_returns'] = 0
 
     def _allocate(self):
         super()._allocate()
