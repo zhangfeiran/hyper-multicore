@@ -51,6 +51,17 @@ def test_nonreentrant_checkpoint_replay(monkeypatch, tmp_path):
 
 
 @arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="essential")
+def test_frozen_expert_input_gradients(monkeypatch, tmp_path):
+    """Compare full and input-only BF16 backward on two A3 devices."""
+    prepare_multicore_test_environment()
+    monkeypatch.setenv("HOT_REPLICA_TEST_RESULTS", str(tmp_path))
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_BOOTSTRAP_ENDPOINT", f"tcp://127.0.0.1:{allocate_port()}")
+    with without_inherited_rank_environment():
+        run_multicore_case(str(Path(__file__).with_name("_test_hot_replica.py")),
+                           "test_frozen_expert_input_gradients", num_proc=2, timeout=600)
+
+
+@arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="essential")
 def test_wide_placement_and_hard_receive_limit(monkeypatch, tmp_path):
     """Exercise both transports with the same explicit limits and a wide fused placement."""
     _run(monkeypatch, tmp_path, "test_wide_placement_and_hard_receive_limit", timeout=360)

@@ -292,7 +292,7 @@ def _allocate_forward_intermediates(
     capacity: int,
     routed_tokens: Any,
     dispatch: Any,
-    *, original_input: torch.Tensor | None = None, skip_first_save: bool = False,
+    *, skip_first_save: bool = False,
 ) -> _ForwardIntermediates:
     """Allocate outputs whose received rows are overwritten before use."""
     # GMM and SwiGLU cover the received prefix; an empty rank reads no rows.
@@ -326,9 +326,12 @@ def _allocate_backward_intermediates(
     group_list: torch.Tensor | None = None,
     all_experts_active: bool = False,
     reusable_swiglu_grad: Any | None = None,
+    weight_gradients: bool = True,
 ) -> _BackwardIntermediates:
     """Allocate overwritten activations and zero-safe expert gradients."""
-    if group_list is None:
+    if not weight_gradients:
+        grad_weight1 = grad_weight2 = None
+    elif group_list is None:
         # Without count metadata, cold rows cannot be identified; initialize every expert.
         grad_weight1 = torch.zeros_like(weight1, dtype=weight_grad_dtype)
         grad_weight2 = torch.zeros_like(weight2, dtype=weight_grad_dtype)
@@ -421,6 +424,7 @@ def _prepare_backward_execution(
     grad_x = _workspace_tensor(workspace.routed_buffer, "routed_buffer")
     weights = (saved.weight1, saved.weight2) if owner_weights is None else owner_weights
     groups = saved.group_list if owner_weights is None else saved.group_list[:weights[0].shape[0]]
+    weight_gradients = getattr(plan, "weight_gradients", True)
     return _BackwardExecution(
         dispatch=dispatch,
         grad_x=grad_x,
@@ -439,8 +443,9 @@ def _prepare_backward_execution(
             weight_grad_dtype=(plan.weight_grad_dtype if owner_weights is None
                                else weights[0].dtype),
             group_list=groups,
-            all_experts_active=bool(saved.all_experts_active.item()),
+            all_experts_active=weight_gradients and bool(saved.all_experts_active.item()),
             reusable_swiglu_grad=reusable_swiglu_grad,
+            weight_gradients=weight_gradients,
         ),
     )
 
@@ -472,7 +477,7 @@ def _save_forward_state(
     metadata: RouteMetadata,
     permutation_inputs: tuple[Any, ...],
     topk_weights: torch.Tensor | None,
-    *, skip_first_save: bool = False,
+    *, original_input: torch.Tensor | None = None, skip_first_save: bool = False,
 ) -> Any:
     """Restore the owned output and save its backward state in the existing call."""
     spec = plan.spec
@@ -788,6 +793,12 @@ def _launch_backward_kernel(
     """Launch the internal backward ABI with prepared buffers and metadata."""
     spec = plan.spec
     gradients = execution.intermediates
+    grad_weight2, grad_weight1 = gradients.grad_weight2, gradients.grad_weight1
+    if not getattr(plan, "weight_gradients", True):
+        # Required ports of the existing operator stay bound. No task in the
+        # frozen-weight graph reads or writes either of these tensors.
+        grad_weight2 = grad_output.new_empty((1, 1, 1))
+        grad_weight1 = grad_output.new_empty((1, 1, 1))
     kernel_parameters = (
         execution.dispatch,
         saved.dispatch_target_off,
@@ -795,7 +806,7 @@ def _launch_backward_kernel(
         saved.dispatch_src_off,
         saved.dispatch_size,
         saved.activation,
-        gradients.grad_weight2,
+        grad_weight2,
         saved.weight2,
         gradients.act_grad,
         saved.up_proj,
@@ -807,7 +818,7 @@ def _launch_backward_kernel(
         saved.combine_src_off,
         saved.combine_size,
         saved.dispatch,
-        gradients.grad_weight1,
+        grad_weight1,
         saved.group_list,
     )
     skip_dump = weight_binding is not None and is_tensor_dump_active()
@@ -1067,9 +1078,9 @@ def _backward_with_state(ctx, grad_output, saved, permutation_inputs):
                     saved_probabilities.shape, dtype=ctx.topk_dtype))
         # Release ordinary scratch before allocating the owned token gradient;
         # SHMEM remains leased until the current-stream work is recorded.
-        if binding is not None:
+        if binding is not None and plan.weight_gradients:
             binding.record_gradient_return()
-        if os.environ.get("HP_MEGA_MOE_CAPTURE_DW") == "1":
+        if plan.weight_gradients and os.environ.get("HP_MEGA_MOE_CAPTURE_DW") == "1":
             global _CAPTURED_WEIGHT_GRADS  # pylint: disable=global-statement
             _CAPTURED_WEIGHT_GRADS = (grad_weight1.detach().clone(),
                                       grad_weight2.detach().clone())

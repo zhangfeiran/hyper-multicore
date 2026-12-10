@@ -13,6 +13,8 @@
 # limitations under the License.
 # ============================================================================
 """BF16 autograd launch and restoration over the common invocation lifecycle."""
+import os
+import os
 from typing import Any, TYPE_CHECKING
 import torch
 from hyper_multicore.diagnostics.api import is_tensor_dump_active
@@ -38,7 +40,14 @@ def forward(
     claimed = pull or getattr(route, "workspace_claimed", False)
     before_fc2 = resources.spec.apply_probs_before_fc2
     binding = route.weight_binding
-    plan_options = {} if binding is None else _replica_plan_options(binding, resources.spec.num_experts)
+    weight_gradients = (
+        route.weight_gradients_required or resources.spec.architecture != 2201
+        or os.environ.get("HP_MEGA_MOE_FROZEN_EXPERT_DX_ONLY", "1") != "1"
+    )
+    plan_options = {} if binding is None else _replica_plan_options(
+        binding, resources.spec.num_experts, weight_gradients=weight_gradients)
+    if not weight_gradients:
+        plan_options["weight_gradients"] = False
     plan = resources.plan_for_tokens(route.metadata.plan_tokens, hidden_flat.device, **plan_options)
     options = {} if binding is None else {"weight_binding": binding}
     record = route.checkpoint_record
@@ -78,14 +87,14 @@ def forward(
     return output.reshape_as(hidden_states)
 
 
-def _replica_plan_options(binding, num_experts):
+def _replica_plan_options(binding, num_experts, *, weight_gradients=True):
     """Match the plan to the execution slots and gradient return workers."""
     options = {}
     route_experts = binding.placement.counts_by_source.shape[1]
     if route_experts != num_experts:
         options["route_experts"] = route_experts
     if binding.fused:
-        options.update(replica_pipeline=True, reserve_merge_workers=binding.owns_returns)
+        options.update(replica_pipeline=True, reserve_merge_workers=weight_gradients and binding.owns_returns)
     return options
 
 

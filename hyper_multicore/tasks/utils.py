@@ -89,19 +89,26 @@ def advance_tsv_vector_only(tsv, task_num: int) -> None:
 
 # ── Post-fill utilities ───────────────────────────────────────────────────────
 
-def add_terminate(cfg: RuntimeConfigC, tsv, trigger_count: int) -> None:
+def add_terminate(
+    cfg: RuntimeConfigC, tsv, trigger_count: int, *, join_all_producers: bool = False,
+) -> None:
     """
     Append a terminate task to cfg.
 
     trigger_count:
       forward:  combine_op.task_num // tsv.ep * tsv.ep
       backward: w2_grad_op.task_num + w1_grad_op.task_num + combine_op.task_num // tsv.ep * tsv.ep
+
+    join_all_producers selects the graph-wide counter when the last local
+    event belongs to a single expert.
     """
     cfg.all_event_num_triggers[tsv.all_event_num] = trigger_count
     task = TaskDescC()
     task.task_type       = TaskType.TASK_TERMINATE
-    task.dependent_event = tsv.pre_pre_event_num + 1
-    task.trigger_event   = tsv.pre_event_num + 1
+    # Some graphs end in Combine. Their last local producer events belong to
+    # an expert, whereas the graph-level counter joins every returned tile.
+    task.dependent_event = tsv.all_event_num if join_all_producers else tsv.pre_pre_event_num + 1
+    task.trigger_event = tsv.all_event_num + 1 if join_all_producers else tsv.pre_event_num + 1
     cfg.all_event_num_triggers[task.trigger_event] = 1
 
     cfg.all_tasks[tsv.pre_task_num]                 = task

@@ -23,7 +23,7 @@ from hyper_multicore.diagnostics.api import is_tensor_dump_active
 from .heap_manager import _HeapCapacityError
 from .hot_replica.checkpoint import agree_replay, route_record
 from .route import (
-    _CHECKPOINT_MASK, _INVALID_WEIGHT_MASK, _TENSOR_DUMP_MASK, PreparedTopKRoute,
+    _CHECKPOINT_MASK, _EXPERT_WEIGHT_GRAD_MASK, _INVALID_WEIGHT_MASK, _TENSOR_DUMP_MASK, PreparedTopKRoute,
     _can_push_in_place, _materialize_route_permutation, prepare_topk_route,
 )
 
@@ -114,8 +114,10 @@ def prepare_expert_invocation(
         if not pull and not resources.spec.auto_tokens:
             with torch.inference_mode(False):
                 resources.ensure_capacity(route.maximum_received_slots)
-        yield _record_checkpoint_route(replace(route, workspace_claimed=leased_workspace is not None),
-                                       record, counts, ids, mask)
+        route = replace(route, workspace_claimed=leased_workspace is not None)
+        if resources.spec.dynamic_tokens and not mask & _EXPERT_WEIGHT_GRAD_MASK:
+            route = replace(route, weight_gradients_required=False)
+        yield _record_checkpoint_route(route, record, counts, ids, mask)
     finally:
         if leased_workspace is not None:
             leased_workspace.release()

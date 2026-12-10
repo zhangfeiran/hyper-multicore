@@ -272,6 +272,110 @@ def test_nonreentrant_checkpoint_replay():
         _receipt(rank, route_replays=2)
 
 
+def test_frozen_expert_input_gradients():
+    """Compare the live BF16 graph, including router and upstream attention gradients."""
+    from unittest.mock import patch
+
+    from hyper_multicore.modules.mega_moe.backends.bf16 import autograd
+
+    rank = int(os.environ["LOCAL_RANK"])
+    torch.npu.set_device(rank)
+    dist.init_process_group("hccl")
+    device = torch.device("npu", rank)
+    output_dir = Path(os.environ["HOT_REPLICA_TEST_RESULTS"])
+    torch.manual_seed(831 + rank)
+    length, heads, width, intermediate, home = 256, 8, 64, 256, 2
+    hidden = heads * width
+    attention = tuple(
+        torch.randn(1, heads, length, width, dtype=torch.bfloat16, device=device) * .2
+        for _ in range(3)
+    )
+    weights = tuple(torch.randn(shape, dtype=torch.bfloat16, device=device) * .02
+                    for shape in ((home, hidden, 2 * intermediate), (home, intermediate, hidden)))
+    probability = torch.rand(length, 2, device=device).softmax(-1)
+    upstream = torch.randn(length, hidden, dtype=torch.bfloat16, device=device)
+    real_launch = autograd._launch_backward_kernel
+    reports = []
+    try:
+        for replica, empty, before_fc2 in ((False, False, False), (True, False, True), (True, True, False)):
+            tokens = 0 if empty and rank == 0 else length
+            ids = torch.arange(2, dtype=torch.int32, device=device).expand(tokens, 2).contiguous()
+            planner = SkewPlanner() if replica else None
+            op = MegaMoeExperts(
+                hidden_size=hidden, intermediate_size=intermediate, num_experts=2 * home, top_k=2,
+                ep_group=dist.group.WORLD, tuning_options=MegaMoeTuningOptions(expert_placement=planner),
+                numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=before_fc2),
+            )
+            owner = None
+
+            def run(enabled, mixed=False):
+                q, k, v = (value.detach().requires_grad_() for value in attention)
+                x = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True)
+                x = x.transpose(1, 2).reshape(length, hidden)[:tokens]
+                prob = probability[:tokens].detach().requires_grad_()
+                w1, w2 = weights[0].detach().requires_grad_(mixed), weights[1].detach()
+                launches = []
+
+                def recorded(plan, saved, source, execution, **options):
+                    stages = {node.name: node.task_num for node in plan.backward_graph.topological_sort()}
+                    partials = execution.intermediates
+                    launches.append(dict(weight_gradients=plan.weight_gradients, tasks=stages,
+                                         allocated_dw_bytes=sum(
+                                             t.nbytes for t in (partials.grad_weight1, partials.grad_weight2)
+                                             if t is not None)))
+                    return real_launch(plan, saved, source, execution, **options)
+
+                def experts(rows, scores, gate, down):
+                    return op(rows, ids, scores, expert_weights=(gate, down))
+
+                tape = ReplayCheckpoint(lambda: 1)
+                leaves = (x, prob, q, k, v)
+                label = f"rank{rank}-{replica}-{empty}-{before_fc2}-{enabled}-{mixed}"
+                dist.barrier()
+                print(f"Start {label}", flush=True)
+                with (patch.dict(os.environ, {"HP_MEGA_MOE_FROZEN_EXPERT_DX_ONLY": str(int(enabled))}),
+                      patch.object(autograd, "_launch_backward_kernel", side_effect=recorded),
+                      profiler.mega_kernel_profile() as capture):
+                    out = checkpoint(experts, x, prob, w1, w2, use_reentrant=False, context_fn=tape.contexts)
+                    grads = torch.autograd.grad(out, (*leaves, w1) if mixed else leaves, upstream[:tokens])
+                print(f"Complete {label}", flush=True)
+                dist.barrier()
+                trace = capture.export_chrome_trace(output_dir / f"{label}.json")
+                events = trace["traceEvents"]
+                backward = [event["name"] for event in events
+                            if event.get("args", {}).get("direction") == "backward"]
+                assert len(launches) == 1
+                return tuple(t.detach() for t in (out, *grads)), launches[0], backward
+
+            try:
+                reference, full, baseline_trace = run(False)
+                observed, frozen, candidate_trace = run(True)
+                for actual, expected in zip(observed, reference, strict=True):
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                assert full["weight_gradients"] and full["allocated_dw_bytes"] > 0
+                assert full["tasks"]["w1_grad"] and full["tasks"]["w2_grad"]
+                assert not frozen["weight_gradients"] and frozen["allocated_dw_bytes"] == 0
+                assert "w1_grad" not in frozen["tasks"] and "w2_grad" not in frozen["tasks"]
+                assert not any(name in ("W1Grad", "W2Grad") or name.startswith("ReplicaDW")
+                               for name in candidate_trace)
+                if replica:
+                    owner = op._resource_group.resources.placement
+                    assert owner.statistics["route_replays"] == 2
+                    assert owner.pool is not None and planner.last_placement is not None
+                    assert any(expert >= 0 for row in planner.last_placement.copies_by_rank for expert in row)
+                if not replica and not empty:
+                    _, mixed_plan, _ = run(True, mixed=True)
+                    assert mixed_plan["weight_gradients"] and mixed_plan["allocated_dw_bytes"] > 0
+                reports.append(dict(replica=replica, source_rows=tokens, probabilities_before_fc2=before_fc2,
+                                    full=full, frozen=frozen, baseline_trace=sorted(set(baseline_trace)),
+                                    frozen_trace=sorted(set(candidate_trace)), bitwise=True))
+            finally:
+                op.close()
+        (output_dir / f"rank{rank}-frozen-experts.json").write_text(json.dumps(reports, indent=2))
+    finally:
+        dist.destroy_process_group()
+
+
 def _check_checkpoint_count_rejections(op, inputs, ids, counts, rank):
     """Reject rank-local counts errors before planning a replacement route."""
     placement = op._resource_group.resources.placement  # pylint: disable=protected-access

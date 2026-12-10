@@ -218,6 +218,7 @@ def _can_replay(
         and record.ids.shape == ids.shape and record.ids.dtype == ids.dtype and record.ids.device == ids.device
         and (counts is None) == (record.supplied_counts is None)
         and record.stream == torch.npu.current_stream(ids.device)
+        and not ((record.autograd_mask ^ mask) & _EXPERT_WEIGHT_GRAD_MASK)
         and (not scope.non_reentrant or record.autograd_mask == mask)
     )
 
