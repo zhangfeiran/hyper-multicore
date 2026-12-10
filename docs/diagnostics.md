@@ -298,7 +298,7 @@ dump 则自动写文件，可向 `dumper.dump(config, schedule=..., on_dump_read
 
 分布式采集需区分诊断选择与业务参与。dump 的 `ranks` 只过滤采集结果；Profiler 没有 rank 筛选参数，
 可由应用只在目标进程启用 context。无论是否采集，所有相关 rank 都必须继续参与同一业务通信序列。
-配置 HotReplica 后，EP 组内所有 rank 须在相同前向调用和窗口启用 Tensor Dump；路由交换会校验活动状态。
+配置 [HotReplica](hot_replica.md) 后，EP 组内所有 rank 须在相同前向调用和窗口启用 Tensor Dump；路由交换会校验活动状态。
 普通 MegaMoE（包括 planner 最终选择或回退到原属布局）照常支持采集。
 若最终绑定了活跃副本，整个 EP 组在前向 kernel 启动前报错，该规则不受 `ranks` 或其他过滤条件影响。
 若前向已完成、仅反向开启 Tensor Dump，活跃副本沿用原绑定正常计算，记录跳过该次采集的日志。

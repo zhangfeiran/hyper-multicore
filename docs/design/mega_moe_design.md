@@ -161,8 +161,7 @@ A2、A3 的 BF16 路径支持三项任务粒度优化，前两项在队列编排
   但与 Compact 的 Vector 就绪扫描兼容。
 
 实现见[任务压缩与批处理](../../hyper_multicore/modules/mega_moe/schedule_policy.py)。
-A3 BF16 HotReplica 的 compact Pull 由执行 rank 按实际行数切分每个 peer 和专家的 GET。
-空分片也发布本地完成事件。连续 token 分片达到 4 MiB 时，MTE 单次搬运上限为 32 KiB。
+副本 Pull 的实际行数处理与融合任务约束见 [HotReplica 设计](hot_replica_design.md#megamoe-执行适配)。
 
 A5 的 BF16 与 MXFP8 将各自数学阶段映射到共享专家调度策略，通信采用固定 owner 和 FIFO 队列，
 数学队列可以进行独立就绪选择。
@@ -269,23 +268,6 @@ source 容量、调度行数与实际 owner 接收量分别维护：source/返�
 
 BF16 缓存按 token 桶和 partial dW 精度组织；MXFP8 按覆盖范围与接收容量组织，Pull 按容量上界复用 plan。
 
-HotReplica 的放置计数以正向执行提交为准（`placements` 及各模式的 `*_bindings`）。
-`placement_candidates` 记录物化后的候选，`heap_rejections` 和 `protocol_rejections` 记录相应的拒绝原因。
-
-[Host Planner](../../hyper_multicore/modules/mega_moe/hot_replica/planner/hot_replica.py) 只读取主机计数和约束，输出不可变的逻辑配额。
-[放位置换](../../hyper_multicore/modules/mega_moe/hot_replica/placement.py) 校验配额并生成物理专家 ID。
-[MegaMoE 副本执行](../../hyper_multicore/modules/mega_moe/hot_replica/bf16/resources.py) 持有落位几何、回读快照和 bank 租约。
-[路由层](../../hyper_multicore/modules/mega_moe/route.py) 用同一套主机偏移计算生成原属和虚拟专家描述符。
-Push 先用单列临时输入计算放置所需的计数和逆映射，再展开完整输入行。首次副本预留同时覆盖工作区与权重 bank；堆重建分别重绑两个资源的有序对称分配，并重置独立的副本同步标志。
-
-融合 runtime header 携带副本扩展偏移和版本。每个 bank 复用至多 L 条 SDMA 复制流，跨 bank 提交沿用各流的完成事件。owner 写回归并后的 dW 后才向 guest 发 ACK。
-A3 的 dW band 就绪适配基于 [锁定的 ops-transformer 源](../../hyper_multicore/_build/dependencies.lock.json)。
-待标准 GMM 按 band 发布完整 token 归约并通过相同数值和 ACK 时序验证后，可移除该补丁。
-
-后续接入 A5 时，planner 可继续共享搜索和配额校验；执行层须提供实际可达边、成本和切分粒度。
-A5 BF16 的双向 MTE 可达性须单独核对。MXFP8 的内部切点按 64 行对齐，前向和反向分别从当前权重取得 column 和 row 数据与 scale。
-其 FP32 roots、TN、公开 dW、接收区及 UDMA helper 队列独立于 BF16 的 2L/3L bank，只有经两个后端验证的资源生命周期可共用。
-
 通信存储中的依赖事件计数与跨调用握手状态具有不同生命周期。每次 kernel 执行前清理依赖计数不能破坏仍用于
 跨 rank 协调的 generation；源存储复用还要等待远端读取完成。
 租约由 workspace 协调：`claim()` 取得逻辑占用，`release()` 在执行流（stream）上记录 stream event 后归还占用。
@@ -296,20 +278,13 @@ A5 BF16 的双向 MTE 可达性须单独核对。MXFP8 的内部切点按 64 行
 否则各层独立持有 workspace。资源共享、显式关闭和自动清理的用户约定见[资源共享与关闭](../mega_moe.md#资源共享与关闭)，
 物理重建见 [SHMEM restart](../shmem.md#runtime-restart)。
 
-### 专家布局重放
+### 专家放置适配
 
-训练框架为每次 checkpoint 调用创建独立的重放记录，并提供参数逻辑版本查询。
-非重入模式使用 `ReplayCheckpoint.contexts` 提供原前向和重算的上下文。
-重入模式使用 `wrap_checkpoint`，由包装器根据梯度开关进入相应上下文。
-这两个入口位于 [MegaMoE 副本重放](../../hyper_multicore/modules/mega_moe/hot_replica/checkpoint.py)。
+MegaMoE 接收专家放置策略给出的逻辑配额，校验逻辑专家身份与 EP 全组一致性，再生成物理专家路由。
+执行器将原属及副本槽组织到同一执行计划，并管理投影权重就绪、梯度归并、通信完成和资源生命周期。
+普通路径与副本路径共用通信 workspace。
 
-重放记录保存原前向的落位、有序 Top-K IDs，以及调用方提供的逻辑专家计数。
-重算在设备上检查路由输入，并沿用现有 EP 投票确认布局。非重入反向持有原前向的 plan 和权重绑定，
-因此非重入布局确认失败时全组报错。重入重算可在布局未命中时重新规划。
-
-取得 bank 租约后，重入重算可恢复布局确认通过的 guest 权重快照。
-在 FC2 前乘路由概率且各 rank 激活预算和重放校验均满足时，Push 和 Pull 可复用原前向激活。
-跳过重算前向的次数计入 `skipped_recomputes`。
+放置策略、成本模型、回退条件、训练协议及重算见 [HotReplica 设计](hot_replica_design.md)。
 
 ### 自动回收与清理接入
 
