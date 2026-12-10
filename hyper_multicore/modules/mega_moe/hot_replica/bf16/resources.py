@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass, replace
 from hashlib import sha256
 import weakref
@@ -107,7 +108,7 @@ def render_geometry(
 
 
 class BoundedPlacement:
-    """Cache the last immutable geometry for one execution resource."""
+    """Cache immutable geometries for the last source counts on one stream."""
 
     def __init__(self, spec: MegaMoeSpec, *, replica_slots_per_rank: int | None = None,
                  nodes: tuple[int, ...] = ()) -> None:
@@ -116,11 +117,22 @@ class BoundedPlacement:
         slots = replica_slot_budget(spec.local_experts, replica_slots_per_rank)
         self.config = ExpertReplicaConfig(spec.num_experts, spec.ep_size, slots)
         self.nodes = nodes
-        self.snapshot = self.key = self.geometry = None
+        self.snapshot = self.context = None
+        self._geometries: OrderedDict[tuple[ReplicaCost, int | None], _Geometry | None] = OrderedDict()
+        # A5 can use different prices in the first forward and in checkpoint recompute.
+        self._cache_entries = 2 if spec.architecture == 3510 else 1
+
+    @property
+    def geometry(self) -> _Geometry | None:
+        """Return the most recently selected geometry, if it has guests."""
+        if self._geometries:
+            return self._geometries[next(reversed(self._geometries))]
+        return None
 
     def clear(self) -> None:
-        """Release cached device tensors owned by the last rendered geometry."""
-        self.key = self.snapshot = self.geometry = None
+        """Release cached route tensors and their source counts."""
+        self.snapshot = self.context = None
+        self._geometries.clear()
 
     def select(
         self, hidden: torch.Tensor, ids: torch.Tensor, counts: torch.Tensor, source_rows: list[int],
@@ -137,16 +149,25 @@ class BoundedPlacement:
         else:
             wire = counts.cpu().numpy()
         stream = torch.npu.current_stream(hidden.device) if hidden.device.type == "npu" else None
-        key = (prices, hidden.device, stream, torch.is_inference_mode_enabled(), limit, peer_edges)
-        if self.key != key or not np.array_equal(self.snapshot, wire):
+        context = (hidden.device, stream, torch.is_inference_mode_enabled(), peer_edges)
+        if self.context != context or not np.array_equal(self.snapshot, wire):
+            self._geometries.clear()
+            self.context, self.snapshot = context, wire.copy()
+        key = (prices, limit)
+        if key not in self._geometries:
             plan = planner._search(  # pylint: disable=protected-access
                 wire, self.config, self.nodes, prices, limit, peer_edges=peer_edges,
             )
             geometry = None if plan is None else render_geometry(
                 plan, spec, hidden.device, max(source_rows) // spec.top_k, prepare_metadata=not spec.batch_experts,
             )
-            self.key, self.snapshot, self.geometry = key, wire.copy(), geometry
-        return None if self.geometry is None else self.geometry.lower(hidden, ids, inverse)
+            if len(self._geometries) == self._cache_entries:
+                self._geometries.popitem(last=False)
+            self._geometries[key] = geometry
+        else:
+            self._geometries.move_to_end(key)
+        geometry = self._geometries[key]
+        return None if geometry is None else geometry.lower(hidden, ids, inverse)
 
 
 _SHARED_BANKS = weakref.WeakKeyDictionary()

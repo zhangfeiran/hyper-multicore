@@ -41,6 +41,7 @@ from hyper_multicore.modules.mega_moe.hot_replica.mx_gradient import (
     GRADIENT_HELPERS, MXGradientPool, MXGradientStorage, pack_mx_gradient_return,
 )
 from hyper_multicore.modules.mega_moe.hot_replica.planner.plan import ExpertExecutionPlan, ExpertReplicaConfig, _replica_transfers
+from hyper_multicore.modules.mega_moe.hot_replica.planner.receive import ReplicaCost
 from hyper_multicore.modules.mega_moe.numerics import MegaMoeNumericsOptions
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 from hyper_multicore.modules.mega_moe.workspace import _workspace_event_experts
@@ -283,6 +284,41 @@ def test_nonreentrant_checkpoint_context_can_replay_a_retained_graph():
         result.backward()
     torch.testing.assert_close(value.grad, value.new_tensor([8.0]))
     assert phases == [False, True, True] and not replay.is_checkpointing()
+
+
+def test_a5_bounded_placement_reuses_both_phases_of_the_same_route():
+    """Retain distinct prices and B0 results until source counts or peer reachability change."""
+    spec = MegaMoeSpec(128, 4096, 1408, 8, 2, 1.25, 384, 2, None, 0, 32, architecture=3510)
+    placement = placement_module.BoundedPlacement(spec)
+    hidden = torch.zeros(4, 128)
+    ids = torch.zeros(4, 2, dtype=torch.int32)
+    counts = torch.zeros(2, 8, dtype=torch.int32)
+    counts[:, 0] = 8
+    planner = Mock()
+    training, forward = ReplicaCost(), ReplicaCost(matrix_copy=4.)
+    peers = ((True, True), (True, True))
+    geometry = Mock()
+    planner._search.side_effect = lambda *args, **kwargs: object() if args[3] == training else None
+
+    def select(prices, peer_edges=peers):
+        return placement.select(hidden, ids, counts, [8, 8], None, prices, planner=planner, peer_edges=peer_edges)
+
+    with patch.object(placement_module, "render_geometry", return_value=geometry) as render:
+        assert select(training) is geometry.lower.return_value
+        assert select(forward) is None
+        assert select(training) is geometry.lower.return_value
+        assert select(forward) is None
+        assert planner._search.call_count == 2 and render.call_count == 1
+
+        counts[0, :2] = torch.tensor([7, 1], dtype=counts.dtype)
+        select(training)
+        assert planner._search.call_count == 3
+        select(training, ((True, False), (False, True)))
+        assert planner._search.call_count == 4
+        placement.clear()
+        assert placement.geometry is None
+        select(training, ((True, False), (False, True)))
+        assert planner._search.call_count == 5
 
 
 @pytest.mark.parametrize("batch_experts", [False, True])
