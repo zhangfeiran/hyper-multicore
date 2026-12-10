@@ -48,6 +48,8 @@ A5 MXFP8 使用 `MegaMoeNumericsOptions(partial_weight_grad_dtype="float32")`，
 
 设置显式百分比后，若原属峰值超限，执行器必须找到并执行满足限制的布局（即使净收益非正），找不到可行布局则报错。
 
+A5 BF16 UDMA Push 在双机各 8 rank、32 Cube、H5120/I1792 和 `HYPER_MULTICORE_SHMEM_UDMA_QP_NUM=8` 的默认 Auto 配置下，前向通过原属准入后按整份专家权重复制计价。计价与重算阶段共用已有的权重端点和每边成本，接收硬限由原有策略处理。
+
 ### 与 MegaMoE 配置的关系
 
 | 配置 | 含义 |

@@ -312,7 +312,7 @@ class PlacementResources:
             prices, limit, keep_home = planner._policy(  # pylint: disable=protected-access
                 spec.hidden_size, spec.intermediate_size, spec.num_cube_cores, training,
                 spec.transport_engine, summary.maximum, total, spec.ep_size,
-                architecture=spec.architecture, rank_nodes=self.rank_nodes,
+                architecture=spec.architecture, rank_nodes=self.rank_nodes, dispatch_mode=spec.dispatch_mode,
             )
             if keep_home:
                 return None

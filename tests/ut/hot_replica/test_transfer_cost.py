@@ -118,6 +118,27 @@ def test_training_auto_uses_the_backend_coefficients(arch, precision, engine, ch
     assert limit == 33424
 
 
+def test_a5_bf16_forward_prices_replica_copies_after_home_admission(monkeypatch):
+    """Reuse recompute prices for an admitted auto forward in the measured A5 scope."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", "8")
+    auto = HotReplicaPlanner()
+    scope = {"architecture": 3510, "rank_nodes": (0,) * 8 + (1,) * 8}
+    peak, total = 67152, 32768 * 16
+    forward = auto._policy(5120, 1792, 32, False, "udma", peak, total, 16, **scope)
+    recompute = auto._policy(5120, 1792, 32, True, "udma", peak, total, 16, **scope)
+    assert forward == recompute and forward[0].matrix_copy > 0 and not forward[2]
+
+    kept_home = auto._policy(5120, 1792, 32, False, "udma", 52415, total, 16, **scope)
+    assert kept_home[2] and kept_home[0].matrix_copy == 0
+    hard = HotReplicaPlanner(receive_capacity_percent=105)
+    price, limit, keep_home = hard._policy(5120, 1792, 32, False, "udma", peak, total, 16, **scope)
+    assert price.matrix_copy == 0 and limit == 34407 and not keep_home
+    pull = auto._policy(5120, 1792, 32, False, "udma", peak, total, 16, dispatch_mode="pull", **scope)
+    assert pull[0].matrix_copy == 0
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", "16")
+    assert auto._policy(5120, 1792, 32, False, "udma", peak, total, 16, **scope)[0].matrix_copy == 0
+
+
 def test_matrix_copy_charge_can_reject_an_optional_plan_but_respects_a_hard_limit():
     """Charge every additional matrix without discarding a required placement."""
     counts = ((4096, 0, 0, 0),) * 4
