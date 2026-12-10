@@ -87,7 +87,7 @@ MegaMoE 不接受 TP 大小参数。
 | --- | --- | --- |
 | `MegaMoeExperts` | 配置模型尺寸和 EP 组，执行专家前反向并管理执行资源 | 公开稳定 API；专家参数由调用方持有，每次 forward 传入。 |
 | `MegaMoeNumericsOptions` | 配置路由概率的应用位置及 partial dW 精度 | 公开稳定 API；通过 `numerics_options=` 传入，按来源模型选择数值语义。 |
-| `MegaMoeTuningOptions` | 配置通信模式、容量、分片和可选调度 | 公开实验 API；通过 `tuning_options=` 传入，字段与默认策略可能随版本调整。 |
+| `MegaMoeTuningOptions` | 配置通信模式、容量、分片、专家放置和可选调度 | 公开实验 API；通过 `tuning_options=` 传入，字段与默认策略可能随版本调整。 |
 | `MegaMoeSchedulerOptions` | 配置数学任务顺序、就绪扫描和 lowering | 公开实验 API；作为 `MegaMoeTuningOptions(scheduler=...)` 传入。 |
 
 构造 `MegaMoeExperts` 时指定模型尺寸和执行选项；构造本身不创建专家参数或分配通信 workspace。
@@ -144,6 +144,50 @@ output = experts(
     tokens_per_expert=tokens_per_expert,
 )
 ```
+
+### 自适应专家放置
+
+在多 rank EP 上，通过 `MegaMoeExperts(tuning_options=tuning)` 启用热点专家副本。
+
+```python
+from hyper_multicore.experimental import HotReplicaPlanner, MegaMoeTuningOptions
+
+tuning = MegaMoeTuningOptions(expert_placement=HotReplicaPlanner())
+```
+
+- 省略 `expert_placement` 时使用原属路由。`HotReplicaPlanner` 的 `replica_slots_per_rank` 默认等于原属专家数 L，显式值须在 1 到 L 之间。Push/Pull 共用选点评分与逐源配额规则，`cross_node_cost=None` 等效于 `1.0`，EP 组内须使用相同生效设置。
+- `receive_capacity_percent="auto"` 按净收益比较原属、单槽和多槽布局。显式百分比为各 rank 接收行数相对 EP 均值的硬上限（向上取整），也约束首次 Push 预留。无法满足硬限时调用报错。
+- `ascend910_93` 支持 BF16 EIO 和 EOI 的 MTE Push 和 Pull。训练态（含 checkpoint 首次无梯度前向）要求分投影权重预取和指定精度的融合 dW band 回传。不满足时，只有原属布局同时符合接收硬限和资源预算才回退，否则报错。普通无梯度调用可使用 staged 权重预取。
+  Pull 需要支持按实际行数切分 GET 的 A3 制品。
+  自定义策略从 `hyper_multicore.experimental` 导入 `BasePlanner`、`PlacementRequest` 和 `ExpertPlacement`。
+  `PlacementRequest.ordinary_receive_capacity` 向自定义策略提供 Push 接收工作区已提交的行数。
+  各 rank 根据同一份逐源逻辑计数返回一致的 Host 配额与 guest 槽映射，无需借槽时均返回 `None`。
+  每个 source 的行按目的 rank、home 槽、guest 槽的顺序排列。空槽用 -1 表示，接收行数为零。
+  执行器在申请副本 bank 前校验所有 source 的逻辑专家守恒、逐位置 Top-K 身份、物理槽直方图和全组配额一致性。
+  `partial_weight_grad_dtype` 固定被拆专家的 GEMM 写出精度：`None` 或 `"native"` 使用 BF16 partial（2L bank），`"float32"` 使用 FP32 partial（3L bank）。在支持的形状和资源条件下，两种协议均可容纳每 rank L 个 guest。
+  每个 owner/guest 完成自己的 token 归约后才按配置写出 partial，随后以 FP32 按固定顺序归并并转换为参数梯度 dtype。落位变化不会切换精度，未拆专家及原属路径的梯度处理保持原有合同。
+  显式 FP32 partial 在专家矩阵元素数和本地专家数均为奇数时补一个 BF16 bank 记录，以保持 FP32 尾区地址对齐。
+  默认训练放置需要支持 BF16 partial 协议的 A3 制品。不同精度或不同 token 分片的梯度不保证逐位一致。
+  活跃副本支持 Profiler。Tensor Dump 只支持原属路径；活跃副本前向拒绝采集，已绑定的反向会跳过采集并继续训练。详见[分布式采集](diagnostics.md#分布式采集)。
+- 同一 EP/heap 上，尺寸、dtype、执行协议和标志布局兼容的层串行租用一份 bank。
+  `MegaMoeTuningOptions(replica_bank="dedicated", expert_placement=...)` 为该执行资源组预留一份独占 bank。
+
+模型继续持有原属专家参数、优化器状态和 checkpoint。测量稳态性能前应预热代表性的路由和容量。
+
+#### 激活重算
+
+同时使用 `expert_placement` 和非重入激活重算时，训练框架需要接入 HotReplica 的布局重放。
+重放时，整个 EP 组必须确认原始布局，否则全组报错。原前向和重算应保持参数逻辑版本、
+有序 Top-K IDs、执行流和诊断模式一致，并同时省略 `tokens_per_expert` 或传入相同的计数。
+接入机制见[专家布局重放](design/mega_moe_design.md#专家布局重放)。
+
+### 旧 HotReplica 接口退役
+
+独立 Native EP 的 `HotReplica`、`plan_native()`、`source_token_bound` 以及顶层 `MegaMoePlacementOptions` 与 `MegaMoeExperts(expert_placement=...)` 关键字参数已退役。
+自定义规划接口 `BasePlanner`、`PlacementRequest` 和 `ExpertPlacement` 已迁入 `hyper_multicore.experimental`，`ExpertPlacement` 改为纯 Host 配额字段（`copies_by_rank`、`dispatch_counts`）。
+采用 MegaMoE 的调用方可把 planner 放入 `MegaMoeTuningOptions(expert_placement=...)`，模型继续持有权重和优化器状态。
+执行器依据本次路由估计 workspace。`receive_capacity_percent` 控制本次接收行数，
+`HYPER_MULTICORE_SHMEM_HEAP_SIZE` 控制物理 SHMEM 字节。
 
 ## 精度支持
 
@@ -313,8 +357,11 @@ d_a = BF16(FP32(d_fc2_input) * p)
 
 即使 token 数固定，热点也可能触发 push 接收区扩容。扩容可能集体重启同一 SHMEM root 的 runtime，
 再恢复受管 workspace；外部专家参数不移动。
-`HYPER_MULTICORE_SHMEM_HEAP_SIZE` 可设置固定字节预算；预算不足或不能安全重启时明确失败。
-容量策略、固定预算和失败恢复的完整契约见 [SHMEM runtime restart](shmem.md#runtime-restart)。
+`HYPER_MULTICORE_SHMEM_HEAP_SIZE` 为每 rank 的 SHMEM 堆大小上限（字节数，须为 2 MiB 的整数倍）。
+设置后 MegaMoE 按该大小建立固定堆。路由和新增资源仍可在堆内调整布局。若本次布局的最小容量超过上限，
+执行器在申请或重建前报错，并报告所需字节数与配置值。未设置时，MegaMoE 根据实际布局选择堆大小并按需增长。
+堆分配失败或无法安全重启时同样会报错。
+容量策略和失败恢复见 [SHMEM runtime restart](shmem.md#runtime-restart)。
 
 ### 资源共享与关闭
 
@@ -330,6 +377,8 @@ MegaMoeExperts.share_execution_resources(layer.mlp.experts.executor for layer in
 
 单层独立执行无需调用此接口；混合 dense/MoE 层或配置不同的模型应只收集兼容的串行执行器，分组调用。
 共享资源只允许串行提交；跨 stream 时调用方须建立输入 tensor 的依赖，不支持并发线程调用。
+启用副本后，普通和借槽路由共用一个物理 workspace。执行计划按实际专家宽度选择，
+各自使用计数器视图，ready 和完成代际在同一物理地址上延续。
 共享组内的层必须具有相同的具体类型、规范化有效配置和权重布局；各 EP rank 对应层也须一致。
 配置比较使用规范化后的字段值，不依赖 `MegaMoeNumericsOptions` 或 `MegaMoeTuningOptions`
 的对象身份；省略配置与显式默认配置可以共享。
@@ -366,16 +415,19 @@ GC 时机不一致或仍有反向图会延后回收；持续保持活模型/图�
 | 参数 | 默认值 | 作用与约束 |
 | --- | --- | --- |
 | `dispatch_mode` | `"push"` | `"push"` 用 PUT 分发，`"pull"` 用 GET 分发；两者的 combine 均使用 PUT。 |
-| `initial_capacity_factor` | `None`；push 实际为 `1.25` | push 初始接收行数相对预留 source 路由行数的倍率；须为有限数且不小于 `1.0`，pull 不接受显式值。 |
-| `capacity_growth_factor` | `None`；push 实际为 `1.25` | push 中 source token 和接收容量的扩容倍率；`1.0` 按当次需求对齐扩容。须为有限数且不小于 `1.0`，pull 不接受显式值。 |
+| `initial_capacity_factor` | `None`，Push 为 `1.25`，Pull 为 `1.0` | Push 的初始接收行数相对预留 source 路由行数的倍率，或 Pull 的初始 source token 预留倍率。 |
+| `capacity_growth_factor` | `None`，实际为 `1.25` | 两种模式的 source token 及 Push 对称接收区的扩容倍率。`1.0` 按当次需求对齐扩容。 |
 | `dispatch_split` | `128` | 正反向 dispatch 的通信分片行数，须为 `128` 的正整数倍。 |
 | `combine_split` | `128` | 正反向 combine 的通信分片行数，须为 `128` 的正整数倍。 |
 | `scheduler` | `None` | 可选 `MegaMoeSchedulerOptions`，保留硬件适用的默认调度。 |
+| `expert_placement` | `None` | 可选 `HotReplicaPlanner` 或自定义 `BasePlanner`，省略时使用原属路由。 |
+| `replica_bank` | `"shared"` | `"shared"` 串行共用兼容副本 bank；`"dedicated"` 预留独占 bank，须同时设置 `expert_placement`。 |
 
-push 初始接收容量按 `ceil(min(initial_capacity_factor, EP) × 预留 source token 数 × top_k)`
-计算后向上对齐到 `128` 行，`EP` 为 `ep_group` 的成员数；首次绑定的预留 source token 数为 `128`。
-动态 token 调用中，pull 的 source 容量仍由内部按 `1.25` 增长；显式 heap 预算不足以支持几何扩容时，
-运行时会尝试只满足本次最小需求，仍不足则报错。
+Push 初次绑定预留 128 个 source token，初始接收行数按
+`ceil(min(initial_capacity_factor, EP) × 128 × top_k)` 向上对齐到 128 行，`EP` 为 `ep_group` 的成员数。
+Pull 用 `initial_capacity_factor` 计算初始 source token 预留量，按 128 个 token 对齐并受描述符容量限制。
+后续按 `capacity_growth_factor` 扩容。两种倍率均须为至少 1.0 的有限数。
+显式 heap 预算不足时，运行时尝试满足本次最小需求，仍不足则报错。
 
 ```python
 import torch.distributed as dist
@@ -407,7 +459,7 @@ experts = MegaMoeExperts(
 | --- | --- | --- | --- |
 | `policy` | `None`（默认）、`"two_expert_pipeline"`、`"builder_order"` | 用 `None`，由 lowering 选择队列。指定策略名会报错。 | `None` 等同 `"two_expert_pipeline"`，交错相邻专家的数学阶段。`"builder_order"` 保留建图时的数学任务相对顺序。两者保持相同的任务覆盖、核归属和通信队列。 |
 | `queue_ready_lookahead` | `None`（默认）、整数 `0`、`1`、`8` | compact 的窗口只作用于 Vector 队列，`None` 保留默认 `256`，Cube 始终 FIFO。dense 使用 FIFO，接受 `None` 或 `0`。 | `None` 等同 `0`。窗口作用于 Cube 和数学 Vector 队列，通信 Vector 始终 FIFO。 |
-| `batch_experts` | `None`（默认）、`False`、`True` | `None` 等同 `False`。`True` 将每个 GMM 阶段的逐专家描述符合并为批处理，取消逐专家流水重排。dense 与 compact 均可用，compact 保留 Vector 就绪扫描。 | 接受 `None` 或 `False`。`True` 会报错。 |
+| `batch_experts` | `None`（默认）、`False`、`True` | `None` 等同 `False`。`True` 将每个 GMM 阶段的逐专家描述符合并为批处理，取消逐专家流水重排。dense 与 compact 均可用，compact 保留 Vector 就绪扫描。启用融合副本的 step 使用逐专家任务，以便独立预取各投影的权重。 | 接受 `None` 或 `False`。`True` 会报错。 |
 | `nominal_schedule` | `None`（默认）、`False`、`True` | `None` 等同 `False`。`True` 按名义均分行数限制 compact 的 lane 数，并跳过描述符压缩倍率门槛。要求 Push、`intermediate_size < 2048` 且 lowering 为 `"auto"` 或 `"compact"`。 | 接受 `None` 或 `False`。`True` 会报错。 |
 | `lowering` | `"auto"`（默认）、`"dense"`、`"compact"` | `"dense"` 保留固定分片。`"auto"` 在 Push、`intermediate_size < 2048` 且预计描述符数至少压缩四倍时选 compact，否则用 dense。显式 `"compact"` 要求满足这些条件，`nominal_schedule=True` 时免于倍率判定。 | `"auto"` 与 `"dense"` 都使用逐专家 dense。`"compact"` 会报错。 |
 
