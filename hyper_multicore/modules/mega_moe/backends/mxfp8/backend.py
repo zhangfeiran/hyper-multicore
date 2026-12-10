@@ -1,17 +1,19 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
 """MX experts reuse the managed MoE lifecycle and precision-independent transport."""
 from collections import OrderedDict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 
 import torch
 
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
+from ...replay import build_stage_replay, replay_stages
 from ...resources import _MegaMoeExecutionResources
 from .diagnostics import prepare_mx_diagnostics
 from .execution import MXFP8Execution
 from .autograd import execute_mxfp8_experts
 from .graph import build_mxfp8_runtime
+from .launch import require_column_replay
 from .weights import MXFP8ExpertWeightBinding
 
 
@@ -46,6 +48,7 @@ class _MXFP8Plan:
     spec: object
     forward: _DeviceRuntime
     backward: _DeviceRuntime
+    replay: dict = field(default_factory=dict)
 
 
 class Resources(_MegaMoeExecutionResources):
@@ -61,6 +64,10 @@ class Resources(_MegaMoeExecutionResources):
         # Capability rejection participates in the common construction collective.
         if self.spec.architecture != 3510:
             raise ValueError("MXFP8 experts require arch35")
+        policy = self.spec.activation_policy
+        if ((policy.dispatch == "recompute" and policy.gmm1 != "recompute")
+                or (policy.activation == "recompute" and policy.gmm2 != "recompute")):
+            require_column_replay()
 
     def plan_for_capacity(self, capacity, device, *, tokens=None):
         """Cache pointer-free Pull plans independently of the live per-expert loads."""
@@ -76,9 +83,14 @@ class Resources(_MegaMoeExecutionResources):
         key = (coverage, capacity)
         if key not in self._plans:
             spec = replace(active_spec, receive_capacity=capacity)
+            forward = build_mxfp8_runtime(spec, forward=True)
+            device_forward = _device_runtime(forward, device, spec)
+            replay = {}
+            for stage, nodes in replay_stages(spec).items():
+                config = build_stage_replay(spec, forward.graph, forward.config, stage, nodes)
+                replay[stage] = _device_bytes(serialize_runtime_config(config), device)
             self._plans[key] = _MXFP8Plan(
-                spec, _device_runtime(build_mxfp8_runtime(spec, forward=True), device, spec),
-                _device_runtime(build_mxfp8_runtime(spec, forward=False), device, spec))
+                spec, device_forward, _device_runtime(build_mxfp8_runtime(spec, forward=False), device, spec), replay)
         self._plans.move_to_end(key)
         while len(self._plans) > 4:
             self._plans.popitem(last=False)

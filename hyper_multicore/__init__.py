@@ -16,6 +16,7 @@
 
 from typing import TYPE_CHECKING, Any
 
+from hyper_multicore.modules.mega_moe.activation_policy import MegaMoeActivationPolicy
 from hyper_multicore.modules.mega_moe.numerics import (
     MegaMoeNumericsOptions, SiTUGLUParameters, SwiGLUParameters,
 )
@@ -31,14 +32,16 @@ if TYPE_CHECKING:
 __all__ = [
     "SiTUGLUParameters", "SwiGLUParameters",
     "MegaGate", "MegaMhc", "MegaMoeExperts", "MegaMoeNumericsOptions",
-    "MegaKernelDiagnostics",
+    "MegaMoeActivationPolicy", "mega_moe_checkpoint_contexts", "MegaKernelDiagnostics",
     "prepare_mega_kernel_diagnostics", "validate_mega_kernel_diagnostic_contract",
 ]
 
 
 def __getattr__(name: str) -> Any:  # pylint: disable=invalid-name
     """Load optional multicore modules only when their API is requested."""
-    if name == "MegaMhc":
+    if name == "mega_moe_checkpoint_contexts":
+        from hyper_multicore.modules.mega_moe.checkpoint import mega_moe_checkpoint_contexts as value  # pylint: disable=import-outside-toplevel
+    elif name == "MegaMhc":
         from hyper_multicore.modules.mega_mhc.module import (  # pylint: disable=import-outside-toplevel
             MegaMhc as value,
         )

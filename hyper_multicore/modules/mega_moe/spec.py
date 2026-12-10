@@ -26,6 +26,7 @@ import torch.distributed as dist
 
 from hyper_multicore._core_spec import get_device_core_spec
 from hyper_multicore._loader import query_npu_arch
+from .activation_policy import DEFAULT_ACTIVATION_POLICY, MegaMoeActivationPolicy
 from .numerics import SiTUGLUParameters, SwiGLUParameters
 
 
@@ -71,6 +72,7 @@ class MegaMoeSpec:
     compact_pull: bool = False
     recompute_gmm1: bool = False
     recompute_gmm2: bool = False
+    activation_policy: MegaMoeActivationPolicy = DEFAULT_ACTIVATION_POLICY
 
     @property
     def dynamic_tokens(self) -> bool:
@@ -257,4 +259,5 @@ def bind_mega_moe_spec(
         compact_pull=specification.get("compact_pull", False),
         recompute_gmm1=specification.get("recompute_gmm1", False),
         recompute_gmm2=specification.get("recompute_gmm2", False),
+        activation_policy=specification.get("activation_policy", DEFAULT_ACTIVATION_POLICY),
     )

@@ -73,9 +73,9 @@ __aicore__ inline void ExecuteMxQuantRange(const MxQuantDescriptor& r, GM_ADDR s
   const int64_t width = r.columns;
   const int64_t source_width = r.task_type == MX_SWIGLU_TASK ? 2 * width : width;
   source += start * source_width * sizeof(bfloat16_t);
-  row += start * width;
+  if (row != nullptr) row += start * width;
   column += start * width;
-  row_scale += start * (width / 32);
+  if (row_scale != nullptr) row_scale += start * (width / 32);
   column_scale += (expert_start / 64 + r.expert_index + row_begin / 64) * width * 2;
 #if (__NPU_ARCH__ == 3510)
   const int64_t overflow_mode = AscendC::GetCtrlSpr<60, 60>();
@@ -141,6 +141,13 @@ __aicore__ inline void ExecuteMxQuant(const MxQuantDescriptor& r, GM_ADDR source
 
 __aicore__ inline void ExecuteMxQuantTask(const MulticoreRuntime::TaskDesc& task, GM_ADDR* input_list) {
   const bool backward = static_cast<uint32_t>(task.task_type) == MX_SWIGLU_GRAD_TASK;
+  // Replay can request only the packed column axis consumed by TN weight gradients.
+  const bool column_only = !backward && task.num_outputs == 2;
+  if (!column_only && task.num_outputs != 4) {
+    AscendC::Trap();
+    return;
+  }
+  const uint32_t col_slot = column_only ? 0 : 2;
   const uint32_t group_slot = backward ? 2 : 1;
   AscendC::GlobalTensor<uint64_t> records;
   records.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(
@@ -155,9 +162,10 @@ __aicore__ inline void ExecuteMxQuantTask(const MulticoreRuntime::TaskDesc& task
   }
   ExecuteMxQuant(record, input_list[task.inputs[0].input_position],
     backward ? input_list[task.inputs[1].input_position] : nullptr,
-    input_list[task.inputs[group_slot].input_position], input_list[task.outputs[0].input_position],
-    input_list[task.outputs[1].input_position], input_list[task.outputs[2].input_position],
-    input_list[task.outputs[3].input_position]);
+    input_list[task.inputs[group_slot].input_position],
+    column_only ? nullptr : input_list[task.outputs[0].input_position],
+    column_only ? nullptr : input_list[task.outputs[1].input_position],
+    input_list[task.outputs[col_slot].input_position], input_list[task.outputs[col_slot + 1].input_position]);
 }
 }  // namespace MulticoreMx
 #endif

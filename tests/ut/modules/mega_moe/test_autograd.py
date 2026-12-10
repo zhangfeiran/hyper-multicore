@@ -216,6 +216,7 @@ class TestMegaMoeFunction(unittest.TestCase):
         context.has_unpermute = False
         context.needs_input_grad = (False,) * 9
         gradient = torch.ones(1)
+        context.plan.spec.activation_policy = function_module.DEFAULT_ACTIVATION_POLICY
         context.plan.spec.dispatch_mode = "push"
         context.plan.spec.apply_probs_before_fc2 = False
         execution = function_module._BackwardExecution(

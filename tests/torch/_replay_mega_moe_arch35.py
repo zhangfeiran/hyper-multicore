@@ -31,6 +31,8 @@ def main():
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--mode', choices=['push', 'pull'], default='push')
     p.add_argument('--tokens', type=int, default=128)
+    p.add_argument('--activation-policy', nargs=4, choices=('keep', 'offload', 'recompute'),
+                   metavar=('DISPATCH', 'GMM1', 'ACTIVATION', 'GMM2'), default=('keep',) * 4)
     p.add_argument('--empty', action='store_true')
     p.add_argument('--profile', action='store_true')
     p.add_argument('--save-tensors', action='store_true')
@@ -56,11 +58,13 @@ def main():
         root = torch.nn.Parameter(w)
         roots.append(root)
         physical.append(quant)
-    module = MegaMoeExperts(precision=a.precision, hidden_size=h, intermediate_size=i,
-                            num_experts=e * world, top_k=k, ep_group=dist.group.WORLD,
-                            tuning_options=MegaMoeTuningOptions(
-                                dispatch_mode=a.mode, dispatch_split=512, combine_split=512,
-                                initial_capacity_factor=2 if a.mode == 'push' else None))
+    policy = MegaMoeActivationPolicy(*a.activation_policy)
+    options = dict(precision=a.precision, hidden_size=h, intermediate_size=i,
+                   num_experts=e * world, top_k=k, ep_group=dist.group.WORLD,
+                   tuning_options=MegaMoeTuningOptions(dispatch_mode=a.mode, dispatch_split=512, combine_split=512,
+                                                       initial_capacity_factor=2 if a.mode == 'push' else None))
+    module = MegaMoeExperts(**options, activation_policy=policy)
+    control = MegaMoeExperts(**options) if policy.enabled else None
 
     def axes(backward=False, fresh=False):
         if a.precision == 'bf16':
@@ -99,6 +103,13 @@ def main():
             torch.npu.synchronize()
             if not all((bool(t.float().isfinite().all().item()) for t in (out, *grads))):
                 raise RuntimeError('nonfinite output/gradient')
+            if control is not None:
+                axes()
+                baseline = control(x, ids, probs, expert_weights=tuple(roots))
+                axes(True, True)
+                expected = torch.autograd.grad(baseline, (x, probs, *roots), grad_outputs=dy)
+                for actual, ref in zip((out, *grads), (baseline, *expected)):
+                    torch.testing.assert_close(actual, ref, rtol=0, atol=0)
             if a.empty:
                 inactive = torch.arange(e, device=dev) + rank * e >= k
                 for grad in grads[2:]:
@@ -146,13 +157,15 @@ def main():
             end.synchronize()
             if iteration >= 3:
                 timings.append({'event_ms': start.elapsed_time(end), 'wall_ms': (time.perf_counter() - wall) * 1000})
+    if control is not None:
+        control.close()
     module.close()
     dist.barrier()
     a.output.mkdir(parents=True, exist_ok=True)
     result = {
         'passed': True, 'rank': rank, 'world': world, 'precision': a.precision, 'mode': a.mode, 'empty': a.empty,
         'shape': {'tokens': a.tokens, 'hidden': h, 'intermediate': i, 'experts_per_rank': e, 'top_k': k},
-        'records': records, 'timings': timings,
+        'activation_policy': vars(policy), 'records': records, 'timings': timings,
     }
     (a.output / f'rank{rank:05d}.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
     print(json.dumps({'rank': rank, 'passed': True}), flush=True)
