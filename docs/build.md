@@ -52,6 +52,19 @@ A3 wheel 按其 Python ABI 打包一份 Host 规划器 `host/_replica_host.so`�
 
 ## 安装与验证
 
+### 安装历史 post8 A3 离线包
+
+`106B-2.7.1.post8` 的离线包适用于 Linux aarch64、CPython 3.11 和 `ascend910_93`。
+包内提供 HyperMulticore wheel、Torch 2.7.1+cpu、TorchNPU 2.7.1.post8、锁定的 Python 依赖及可重编的源码包。
+目标机需准备 CANN 9.1.0、兼容驱动和 glibc 2.34 或更新版本。
+下载归档后，按包内 `README.md` 完成 SHA256 校验和离线安装。
+[下载 post8 A3 离线包](https://github.com/zhangfeiran/hyper-multicore/releases/tag/106B-2.7.1.post8-offline-a3-9ffc4d30)
+
+使用 Virtual Joint 的 A3 环境可单独下载由 post8 提交 `f39c4003` 构建的 wheel。
+安装前用 Release 中同名的 `.sha256` 文件核验。 [下载 Virtual Joint wheel 和校验文件](https://github.com/zhangfeiran/hyper-multicore/releases/tag/106B-2.7.1.post8-a3-virtual-joint-f39c4003)
+
+上述归档对应各自的发布提交。基于新版 `hot-replica-a3` 的 post8 使用本分支的依赖锁和版本化 native 描述符，需要按下文重新构建 A3 wheel；历史轮子不可与新版 Python 源码混装。
+
 ### 安装已有 wheel
 
 先激活目标运行环境，准备 Linux、匹配 wheel 的 Python ABI/CPU 架构、Torch/TorchNpu，以及兼容的 CANN/驱动。
