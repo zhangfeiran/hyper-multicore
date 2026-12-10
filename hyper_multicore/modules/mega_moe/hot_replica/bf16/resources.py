@@ -229,6 +229,7 @@ class PlacementResources:
                                         nodes=rank_nodes)
                         if supported else None)
         self.wire_cache = PlacementWireCache.for_spec(spec) if supported else None
+        self.route_control_stream = None
         self.dedicated_bank = specification.get("replica_bank") == "dedicated"
         self.pipeline_enabled = False
         if can_split_weights:

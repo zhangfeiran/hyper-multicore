@@ -2,24 +2,25 @@
 # SPDX-License-Identifier: Apache-2.0
 """A3 joint BF16 execution with separate trainable and frozen expert banks."""
 
+from dataclasses import replace
 from functools import partial
 
 import numpy as np
 import torch
 
 from hyper_multicore._loader import validate_native_compatibility
+from hyper_multicore._native_manifest import select_shmem_backend
 from hyper_multicore.diagnostics.api import is_tensor_dump_active
 
-from ..hot_replica._planner.receive import select_replica_plan
-from ..hot_replica.bounded_placement import _placement_metadata
-from ..hot_replica.placement import _LoweredPlacement, remap_expert_ids
-from ..hot_replica.checkpoint import is_checkpointing
-from ..hot_replica.planner import HotReplicaPlanner
-from ..hot_replica.shmem_transfer import ReplicaExecutionMode
 from .backends.bf16.autograd import execute_mega_moe_with_permutation
+from .hot_replica.bf16.bank import ReplicaExecutionMode
+from .hot_replica.checkpoint import is_checkpointing
+from .hot_replica.placement import _LoweredPlacement, remap_expert_ids
+from .hot_replica.planner.hot_replica import HotReplicaPlanner
 from .invocation import prepare_expert_invocation
 from .module import MegaMoeExperts
-from .route import _upload_route_tensor
+from .numerics import MegaMoeNumericsOptions
+from .route import _host_count_metadata, _upload_route_tensor
 
 
 def _joint_host_route(wire, plan, rank):
@@ -53,11 +54,16 @@ class FrozenBankJoint(MegaMoeExperts):
     def __init__(self, gen_executor):
         from .module import MegaMoeTuningOptions
 
-        if not validate_native_compatibility()["build_info"].get("a3_frozen_expert_bank", False):
+        native = validate_native_compatibility()
+        _, backend = select_shmem_backend(native["manifest"], 2201)
+        capabilities = backend.get("capabilities", {})
+        if not capabilities.get("frozen_expert_bank", False):
             raise RuntimeError("The loaded HMC vendor has no A3 frozen-bank joint kernel")
+        partial_dtype = gen_executor._resource_group.specification.get("partial_weight_grad_dtype")
         super().__init__(hidden_size=gen_executor.hidden_size, intermediate_size=gen_executor.intermediate_size,
                          num_experts=2 * gen_executor.num_experts, top_k=gen_executor.top_k,
                          ep_group=gen_executor._ep_group,
+                         numerics_options=MegaMoeNumericsOptions(partial_weight_grad_dtype=partial_dtype),
                          tuning_options=MegaMoeTuningOptions(dispatch_mode="push", expert_placement=HotReplicaPlanner()))
         self.bank_home = gen_executor.num_experts // gen_executor.ep_size
         self._weight_shapes = {layout: tuple((self.bank_home, *shape[1:]) for shape in shapes)
@@ -104,6 +110,7 @@ class FrozenBankJoint(MegaMoeExperts):
             selector = partial(self._select_gen_replicas, resources, gen_resources, gen_executor._planner)
         pending = prepare_expert_invocation(hidden, ids, probs, None, gen_weights, resources,
                                             weight_error=weight_error, select_placement=selector,
+                                            executor=self,
                                             scheduled=overlap_route is not None and selector is not None)
         if overlap_route is not None:
             overlap_route()
@@ -145,8 +152,7 @@ class FrozenBankJoint(MegaMoeExperts):
             return None
         placement = gen_resources.placement
         bounded = placement.bounded
-        plan = select_replica_plan(counts, bounded.config, nodes=bounded.nodes, prices=prices,
-                                   cross_node_cost=bounded.cross_node_cost, limit=limit)
+        plan = planner._search(counts, bounded.config, bounded.nodes, prices, limit)
         if plan is None:
             return None
         sorted_ids, joint_counts, gen_counts, owners = _joint_host_route(wire, plan, rank)
@@ -156,14 +162,14 @@ class FrozenBankJoint(MegaMoeExperts):
         slots = plan.compact_borrowed_width
         distributed_load = joint_counts.reshape(ranks, ranks, 2 * home + slots).sum(axis=(0, 2))
         local_load = int(distributed_load[rank])
-        metadata = _placement_metadata(joint_counts, spec, max(1, local_load), summary.plan_tokens,
-                                       hidden.shape[0], device)
+        metadata = _host_count_metadata(joint_counts, spec, max(1, local_load), device)
+        metadata = replace(metadata, plan_tokens=summary.plan_tokens, local_num_tokens=hidden.shape[0])
         replicas = torch.tensor(owners, dtype=torch.int32, device="cpu")
         published = max((index + 1 for index, owner in enumerate(owners[rank]) if owner >= 0), default=0)
         gen_route = _LoweredPlacement(ids, torch.from_numpy(gen_counts), replicas, slots,
                                       max(plan.destination_loads), plan.destination_loads[rank], published, owners,
                                       plan.destination_counts[rank][:home], None)
-        binding = placement.bind(hidden, gen_route, tokens=summary.plan_tokens)
+        binding = placement.bind(hidden, gen_route, tokens=summary.plan_tokens, training=training)
         if binding is None or not binding.fused:
             return None
         binding.joint_route = _LoweredPlacement(

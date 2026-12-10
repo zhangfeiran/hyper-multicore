@@ -19,7 +19,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import wraps
 import os
 from threading import Lock
@@ -31,9 +31,17 @@ import torch
 import torch.distributed as dist
 
 from hyper_multicore.modules.mega_moe.route import (
+    _DIRECT_REPLAY_MASK, _EXPERT_WEIGHT_GRAD_MASK, _INVALID_DIRECT_REPLAY_MASK,
     _INVALID_COUNTS_MASK, _INVALID_ROUTE_INPUT_MASK, _INVALID_TOPK_MASK,
     _reject_invalid_route_inputs, _validate_supplied_counts, _validate_topk_inputs,
 )
+
+
+@dataclass(frozen=True)
+class _RouterSelection:
+    owner: Any
+    ids: torch.Tensor
+    version: int
 
 
 @dataclass
@@ -50,6 +58,9 @@ class ReplayRecord:
     input_versions: tuple[int, int] | None = None
     activation: Any = None
     allow_activation: bool = False
+    routers: tuple[_RouterSelection, ...] = ()
+    executor: Any = None
+    source_rows: int = 0
 
 
 @dataclass
@@ -59,6 +70,8 @@ class _CheckpointScope:
     same_parameters: bool
     non_reentrant: bool = False
     cursor: int = 0
+    reuse_forward_routers: bool = False
+    pending_routers: list[_RouterSelection] = field(default_factory=list)
 
 
 _ACTIVE: ContextVar[_CheckpointScope | None] = ContextVar("hmc_hot_replica_checkpoint", default=None)
@@ -92,12 +105,13 @@ class _ReplayContext(AbstractContextManager):
 class ReplayCheckpoint:
     """Hold one checkpoint invocation's tape across original and replay contexts."""
 
-    def __init__(self, parameter_version: Callable[[], Any]) -> None:
+    def __init__(self, parameter_version: Callable[[], Any], *, reuse_forward_routers: bool = False) -> None:
         """Register the caller's logical parameter version lookup."""
         self.parameter_version = parameter_version
         self.records: list[ReplayRecord] = []
         self.forward_version = None
         self.started = False
+        self.reuse_forward_routers = reuse_forward_routers
 
     def contexts(self) -> tuple[AbstractContextManager, AbstractContextManager]:
         """Provide the context_fn for one non-reentrant torch checkpoint call."""
@@ -106,6 +120,8 @@ class ReplayCheckpoint:
     @contextmanager
     def scope(self, replay: bool, *, non_reentrant: bool = False) -> Iterator[None]:
         """Enter the tape before running any operator of the checkpointed block."""
+        if self.reuse_forward_routers and not non_reentrant:
+            raise ValueError("Direct joint replay requires non-reentrant checkpoint contexts")
         version = self.parameter_version()
         if not replay:
             if self.started:
@@ -115,10 +131,15 @@ class ReplayCheckpoint:
         state = _CheckpointScope(
             self.records, replay, version is not None and version == self.forward_version,
             non_reentrant=non_reentrant,
+            reuse_forward_routers=self.reuse_forward_routers,
         )
         token = _ACTIVE.set(state)
         try:
             yield
+            if state.reuse_forward_routers and (
+                state.pending_routers or (replay and state.cursor != len(state.records))
+            ):
+                raise RuntimeError("Checkpoint did not consume all recorded joint routes")
         finally:
             _ACTIVE.reset(token)
 
@@ -150,21 +171,73 @@ def is_checkpointing() -> bool:
     return _ACTIVE.get() is not None
 
 
-def route_record(owner: Any) -> tuple[ReplayRecord | None, bool]:
+def direct_joint_replay_active() -> bool:
+    scope = _ACTIVE.get()
+    return scope is not None and scope.reuse_forward_routers
+
+
+def forward_router_indices(owner: Any, select: Callable[[], torch.Tensor]) -> torch.Tensor:
+    """Replay ordered Router IDs, while leaving probability computation to the caller."""
+    scope = _ACTIVE.get()
+    if scope is None or not scope.reuse_forward_routers:
+        return select()
+    if scope.replay:
+        routers = scope.records[scope.cursor].routers if scope.cursor < len(scope.records) else ()
+        offset = len(scope.pending_routers)
+        selection = routers[offset] if offset < len(routers) else None
+        if (not scope.same_parameters or selection is None or selection.owner is not owner
+                or selection.ids._version != selection.version):
+            raise RuntimeError("Cannot consume the recorded forward joint Router")
+    else:
+        ids = select()
+        selection = _RouterSelection(owner, ids, ids._version)
+    scope.pending_routers.append(selection)
+    return selection.ids
+
+
+def route_record(owner: Any, executor: Any = None) -> tuple[ReplayRecord | None, bool]:
     """Get the record corresponding to the current invocation in this checkpoint."""
     scope = _ACTIVE.get()
     if scope is None:
         return None, False
+    routers = tuple(scope.pending_routers)
+    scope.pending_routers.clear()
     if not scope.replay:
-        record = ReplayRecord(owner)
+        record = ReplayRecord(owner, routers=routers, executor=executor if scope.reuse_forward_routers else None)
         scope.records.append(record)
         return record, False
     index = scope.cursor
     scope.cursor += 1
     if index < len(scope.records) and scope.records[index].owner is owner:
+        record = scope.records[index]
+        if scope.reuse_forward_routers and (
+            record.executor is not executor or len(routers) != len(record.routers)
+            or any(left is not right for left, right in zip(routers, record.routers))
+        ):
+            raise RuntimeError("Checkpoint replay reached a different joint expert invocation")
         # Reuse the saved tensors while keeping each replay's agreement local to that invocation.
-        return replace(scope.records[index]), True
+        return replace(record), True
     return None, True
+
+
+def direct_joint_replay_mask(record, hidden, ids, probs, counts, mask):
+    """Agree on the mode in F, and validate the retained joint plan locally in R."""
+    scope = _ACTIVE.get()
+    if scope is None or not scope.reuse_forward_routers:
+        return mask
+    mask |= _DIRECT_REPLAY_MASK
+    invalid = (
+        counts is not None or not scope.same_parameters or record is None
+        or record.executor is None or len(record.routers) != 2
+    )
+    if not scope.replay:
+        return mask | _INVALID_DIRECT_REPLAY_MASK if invalid else mask
+    if (invalid or mask & _INVALID_ROUTE_INPUT_MASK or record.route is None
+            or record.source_rows != hidden.shape[0] or record.autograd_mask != mask
+            or record.stream != torch.npu.current_stream(hidden.device)):
+        raise RuntimeError("Recorded joint route does not match checkpoint replay")
+    _validate_topk_inputs(hidden, ids, probs)
+    return mask
 
 
 def agree_replay(
@@ -172,6 +245,14 @@ def agree_replay(
     counts: torch.Tensor | None, spec: Any, mask: int,
 ) -> bool:
     """Agree across EP on exact routing and activation validity."""
+    flag = local_replay_vote(record, hidden, ids, probs, counts, spec, mask)
+    gathered = flag.new_empty(spec.ep_size)
+    dist.all_gather_into_tensor(gathered, flag.contiguous(), group=spec.ep_group)
+    return resolve_replay_vote(record, gathered.tolist())
+
+
+def local_replay_vote(record, hidden, ids, probs, counts, spec, mask):
+    """Compute the existing vote before its EP exchange."""
     scope = _ACTIVE.get()
     assert scope is not None
     try:
@@ -186,12 +267,14 @@ def agree_replay(
     invalid = mask & _INVALID_ROUTE_INPUT_MASK
     with torch.no_grad():
         if not invalid and _can_replay(record, ids, counts, mask, scope):
-            flag = _replay_vote(record, hidden, ids, probs, counts, mask)
-        else:
-            flag = torch.full((1,), invalid, dtype=torch.int32, device=hidden.device)
-        gathered = flag.new_empty(spec.ep_size)
-        dist.all_gather_into_tensor(gathered, flag.contiguous(), group=spec.ep_group)
-        flags = gathered.tolist()
+            return _replay_vote(record, hidden, ids, probs, counts, mask)
+        return torch.full((1,), invalid, dtype=torch.int32, device=hidden.device)
+
+
+def resolve_replay_vote(record, flags):
+    """Validate the original layout and whether saved activations can be reused."""
+    scope = _ACTIVE.get()
+    assert scope is not None
     route_mask = ~_REPLAY_ACTIVATION_MASK
     first = flags[0] & route_mask
     reuse = bool(first & _REPLAY_MATCH_MASK) and not first & _INVALID_ROUTE_INPUT_MASK and all(

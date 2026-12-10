@@ -568,19 +568,26 @@ class PlacementWireCache:
     def read(self, payload: torch.Tensor, spec: MegaMoeSpec, stream: Any) -> PlacementWire:
         """Reuse the snapshot for an identical count exchange on the same stream."""
         with self.lock:
-            wire = self._read_host(payload, stream)
-            previous = self.snapshot
-            if previous is not None and previous.stream == stream and np.array_equal(previous.wire, wire):
-                return previous
-            counts = wire[:, 3:]
-            loads = counts.reshape(spec.ep_size, spec.ep_size, spec.local_experts).sum(axis=(0, 2), dtype=np.int64)
-            start = spec.rank_id * spec.local_experts
-            active = bool(counts[:, start:start + spec.local_experts].sum(axis=0, dtype=np.int64).min() > 0)
-            rows = np.column_stack((wire[:, :3], counts.sum(1, dtype=np.int64), counts.min(1),
-                                    counts.max(1), loads)).tolist()
-            summary = _summarize_dynamic_rows(rows, spec, all_experts_active=active)
-            self.snapshot = PlacementWire(wire.copy(), summary, [row[3] for row in rows], stream)
-            return self.snapshot
+            return self._publish(self._read_host(payload, stream), spec, stream)
+
+    def read_staged(self, host: torch.Tensor, spec: MegaMoeSpec, stream: Any) -> PlacementWire:
+        """Consume an already synchronized count readback on the compute stream."""
+        with self.lock:
+            return self._publish(host.numpy(), spec, stream)
+
+    def _publish(self, wire: np.ndarray, spec: MegaMoeSpec, stream: Any) -> PlacementWire:
+        previous = self.snapshot
+        if previous is not None and previous.stream == stream and np.array_equal(previous.wire, wire):
+            return previous
+        counts = wire[:, 3:]
+        loads = counts.reshape(spec.ep_size, spec.ep_size, spec.local_experts).sum(axis=(0, 2), dtype=np.int64)
+        start = spec.rank_id * spec.local_experts
+        active = bool(counts[:, start:start + spec.local_experts].sum(axis=0, dtype=np.int64).min() > 0)
+        rows = np.column_stack((wire[:, :3], counts.sum(1, dtype=np.int64), counts.min(1),
+                                counts.max(1), loads)).tolist()
+        summary = _summarize_dynamic_rows(rows, spec, all_experts_active=active)
+        self.snapshot = PlacementWire(wire.copy(), summary, [row[3] for row in rows], stream)
+        return self.snapshot
 
     def _read_host(self, payload: torch.Tensor, stream: Any) -> np.ndarray:
         """Wait for the count exchange on its metadata stream before reading the host."""
@@ -703,7 +710,9 @@ _TENSOR_DUMP_MASK = 1 << 6
 _INVALID_COUNTS_MASK = 1 << 9
 _CHECKPOINT_MASK = 1 << 10
 _INVALID_TOPK_MASK = 1 << 11
-_INVALID_ROUTE_INPUT_MASK = _INVALID_WEIGHT_MASK | _INVALID_COUNTS_MASK | _INVALID_TOPK_MASK
+_DIRECT_REPLAY_MASK = 1 << 12
+_INVALID_DIRECT_REPLAY_MASK = 1 << 13
+_INVALID_ROUTE_INPUT_MASK = _INVALID_WEIGHT_MASK | _INVALID_COUNTS_MASK | _INVALID_TOPK_MASK | _INVALID_DIRECT_REPLAY_MASK
 
 
 def _reject_invalid_route_inputs(flags: list[int]) -> None:
@@ -716,6 +725,8 @@ def _reject_invalid_route_inputs(flags: list[int]) -> None:
     if any(flag & _INVALID_COUNTS_MASK for flag in flags):
         raise ValueError("tokens_per_expert must be an int32 or int64 histogram of shape (num_experts,) "
                          "on the route tensor device on all EP ranks")
+    if any(flag & _INVALID_DIRECT_REPLAY_MASK for flag in flags):
+        raise ValueError("Direct joint replay requires two recorded routers and one bound expert invocation on each rank")
 
 
 def _validate_route_flags(rows: list[list[int]]) -> None:
@@ -727,6 +738,8 @@ def _validate_route_flags(rows: list[list[int]]) -> None:
             raise RuntimeError("MegaMoe Tensor Dump mode differs across EP ranks")
         if any((row[2] ^ flags) & _CHECKPOINT_MASK for row in rows):
             raise RuntimeError("MegaMoe checkpoint context differs across EP ranks")
+        if any((row[2] ^ flags) & _DIRECT_REPLAY_MASK for row in rows):
+            raise RuntimeError("MegaMoe direct joint replay mode differs across EP ranks")
         raise RuntimeError("MegaMoe autograd participation differs across EP ranks")
 
 
@@ -1142,14 +1155,15 @@ def _prepare_dynamic_route(
 
 def _prepare_placed_route(hidden, ids, spec, workspace, permuted, counts, gathered,
                           work, stream, prepare_workspace, select_placement, autograd_mask=0,
-                          placement_wire_cache=None, *, inverse=None):
+                          placement_wire_cache=None, *, inverse=None, snapshot=None):
     """Select a per-call route between count validation and capacity commitment."""
     if work is not None:
         work.wait()
     if permuted is not None:
         inverse = permuted[1]
-    if placement_wire_cache is not None:
-        snapshot = placement_wire_cache.read(gathered, spec, stream)
+    if snapshot is not None or placement_wire_cache is not None:
+        if snapshot is None:
+            snapshot = placement_wire_cache.read(gathered, spec, stream)
         summary = snapshot.summary
         host_rows = None
         metadata = None
@@ -1170,7 +1184,7 @@ def _prepare_placed_route(hidden, ids, spec, workspace, permuted, counts, gather
                 raise
             selected = None
     if selected is None:
-        if placement_wire_cache is not None:
+        if snapshot is not None:
             metadata = snapshot.ordinary_metadata(spec, hidden)
         prepare_workspace(summary.plan_tokens, summary.maximum)
         permuted = _materialize_route_permutation(hidden, ids, spec, workspace, permuted)
