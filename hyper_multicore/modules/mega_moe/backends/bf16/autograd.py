@@ -139,7 +139,9 @@ def _restore_unweighted_output(rows: torch.Tensor, mapping: torch.Tensor, top_k:
     return multicore_ops.moe_token_permute_grad(rows, mapping, rows.shape[0] // top_k, top_k)
 
 
-def _stage_backward_source(ctx: Any, grad_output: Any, permutation_inputs: tuple[Any, ...]) -> tuple[Any, Any]:
+def _stage_backward_source(
+    ctx: Any, grad_output: Any, permutation_inputs: tuple[Any, ...], saved: _SavedBackwardState | None = None,
+) -> tuple[Any, Any]:
     """Stage backward tokens and probabilities before expert scratch allocation."""
     if ctx.plan.spec.apply_probs_before_fc2:
         mapping, probs = permutation_inputs
@@ -152,13 +154,19 @@ def _stage_backward_source(ctx: Any, grad_output: Any, permutation_inputs: tuple
                 grad_output.contiguous(), mapping, probs, source,
                 ctx.workspace.probabilities(ctx.plan.spec).slice(ctx.source_rows))
         return source, None
-    if getattr(ctx.plan.spec, "dispatch_mode", "push") == "push":
-        return grad_output, None
-    source = _workspace_tensor(ctx.workspace.source_buffer, "source_buffer")[:ctx.source_rows]
-    if not ctx.has_unpermute:
-        source.copy_(grad_output)
-        return source, None
+    if ctx.plan.spec.dispatch_mode == "push":
+        if not ctx.has_unpermute:
+            return grad_output, None
+        source = grad_output.new_empty((ctx.source_rows, ctx.plan.spec.hidden_size))
+    else:
+        source = _workspace_tensor(ctx.workspace.source_buffer, "source_buffer")[:ctx.source_rows]
+        if not ctx.has_unpermute:
+            source.copy_(grad_output)
+            return source, None
     mapping, expert_output, probs = permutation_inputs
+    if expert_output is None:
+        # Ranks without source rows can still owe Combine sends to other ranks.
+        expert_output = _recompute_gmm2(ctx.plan, saved, ctx.workspace)[:ctx.source_rows]
     grad_probs = torch.empty_like(probs)
     if ctx.source_rows:
         multicore_ops.mega_moe_unpermute_grad_out(expert_output, grad_output, mapping, probs, source, grad_probs)
@@ -350,7 +358,7 @@ def _save_forward_state(
     if ctx.has_unpermute:
         if not spec.apply_probs_before_fc2:
             probs = topk_weights.float().contiguous()
-            permutation_inputs += (output, probs)
+            permutation_inputs += (output if plan.gmm2_recompute_config is None else None, probs)
         ctx.topk_dtype = topk_weights.dtype
         if spec.apply_probs_before_fc2:
             output = _restore_unweighted_output(output, permutation_inputs[0], spec.top_k)
@@ -362,7 +370,7 @@ def _save_forward_state(
     ctx.workspace = workspace
     ctx.save_for_backward(
         saved_dispatch,
-        intermediates.up_proj,
+        intermediates.up_proj if plan.gmm1_recompute_config is None else None,
         intermediates.activation,
         *owner_weights,
         *_backward_route_tensors(metadata),
@@ -500,6 +508,51 @@ def _launch_forward_kernel(
         )
 
 
+def _recompute_gmm1(
+    plan: MegaMoePlan, saved: _SavedBackwardState, workspace: MegaMoeWorkspace,
+) -> torch.Tensor:
+    """Regenerate GMM1 using the leased workspace and the owned dispatched input."""
+    up_proj = saved.dispatch.new_empty((saved.dispatch.shape[0], 2 * plan.spec.intermediate_size))
+    events = torch.zeros(plan.event_counter_bytes, dtype=torch.uint8, device=up_proj.device)
+    _launch_projection_recompute(
+        plan, saved, workspace, plan.gmm1_recompute_config, events,
+        saved.dispatch, up_proj, up_proj.new_empty((1, 1)),
+    )
+    return up_proj
+
+
+def _recompute_gmm2(
+    plan: MegaMoePlan, saved: _SavedBackwardState, workspace: MegaMoeWorkspace,
+) -> torch.Tensor:
+    """Recover unweighted expert outputs in source order for the probability gradient."""
+    down_proj = torch.empty_like(saved.dispatch)
+    events = workspace.prepare_event_counters(forward=True, counter_bytes=plan.event_counter_bytes)
+    _launch_projection_recompute(
+        plan, saved, workspace, plan.gmm2_recompute_config, events,
+        saved.activation, down_proj.new_empty((1, 1)), down_proj,
+    )
+    return _workspace_tensor(workspace.routed_buffer, "routed_buffer")
+
+
+def _launch_projection_recompute(
+    plan: MegaMoePlan, saved: _SavedBackwardState, workspace: MegaMoeWorkspace,
+    runtime: torch.Tensor, events: torch.Tensor, projection_input: torch.Tensor,
+    up_proj: torch.Tensor, down_proj: torch.Tensor,
+) -> None:
+    """Use the forward ABI with the chosen projection input in its read-only port."""
+    spec = plan.spec
+    record_plan_stream(plan, runtime, stream=workspace.lease_stream)
+    multicore_ops.mega_moe(
+        _workspace_tensor(workspace.expert_buffer, "expert_buffer"), saved.dispatch_target_off,
+        projection_input, saved.dispatch_src_off, saved.dispatch_size, saved.weight1, saved.group_list, up_proj,
+        projection_input.new_empty((1, 1)), saved.weight2, saved.group_list, down_proj,
+        _workspace_tensor(workspace.routed_buffer, "routed_buffer"),
+        saved.combine_target_off, saved.combine_src_off, saved.combine_size,
+        _kernel_workspace(workspace, spec), plan.up_proj_tiling, plan.swiglu_tiling, plan.down_proj_tiling,
+        runtime, events, spec.rank_id, spec.ep_size, spec.num_experts, spec.hidden_size, spec.plan_tokens,
+    )
+
+
 def _launch_backward_kernel(
     plan: MegaMoePlan,
     saved: _SavedBackwardState,
@@ -604,13 +657,16 @@ def _native_source(tensor: torch.Tensor) -> torch.Tensor:
 
 
 # Torch declares variadic autograd hooks; concrete functions use operator-specific signatures.
-def _validate_forward_probabilities(spec, permutation, topk_weights):
+def _validate_forward_probabilities(plan, permutation, topk_weights):
     """Check the selected probability placement before leasing a workspace."""
+    spec = plan.spec
     if topk_weights is not None and (
-        permutation is None or (spec.dispatch_mode != "pull" and not spec.apply_probs_before_fc2)
+        permutation is None or (
+            spec.dispatch_mode != "pull" and not spec.apply_probs_before_fc2 and plan.gmm2_recompute_config is None
+        )
     ):
-        raise ValueError("Integrated output unpermutation requires pull dispatch or pre-FC2 weighting, "
-                         "and an input permutation.")
+        raise ValueError("Integrated output unpermutation requires a permutation and either pull dispatch, "
+                         "pre-FC2 weighting or GMM2 recomputation.")
     if spec.apply_probs_before_fc2 and topk_weights is None:
         raise ValueError("Pre-FC2 weighting requires the original Top-K probabilities and permutation.")
 
@@ -652,7 +708,7 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
             Owned token-major rows with integrated unpermutation, otherwise expert-major rows.
         """
         spec = plan.spec
-        _validate_forward_probabilities(spec, permutation, topk_weights)
+        _validate_forward_probabilities(plan, permutation, topk_weights)
         metadata = route.for_kernel(spec.hidden_size)
         permutation_inputs = ()
         if permutation is not None:
@@ -750,7 +806,9 @@ def _backward_with_state(ctx, grad_output, saved, permutation_inputs):
             operands = binding.acquire(owner_weights, backward=True)
             acquired = True
             saved = replace(saved, weight1=operands[0], weight2=operands[1])
-        source, grad_topk_weights = _stage_backward_source(ctx, grad_output, permutation_inputs)
+        if saved.up_proj is None:
+            saved = replace(saved, up_proj=_recompute_gmm1(plan, saved, workspace))
+        source, grad_topk_weights = _stage_backward_source(ctx, grad_output, permutation_inputs, saved)
         saved_probabilities = permutation_inputs[-1] if plan.spec.apply_probs_before_fc2 else None
         permutation_inputs = permutation_inputs[:1]
         fused_owner_weights = owner_weights if acquired and binding.fused else None

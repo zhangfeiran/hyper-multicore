@@ -49,10 +49,15 @@ from hyper_multicore.modules.mega_moe.backends.bf16.forward.tiling_tables import
 )
 from hyper_multicore.modules.mega_moe.schedule import configure_expert_queues
 from hyper_multicore.scheduler.config import (
+    EVENT_INVALID_ID,
     FAST_DEPENDENCY_POLL_INTERVAL_US,
+    RuntimeConfigC,
     TaskSplitValue,
+    validate_runtime_config,
 )
 from hyper_multicore.scheduler.graph import ComputeGraph
+from hyper_multicore.scheduler.runtime import allocate_runtime_config, serialize_runtime_config
+from hyper_multicore.scheduler.worker_queues import install_strided_worker_queues
 from hyper_multicore.tasks.gmm import GroupedMatmulTaskMode
 
 from ...diagnostics import REPLICA_TRACE_STAGES, _mega_moe_owner_options, _adapt_mega_moe_diagnostic_graph
@@ -88,6 +93,8 @@ class MegaMoePlan:
     swiglu_grad_tiling: Any
     reuse_backward_dispatch: bool = False
     weight_grad_dtype: torch.dtype | None = None
+    gmm1_recompute_config: torch.Tensor | None = None
+    gmm2_recompute_config: torch.Tensor | None = None
     _recorded_streams: set = field(default_factory=set, repr=False, compare=False)
 
     @property
@@ -111,13 +118,16 @@ class MegaMoePlan:
         key = (runtime_config_tensor.device, stream.stream_id)
         if key not in self._recorded_streams:
             tensors = [value for value in vars(self).values() if isinstance(value, torch.Tensor)]
-            tensors.extend((self.fwd_runtime_config_tensor, self.bwd_runtime_config_tensor))
+            tensors.extend((self.fwd_runtime_config_tensor, self.bwd_runtime_config_tensor,
+                            self.gmm1_recompute_config, self.gmm2_recompute_config))
             for tensor in tensors:
                 if isinstance(tensor, torch.Tensor) and tensor.device.type == "npu":
                     tensor.record_stream(stream)
             self._recorded_streams.add(key)
         if (runtime_config_tensor is not self.fwd_runtime_config_tensor
-                and runtime_config_tensor is not self.bwd_runtime_config_tensor):
+                and runtime_config_tensor is not self.bwd_runtime_config_tensor
+                and runtime_config_tensor is not self.gmm1_recompute_config
+                and runtime_config_tensor is not self.gmm2_recompute_config):
             # Diagnostic buffers are per invocation and cannot share the ordinary cache.
             runtime_config_tensor.record_stream(stream)
 
@@ -318,6 +328,53 @@ def _prepare_diagnostics(
     )
 
 
+def _build_projection_recompute_config(
+    spec: MegaMoeSpec, graph: ComputeGraph, forward: RuntimeConfigC, *, down: bool = False,
+) -> RuntimeConfigC:
+    """Replay one projection and retain Combine when the source rank needs the output."""
+    projection = graph.get_op("down_proj" if down else "up_proj")
+    cubes = [index for index in forward.cube_task_indices[:forward.task_index_num[0]]
+             if forward.all_tasks[index].tiling_data_position == projection.tiling_position]
+    vectors = []
+    if down:
+        # Combine is the final forward stage. Keep its original queue order and terminal task.
+        combine_start = forward.task_num - graph.get_op("combine").task_num
+        vectors = [index for index in forward.vector_task_indices[:forward.task_index_num[1]]
+                   if index >= combine_start]
+
+    config = allocate_runtime_config(len(cubes) + len(vectors), forward.event_capacity,
+                                     spec.local_experts, forward.num_workers)
+    config.dynamic_data = forward.dynamic_data
+    config.task_validator = graph.task_validator
+    config.atomic_add_values[0] = 1
+    config.task_num = len(cubes) + len(vectors)
+    config.task_index_num[0] = len(cubes)
+    config.task_index_num[1] = len(vectors)
+    for index, original in enumerate(cubes):
+        config.all_tasks[index] = forward.all_tasks[original]
+        task = config.all_tasks[index]
+        # Port 2 is read-only in the native forward ABI. The saved input is owned by autograd.
+        task.inputs[0].input_position = 2
+        task.dependent_event = EVENT_INVALID_ID
+        if task.extra_value_1 == GroupedMatmulTaskMode.BATCHED:
+            task.extra_value_1 = GroupedMatmulTaskMode.BATCHED_READY
+        config.cube_task_indices[index] = index
+    if down:
+        # The peers still publish into symmetric storage. Keep the original entry and Combine credits.
+        config.ready_event = forward.ready_event
+        config.all_event_num_triggers[:] = forward.all_event_num_triggers[:]
+        for index, original in enumerate(vectors):
+            destination = len(cubes) + index
+            config.all_tasks[destination] = forward.all_tasks[original]
+            config.vector_task_indices[index] = destination
+        if forward.queue_layout:
+            config = install_strided_worker_queues(
+                config, vector_ready_depth=forward.worker_queues[spec.num_cube_cores].ready_depth,
+            )
+    validate_runtime_config(config, _build_task_values(spec), spec.num_cube_cores)
+    return config
+
+
 def build_mega_moe_plan(
     spec: MegaMoeSpec, device: Any, *, weight_grad_dtype: torch.dtype | None = None,
     replica_pipeline: bool = False, reserve_merge_workers: bool = False,
@@ -353,7 +410,17 @@ def build_mega_moe_plan(
                        else spec.local_experts),
         "num_cube_cores": spec.num_cube_cores,
     }
+    gmm1_recompute_config = gmm2_recompute_config = None
+    if spec.architecture == 2201 and spec.dispatch_mode == "push":
+        if spec.recompute_gmm1:
+            replay = _build_projection_recompute_config(spec, forward_graph, forward_config)
+            gmm1_recompute_config = _tensor_from_bytes(serialize_runtime_config(replay), device)
+        if spec.recompute_gmm2 and not spec.apply_probs_before_fc2:
+            replay = _build_projection_recompute_config(spec, forward_graph, forward_config, down=True)
+            gmm2_recompute_config = _tensor_from_bytes(serialize_runtime_config(replay), device)
     return MegaMoePlan(
+        gmm1_recompute_config=gmm1_recompute_config,
+        gmm2_recompute_config=gmm2_recompute_config,
         spec=spec,
         event_counter_bytes=forward_config.event_capacity * 4,
         weight_grad_dtype=weight_grad_dtype,

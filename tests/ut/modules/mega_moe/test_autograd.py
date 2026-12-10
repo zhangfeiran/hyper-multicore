@@ -317,17 +317,74 @@ class TestMegaMoeFunction(unittest.TestCase):
             self.assertEqual(saved[0].data_ptr(), down_pointers[-1])
             self.assertNotEqual(saved[0].data_ptr(), workspace.expert_buffer.data_ptr())
             self.assertEqual(saved[0].untyped_storage().nbytes(), route.expert_capacity * 4 * source.element_size())
+            self.assertEqual(saved[1] is None, plan.gmm1_recompute_config is not None)
         self.assertEqual(tuple(output.shape), (tokens * 2 if permuted else 4, 4))
         return output
 
+    def test_gmm2_saves_mapping_and_probabilities_without_the_routed_output(self) -> None:
+        """Recover the omitted expert output before staging the source gradient."""
+        spec = SimpleNamespace(dispatch_mode="push", apply_probs_before_fc2=False, hidden_size=4)
+        plan = SimpleNamespace(spec=spec, gmm1_recompute_config=None, gmm2_recompute_config=object())
+        ctx = Mock(has_unpermute=True, source_rows=2, weight_binding=None, needs_input_grad=(True,) * 9)
+        workspace = Mock()
+        dispatch = torch.arange(8.).reshape(2, 4)
+        activation = torch.empty(2, 3)
+        combine = torch.full_like(dispatch, 2)
+        mapping = torch.tensor([0, 1], dtype=torch.int32)
+        probs = torch.ones(1, 2)
+        offsets = torch.zeros(2, dtype=torch.int64)
+        metadata = function_module.RouteMetadata(
+            offsets, offsets, offsets, offsets, offsets, offsets, torch.tensor([0, 2]), 2,
+        )
+        execution = function_module._ForwardExecution(
+            dispatch, None, combine, None, None,
+            function_module._ForwardIntermediates(torch.empty(2, 6), activation, torch.empty_like(dispatch)),
+        )
+        restored = torch.zeros(1, 4)
+        loader = SimpleNamespace(npu_moe_token_unpermute=Mock(return_value=restored))
+        with patch.object(function_module, "load_torch_npu", return_value=loader):
+            result = function_module._save_forward_state(
+                ctx, plan, workspace, execution, (activation, activation), metadata, (mapping,), probs,
+            )
+        self.assertIs(result, restored)
+        saved, permutation = function_module._saved_backward_state(ctx.save_for_backward.call_args.args)
+        self.assertIs(saved.activation, activation)
+        self.assertIs(permutation[0], mapping)
+        self.assertIsNone(permutation[1])
+        self.assertIs(permutation[2], probs)
+
+        with (
+            patch.object(function_module, "_recompute_gmm2", return_value=combine) as recompute,
+            patch.object(function_module.multicore_ops, "mega_moe_unpermute_grad_out") as stage,
+        ):
+            for source_rows in (2, 0):
+                ctx.source_rows = source_rows
+                source, _ = function_module._stage_backward_source(ctx, restored, permutation, saved)
+                self.assertEqual(source.shape, (source_rows, 4))
+                recompute.assert_called_with(plan, saved, workspace)
+            self.assertEqual(recompute.call_count, 2)
+            self.assertEqual(stage.call_count, 1)
+            self.assertEqual(stage.call_args.args[0].data_ptr(), combine.data_ptr())
+
+    def test_gmm1_recompute_reads_owned_dispatch(self) -> None:
+        """Drop the projection, then recover it after later forwards reuse the workspace."""
+        self.addCleanup(DefaultDeviceType.set_device_type, DefaultDeviceType.get_device_type())
+        DefaultDeviceType.set_device_type("cpu")
+        for replay in (False, True):
+            with self.subTest(replay=replay):
+                self._check_deferred_backward(permuted=True, replay=replay, recompute_gmm1=True)
+
     def _check_deferred_backward(self, *, permuted: bool, input_grad: bool = True,
-                                vary_tokens: bool = False, replay: bool = False) -> None:
+                                vary_tokens: bool = False, replay: bool = False,
+                                recompute_gmm1: bool = False) -> None:
         """Exercise delayed backward with an optional input permutation boundary."""
         spec = SimpleNamespace(apply_probs_before_fc2=False, hidden_size=4, intermediate_size=2, rank_id=0,
-                               ep_size=2, num_experts=4, local_num_tokens=2, top_k=2,
+                               ep_size=2, num_experts=4, local_num_tokens=2, plan_tokens=2, top_k=2,
                                dispatch_mode="push", expert_weight_layout="EIO", auto_tokens=False)
         plan = SimpleNamespace(
-            spec=spec, reuse_backward_dispatch=False, weight_grad_dtype=None, event_counter_bytes=None,
+            spec=spec, reuse_backward_dispatch=False, weight_grad_dtype=None,
+            event_counter_bytes=4096 if recompute_gmm1 else None,
+            gmm1_recompute_config=object() if recompute_gmm1 else None,
         )
         for name in ("up_proj", "swiglu", "down_proj", "act_grad", "gate_grad",
                      "w1_grad", "w2_grad", "swiglu_grad"):
@@ -349,6 +406,7 @@ class TestMegaMoeFunction(unittest.TestCase):
         weight2 = torch.ones(2, 2, 4, requires_grad=True)
         down_pointers = []
         backward_capacities = []
+        recomputed_capacities = []
 
         def release_workspace(*, stream: Any = None) -> None:
             """Make accidental reads after the lease immediately observable."""
@@ -374,6 +432,12 @@ class TestMegaMoeFunction(unittest.TestCase):
             up_proj, activation, down_proj, combine = args[7], args[8], args[11], args[12]
             tag = source[0, 0].item()
             capacity = up_proj.shape[0]
+            if args[20] is not None and args[20] is plan.gmm1_recompute_config:
+                self.assertNotEqual(source.data_ptr(), workspace.expert_buffer.data_ptr())
+                self.assertTrue(torch.isfinite(source).all())
+                up_proj.fill_(tag + 10)
+                recomputed_capacities.append(capacity)
+                return
             self.assertEqual(tuple(down_proj.shape), (capacity, 4))
             self.assertEqual(tuple(activation.shape), (capacity, 2))
             self.assertEqual(tuple(dispatch.shape), (128, 4))
@@ -452,6 +516,7 @@ class TestMegaMoeFunction(unittest.TestCase):
                     self.assertTrue(torch.equal(source.grad, expected))
                 else:
                     self.assertIsNone(source.grad)
+        self.assertEqual(recomputed_capacities, list(reversed(capacities)) if recompute_gmm1 else [])
         self.assertTrue(torch.equal(weight1.grad, torch.full_like(weight1, 10.0)))
         self.assertTrue(torch.equal(weight2.grad, torch.full_like(weight2, 10.0)))
         self.assertEqual(mock_permutation.call_count, len(outputs) if permuted and input_grad else 0)

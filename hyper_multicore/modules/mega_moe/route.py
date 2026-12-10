@@ -303,7 +303,7 @@ def _permute_and_count(hidden: torch.Tensor, ids: torch.Tensor, spec: MegaMoeSpe
     """Produce the ordinary push buffer, inverse map and histogram in one NPU launch."""
     rows, inverse, counts, _ = load_torch_npu().npu_moe_init_routing_v2(
         hidden, ids.int(), active_num=ids.numel(), expert_num=spec.num_experts,
-        expert_tokens_num_type=1, expert_tokens_num_flag=True,
+        expert_tokens_num_type=1, expert_tokens_num_flag=True, quant_mode=-1,
         active_expert_range=[0, spec.num_experts], row_idx_type=0,
     )
     return (rows, inverse.reshape(-1).int().contiguous()), counts.int().contiguous()

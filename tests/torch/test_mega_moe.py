@@ -80,6 +80,16 @@ def test_mega_moe_numerical_modes(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
 
 @arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1", card_mark="allcards",
           essential_mark="unessential")
+def test_mega_moe_projection_recompute(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Compare the complete BF16 Push forward and gradients with projection replay enabled."""
+    monkeypatch.setenv("HP_MEGA_MOE_DISPATCH_MODE", "push")
+    _run_acceptance_worker(
+        monkeypatch, tmp_path, "test_projection_recompute", 2, "_test_mega_moe_dynamic_tokens.py",
+    )
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1", card_mark="allcards",
+          essential_mark="unessential")
 @pytest.mark.parametrize("dispatch_mode", ["push", "pull"])
 def test_mega_moe_native_bitwise(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, dispatch_mode: str,

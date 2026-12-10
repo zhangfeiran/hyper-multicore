@@ -23,6 +23,7 @@ import os
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -32,8 +33,9 @@ from torch.nn import functional
 from torch.utils.checkpoint import checkpoint
 
 from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, SwiGLUParameters
-from hyper_multicore.experimental import MegaMoeTuningOptions
+from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
 from hyper_multicore.modules.mega_moe import route as route_module
+from hyper_multicore.modules.mega_moe.backends.bf16 import autograd as bf16_autograd
 from tests.common.multicore._evidence_helpers import EXTENDED_LEVEL1
 from tests.common.multicore._mega_moe_utils import start_shmem_lifetime, write_evidence
 from tests.common.multicore.moe_reference import grouped_matmul
@@ -853,6 +855,96 @@ def test_numerical_modes() -> None:
                 finally:
                     layer.close()
         _assert_numerical_mode_references(references)
+        write_evidence({"status": "passed", "cases": records})
+    finally:
+        dist.destroy_process_group()
+
+
+def _projection_recompute_snapshots(
+    layer: MegaMoeExperts, weights: tuple, inputs: tuple, rank: int, device: torch.device, *, replay: bool,
+) -> tuple:
+    """Snapshot the whole training result, including a second backward on the retained graph."""
+    states, indices, probabilities, upstream = (values[rank].to(device) for values in inputs)
+    states.requires_grad_()
+    probabilities.requires_grad_()
+
+    def forward(x: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
+        return layer(x, indices, p, expert_weights=weights)
+
+    output = checkpoint(forward, states, probabilities, use_reentrant=False) if replay else forward(
+        states, probabilities)
+    operands = states, probabilities, *weights
+    first = torch.autograd.grad(output, operands, upstream, retain_graph=True)
+    second = torch.autograd.grad(output, operands, upstream)
+    return tuple(value.detach().cpu().contiguous() for value in (output, *first, *second))
+
+
+def test_projection_recompute() -> None:
+    """Verify all projection replay modes, ragged routes and retained checkpoint graphs."""
+    torch.set_num_threads(2)
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.npu.set_device(local_rank)
+    dist.init_process_group("hccl")
+    rank, world = dist.get_rank(), dist.get_world_size()
+    device = torch.device("npu", local_rank)
+    start_shmem_lifetime()
+    records = []
+    try:
+        for layout, before_fc2, scheduler in (
+            ("EIO", False, MegaMoeSchedulerOptions(lowering="dense")),
+            ("EOI", True, MegaMoeSchedulerOptions(lowering="compact", nominal_schedule=True)),
+            ("EOI", False, MegaMoeSchedulerOptions(lowering="compact", nominal_schedule=True)),
+            ("EOI", False, MegaMoeSchedulerOptions(lowering="compact", nominal_schedule=True, batch_experts=True)),
+        ):
+            weights = tuple(value[rank * 6:(rank + 1) * 6] for value in _weights(world * 6))
+            if layout == "EOI":
+                weights = tuple(value.transpose(1, 2) for value in weights)
+            weights = tuple(value.contiguous().to(device).requires_grad_() for value in weights)
+            cases = (
+                (False, _inputs([17] * world, world * 6, 2)),
+                (True, _inputs([129] + [0] * (world - 1), world * 6, 2, hot=True)),
+                (True, _inputs([0] + [129] * (world - 1), world * 6, 2, hot=True)),
+            )
+            reference = None
+            for up, down in ((False, False), (True, False), (False, True), (True, True)):
+                flags = {"HYPER_MULTICORE_MEGA_MOE_RECOMPUTE_GMM1": str(int(up)),
+                         "HYPER_MULTICORE_MEGA_MOE_RECOMPUTE_GMM2": str(int(down))}
+                with patch.dict(os.environ, flags):
+                    layer = MegaMoeExperts(
+                        hidden_size=_HIDDEN, intermediate_size=_INTERMEDIATE, num_experts=world * 6,
+                        top_k=2, ep_group=dist.group.WORLD,
+                        numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=before_fc2),
+                        tuning_options=MegaMoeTuningOptions(scheduler=scheduler),
+                    )
+                try:
+                    with (
+                        patch.object(bf16_autograd, "_recompute_gmm1", wraps=bf16_autograd._recompute_gmm1) as run_up,
+                        patch.object(bf16_autograd, "_recompute_gmm2", wraps=bf16_autograd._recompute_gmm2) as run_down,
+                    ):
+                        snapshots = [
+                            _projection_recompute_snapshots(layer, weights, inputs, rank, device, replay=replay)
+                            for replay, inputs in cases
+                        ]
+                    assert run_up.call_count == (2 * len(cases) if up else 0)
+                    assert run_down.call_count == (2 * len(cases) if down and not before_fc2 else 0)
+                finally:
+                    layer.close()
+                if reference is None:
+                    reference = snapshots
+                    continue
+                failures = []
+                for case, (expected, actual) in enumerate(zip(reference, snapshots)):
+                    for index, (control, candidate) in enumerate(zip(expected, actual)):
+                        if not torch.equal(control.view(torch.uint8), candidate.view(torch.uint8)):
+                            failures.append((case, index))
+                rank_failures = [None] * world
+                dist.all_gather_object(rank_failures, failures)
+                assert not any(rank_failures), (
+                    f"Projection replay mismatch {layout}/{scheduler}/up={up}/down={down}: {rank_failures}")
+                records.append({"layout": layout, "before_fc2": before_fc2, "lowering": scheduler.lowering,
+                                "batch_experts": bool(scheduler.batch_experts), "gmm1_requested": up,
+                                "gmm2_requested": down, "gmm1_hits": run_up.call_count,
+                                "gmm2_hits": run_down.call_count, "tensors_bitwise": sum(map(len, snapshots))})
         write_evidence({"status": "passed", "cases": records})
     finally:
         dist.destroy_process_group()

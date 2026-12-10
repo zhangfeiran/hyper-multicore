@@ -216,6 +216,22 @@ A2、A3 默认使用 MTE，显式请求 UDMA 时会在设备绑定时报错。
 
 两种后端均支持无梯度执行及输入、权重和路由概率的梯度计算；具体诊断能力与采集方式见[诊断指南](diagnostics.md)。
 
+### GMM 投影重算
+
+A3（arch22）BF16 普通 Push 支持两个独立开关。每个 EP rank 在构造执行器前使用相同设置。
+
+| 环境变量 | 省去持有的前向张量 | 反向补算 |
+| --- | --- | --- |
+| `HYPER_MULTICORE_MEGA_MOE_RECOMPUTE_GMM1=1` | 专家侧 `up_proj`，`expert_capacity × 2 × intermediate_size × 2 bytes` | 用已 Dispatch 的输入执行本地 GMM1。 |
+| `HYPER_MULTICORE_MEGA_MOE_RECOMPUTE_GMM2=1` | FC2 后加权时为 `dProbs` 保存的逐路由未加权输出，`local_tokens × top_k × hidden_size × 2 bytes` | 用保存的 SwiGLU 激活执行 GMM2，再沿原路由 Combine 回源 rank。 |
+
+可以同时启用。反向先恢复并消费 GMM2 的输出，再补算 GMM1。FC2 前加权的反向
+直接从激活和激活梯度计算 `dProbs`，因此该配置下 GMM2 开关不触发补算。
+
+两个开关默认关闭，适用于未设置专家落位 planner 的执行器。整层 checkpoint 仍按其
+边界执行重放。补算时重新分配对应的临时输出。整卡峰值和训练步时取决于模型的张量
+生命周期及重算配置。
+
 ## 数值配置
 
 ### 模型数学与数值语义
