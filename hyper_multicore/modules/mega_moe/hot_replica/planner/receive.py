@@ -15,6 +15,7 @@
 """Choose expert intervals directly from the receive, slot and link budgets."""
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, replace
 from heapq import heapify, heappop, heappush
 from typing import Any
@@ -67,12 +68,14 @@ def bf16_cost(
     """
     if hidden_size <= 0 or intermediate_size <= 0 or cube_cores <= 0:
         raise ValueError("hidden_size, intermediate_size and cube_cores must be positive")
-    cube_flops, exposed_bandwidth, setup_seconds = 7.4e12, 5.9e11, .0035
+    cube_flops, exposed_bandwidth = 7.4e12, 5.9e11
+    setup_seconds = .0075 if training else .0035
     if transport_engine in (None, "mte"):
         # The exposed replica matrix rate is independent of token dispatch and topology.
         exposed_bandwidth /= 8
     area = hidden_size * intermediate_size
-    rows_per_second = cube_cores * cube_flops / (6 * area)
+    flops_per_row = (18 if training else 6) * area
+    rows_per_second = cube_cores * cube_flops / flops_per_row
     edge = rows_per_second * (6 * area / exposed_bandwidth)
     phases = ((edge / 2, edge / 2), (edge / 2, edge / 4)) if training else ((edge, edge),)
     return ReplicaCost(rows_per_second * setup_seconds, phases, search_single_slot=search_single_slot)
@@ -161,18 +164,227 @@ def _prefixes(totals, loads, config, target, nodes, multiplier, prices, source_c
         yield (owner, rank, expert, cut, end), max(after), max_sent, max_received, charge
 
 
+def _compact_width(max_occupied, slots):
+    """Round active guest slot usage up to a power of two within the configured cap."""
+    return min(slots, 1 << (max_occupied - 1).bit_length()) if max_occupied > 0 else 0
+
+
+def _waterfill_expert(expert, home, weight, loads, owner_share, guest_shares):
+    """Redistribute one expert across its owner and guests to minimize sum of squared loads."""
+    owner = expert // home
+    gs = guest_shares[expert]
+    parts = [owner] + [g for g, _ in gs]
+    bg = [loads[owner] - owner_share[expert]] + [loads[g] - sh for g, sh in gs]
+    m = len(parts)
+    order = sorted(range(m), key=lambda i: (bg[i], parts[i]))
+    pref = 0
+    j = 0
+    for pos, idx in enumerate(order):
+        b = bg[idx]
+        if pos > 0 and pos * b - pref > weight:
+            break
+        pref += b
+        j = pos + 1
+    q, rem = divmod(weight + pref, j)
+    changed = False
+    for pos, idx in enumerate(order):
+        rank = parts[idx]
+        new_load = q + (1 if pos < rem else 0) if pos < j else bg[idx]
+        new_share = new_load - bg[idx]
+        if idx == 0:
+            if new_share != owner_share[expert]:
+                changed = True
+            owner_share[expert] = new_share
+        else:
+            g, old_sh = gs[idx - 1]
+            if new_share != old_sh:
+                changed = True
+            gs[idx - 1] = (g, new_share)
+        loads[rank] = new_load
+    return changed
+
+
+def _rebalance_active_experts(active_experts, home, totals, loads, owner_share, guest_shares):
+    """Run cyclic 1D water-filling passes over active experts until convergence."""
+    for _ in range(8):
+        changed = False
+        for expert in active_experts:
+            if _waterfill_expert(expert, home, totals[expert], loads, owner_share, guest_shares):
+                changed = True
+        if not changed:
+            break
+
+
+def _peak_cluster(owner, ranks, home, loads, active_experts, guest_shares):
+    """Find ranks connected to owner through positive-share active experts at peak height."""
+    thresh = loads[owner] - 1
+    adj = [[] for _ in range(ranks)]
+    for expert in active_experts:
+        o = expert // home
+        if loads[o] < thresh:
+            continue
+        for g, sh in guest_shares[expert]:
+            if sh > 0 and loads[g] >= thresh:
+                adj[o].append(g)
+                adj[g].append(o)
+    in_cluster = [False] * ranks
+    in_cluster[owner] = True
+    queue = deque([owner])
+    count = 1
+    while queue:
+        u = queue.popleft()
+        for v in adj[u]:
+            if not in_cluster[v]:
+                in_cluster[v] = True
+                count += 1
+                queue.append(v)
+    return in_cluster, count
+
+
+def _score_waterfill_budget(
+    totals, init_loads, config, budget, nodes, multiplier, prices, source_counts,
+    capacity, init_peak, best, best_seen, compare_slots,
+):
+    """Grow replica edges incrementally with exact water-filling load rebalancing."""
+    ranks, home, max_slots = config.ep_size, config.home_experts, config.replica_slots_per_rank
+    slots = budget.replica_slots_per_rank
+    if slots <= 0 or ranks <= 1:
+        return None, best, best_seen, 0
+    loads = list(init_loads)
+    mean = (sum(loads) + ranks - 1) // ranks
+    owner_share = list(totals)
+    guest_shares = [[] for _ in totals]
+    active_experts = []
+    occupied = [0] * ranks
+    has_guest = [set() for _ in range(ranks)]
+    sent, received = [0.] * ranks, [0.] * ranks
+    max_sent = max_received = 0.
+    max_width = 0
+    winner = None
+
+    for _ in range(ranks * slots):
+        cur_peak = max(loads)
+        if cur_peak <= mean:
+            break
+        pure = [r for r in range(ranks) if init_loads[r] > mean and loads[r] >= cur_peak - 1 and occupied[r] == 0]
+        pure.sort(key=lambda r: (-loads[r], r))
+        rest = [
+            r for r in range(ranks)
+            if init_loads[r] > mean and loads[r] > mean and not (loads[r] >= cur_peak - 1 and occupied[r] == 0)
+        ]
+        rest.sort(key=lambda r: (-loads[r], r))
+        donors = pure + rest
+
+        cur_tr = prices.transfer(max_sent, max_received)
+        best_key = best_move = None
+        for owner in donors:
+            in_cluster, m = _peak_cluster(owner, ranks, home, loads, active_experts, guest_shares)
+            lo = loads[owner]
+            home_experts = range(owner * home, (owner + 1) * home)
+            expert_peak_w = [
+                owner_share[e] + sum(sh for g, sh in guest_shares[e] if in_cluster[g])
+                for e in home_experts
+            ]
+            for guest in range(ranks):
+                if guest == owner or occupied[guest] >= slots or in_cluster[guest]:
+                    continue
+                lg = loads[guest]
+                if lg >= lo - 1:
+                    continue
+                charge = _transfer_charge(nodes, owner, guest, multiplier)
+                ns = max(max_sent, sent[owner] + charge)
+                nr = max(max_received, received[guest] + charge)
+                delta_tr = prices.transfer(ns, nr) - cur_tr
+                eq_drop = (lo - lg) / (m + 1)
+                deq = (m * (lo - lg)) // (m + 1)
+                if deq <= 0:
+                    continue
+                max_relief = eq_drop * prices.compute
+                if best_key is not None and max_relief - delta_tr < best_key[0]:
+                    continue
+                for offset, e in enumerate(home_experts):
+                    w_pk = expert_peak_w[offset]
+                    if w_pk <= 0 or e in has_guest[guest]:
+                        continue
+                    moved = min(deq, w_pk)
+                    relief = min(w_pk / m, eq_drop) * prices.compute
+                    local_tok = min(moved, source_counts[guest][e])
+                    key = (relief - delta_tr, -charge, local_tok, moved == w_pk, -lg, -guest, -e)
+                    if best_key is None or key > best_key:
+                        best_key = key
+                        best_move = owner, guest, e, charge, ns, nr
+            if best_move is not None:
+                break
+        if best_move is None:
+            break
+
+        owner, guest, e, charge, max_sent, max_received = best_move
+        if not guest_shares[e]:
+            active_experts.append(e)
+        guest_shares[e].append((guest, 0))
+        has_guest[guest].add(e)
+        occupied[guest] += 1
+        sent[owner] += charge
+        received[guest] += charge
+        if compare_slots and occupied[guest] > max_width:
+            max_width = min(max_slots, max(1, 2 * max_width))
+
+        _rebalance_active_experts(active_experts, home, totals, loads, owner_share, guest_shares)
+        after_peak = max(loads)
+        best_seen = min(best_seen, after_peak)
+        if capacity is not None and after_peak > capacity:
+            continue
+
+        act_sent, act_recd = [0.] * ranks, [0.] * ranks
+        act_occ = [0] * ranks
+        act_we = 0.
+        act_edges = 0
+        for ex in active_experts:
+            o = ex // home
+            for g, sh in guest_shares[ex]:
+                if sh <= 0:
+                    continue
+                ch = _transfer_charge(nodes, o, g, multiplier)
+                act_sent[o] += ch
+                act_recd[g] += ch
+                act_occ[g] += 1
+                act_we += ch
+                act_edges += 1
+        if not act_edges:
+            continue
+        act_max_sent, act_max_recd = max(act_sent), max(act_recd)
+        act_width = _compact_width(max(act_occ), max_slots) if compare_slots else 0
+        delta = (after_peak - init_peak) * prices.compute + prices.setup + prices.transfer(
+            act_max_sent, act_max_recd
+        )
+        key = (delta, act_width, act_we, act_edges, after_peak)
+        if best is None or key < best:
+            best = key
+            moves = []
+            for ex in active_experts:
+                o = ex // home
+                cursor = totals[ex]
+                for g, sh in guest_shares[ex]:
+                    if sh <= 0:
+                        continue
+                    moves.append((o, g, ex, cursor - sh, cursor))
+                    cursor -= sh
+            winner = moves
+    return winner, best, best_seen, max_width
+
+
 def _select_prefixes(totals, loads, config, levels, nodes, multiplier, prices, source_counts,
-                     capacity):
+                     capacity, *, search_waterfill=False):
     """Use the native selector for the built-in score, or evaluate the Python score."""
     # A subclass can override the cost calculation used by the Python selector.
-    # pylint: disable-next=unidiomatic-typecheck
+    # pylint: disable=unidiomatic-typecheck
     if type(prices) is ReplicaCost:
         native = select_prefix(totals, source_counts, config, levels, nodes, multiplier,
-                               prices, capacity)
+                               prices, capacity, search_waterfill=search_waterfill)
         if native is not None:
             return native
     return _select_python_prefixes(totals, loads, config, levels, nodes, multiplier, prices,
-                                   source_counts, capacity)
+                                   source_counts, capacity, search_waterfill=search_waterfill)
 
 
 def _score_budget_prefixes(
@@ -205,7 +417,7 @@ def _score_budget_prefixes(
 
 
 def _select_python_prefixes(totals, loads, config, levels, nodes, multiplier, prices, source_counts,
-                            capacity):
+                            capacity, *, search_waterfill=False):
     """Score prefixes from each target and legal slot budget in Python."""
     peak = max(loads)
     best_seen = peak
@@ -222,6 +434,16 @@ def _select_python_prefixes(totals, loads, config, levels, nodes, multiplier, pr
             if winner is not None:
                 selected = winner
             # If every wide move was legal with one slot, the one-slot search is identical.
+            if width <= 1:
+                break
+    if search_waterfill:
+        for budget in budgets:
+            winner, best, best_seen, width = _score_waterfill_budget(
+                totals, loads, config, budget, nodes, multiplier, prices, source_counts,
+                capacity, peak, best, best_seen, compare_slots,
+            )
+            if winner is not None:
+                selected = winner
             if width <= 1:
                 break
     return selected, best_seen
@@ -382,11 +604,11 @@ def _normalize_counts(matrix: Any) -> tuple[tuple[int, ...], ...]:
     return tuple(map(tuple, matrix.tolist() if isinstance(matrix, np.ndarray) else matrix))
 
 
-def _search_levels(mean, peak, mandatory_limit, soft_target):
-    """Compare the mean and a looser prefix, unless a caller targets one level."""
+def _search_levels(mean, mandatory_limit, soft_target):
+    """Use the explicit target when requested, otherwise pair mean-capped search with water-filling."""
     if soft_target is not None:
         return (max(mean, soft_target),)
-    levels = (mandatory_limit, mean) if mandatory_limit is not None else (mean, (mean + peak + 1) // 2)
+    levels = (mandatory_limit, mean) if mandatory_limit is not None else (mean,)
     return tuple(dict.fromkeys(levels))
 
 
@@ -417,9 +639,11 @@ def select_replica_plan(
         _check_mandatory_lower_bound(totals, loads, config, mean, limit)
     source_counts = _normalize_counts(matrix)
     hard_limit = limit if mandatory else None
-    levels = _search_levels(mean, peak, hard_limit, soft_target)
-    selected, best_seen = _select_prefixes(totals, loads, config, levels, nodes, multiplier, prices,
-                                         source_counts, hard_limit)
+    levels = _search_levels(mean, hard_limit, soft_target)
+    selected, best_seen = _select_prefixes(
+        totals, loads, config, levels, nodes, multiplier, prices, source_counts, hard_limit,
+        search_waterfill=soft_target is None,
+    )
     if mandatory and not selected:
         selected = _repair_mandatory_capacity(totals, config, limit, nodes, multiplier, best_seen)
     return _lower(source_counts, config, totals, selected, nodes, limit) if selected else None

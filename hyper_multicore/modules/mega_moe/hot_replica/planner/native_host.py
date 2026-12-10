@@ -24,7 +24,7 @@ from typing import Any
 
 _backend = None
 _BACKEND_LOCK = Lock()
-_PLANNER_ABI = 3
+_PLANNER_ABI = 4
 
 
 def load_replica_planner(library: Path) -> None:
@@ -48,7 +48,7 @@ def load_replica_planner(library: Path) -> None:
 
 def select_prefix(
     totals: Any, counts: Any, config: Any, levels: tuple[int, ...], nodes: tuple[int, ...],
-    multiplier: float, prices: Any, capacity: int | None,
+    multiplier: float, prices: Any, capacity: int | None, *, search_waterfill: bool = False,
 ) -> tuple[list[tuple[int, int, int, int, int]], int] | None:
     """Parse the counts once and return the winning moves and best visited peak."""
     if getattr(_backend, "PLANNER_ABI", None) != _PLANNER_ABI:
@@ -56,9 +56,9 @@ def select_prefix(
     if len(prices.phases) > 2 or max(*levels, capacity or 0) > 2**30:
         return None
     ranks = config.ep_size
-    # ABI 3 reserves the row quantum argument. Source-local quotas have unit cuts.
+    # ABI 4 adds incremental water-filling alongside bounded-target prefix search.
     return _backend.select_prefix(
         tuple(totals), counts, ranks, config.replica_slots_per_rank, 1, levels,
         nodes or (0,) * ranks, prices.phases, multiplier, prices.compute, prices.setup,
-        -1 if capacity is None else capacity, prices.search_single_slot,
+        -1 if capacity is None else capacity, prices.search_single_slot, search_waterfill,
     )

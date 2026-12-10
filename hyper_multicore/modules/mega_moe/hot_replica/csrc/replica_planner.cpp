@@ -76,21 +76,6 @@ bool ReadCountMatrix(PyObject *matrix, int ranks, int experts, std::vector<Rows>
   return true;
 }
 
-using PrefixKey = std::tuple<double, int, double, size_t, int64_t>;
-
-struct PrefixSelection {
-  int64_t peak;
-  int64_t best_seen;
-  bool has_best;
-  PrefixKey best;
-  std::vector<PrefixMove> moves;
-};
-
-struct PrefixScore {
-  PyLongValue capacity;
-  double compute, setup;
-};
-
 bool ConsiderPrefixes(std::vector<PrefixMove> moves, int ranks, int slots, const PrefixScore &score,
                       const PhasePrices &phases, PrefixSelection *selection, int *width) {
   std::vector<int> occupied(ranks);
@@ -146,7 +131,8 @@ bool ParseSelectInputs(PyObject *totals, PyObject *matrix, PyObject *levels, PyO
                        const PrefixScore &score, SelectInputs *out) {
   if (quantum != 1 || !std::isfinite(multiplier) || !std::isfinite(score.compute) ||
       !std::isfinite(score.setup)) return false;
-  if (!ReadBoundedTuple(levels, 3, int64_t{3} << 30, &out->targets) ||
+  constexpr Py_ssize_t max_receive_targets = 5;
+  if (!ReadBoundedTuple(levels, max_receive_targets, int64_t{max_receive_targets} << 30, &out->targets) ||
       !ReadSearch(totals, topology, ranks, slots, &out->weights, &out->nodes) ||
       !ReadCountMatrix(matrix, ranks, out->weights.size(), &out->counts)) return false;
   return ReadPhases(phase_tuple, &out->phases);
@@ -156,12 +142,14 @@ bool ParseSelectInputs(PyObject *totals, PyObject *matrix, PyObject *levels, PyO
 
 PyObject *SelectPrefix(PyObject *, PyObject *args) {
   PyObject *totals, *matrix, *levels, *topology, *phase_tuple;
-  int ranks, slots, quantum, search_single_slot;
-  PrefixScore score;
+  int ranks, slots, quantum, search_single_slot, search_waterfill = 0;
+  PyLongValue capacity = -1;
+  PrefixScore score{};
   double multiplier;
-  if (!PyArg_ParseTuple(args, "OOiiiOOOdddLp", &totals, &matrix, &ranks, &slots, &quantum,
+  if (!PyArg_ParseTuple(args, "OOiiiOOOdddLp|p", &totals, &matrix, &ranks, &slots, &quantum,
                         &levels, &topology, &phase_tuple, &multiplier, &score.compute, &score.setup,
-                        &score.capacity, &search_single_slot)) return nullptr;
+                        &capacity, &search_single_slot, &search_waterfill)) return nullptr;
+  score.capacity = static_cast<int64_t>(capacity);
   try {
     SelectInputs inputs;
     if (!ParseSelectInputs(totals, matrix, levels, topology, phase_tuple, ranks, slots, quantum,
@@ -172,7 +160,8 @@ PyObject *SelectPrefix(PyObject *, PyObject *args) {
     const auto loads = HomeLoads(inputs.weights, inputs.weights.size() / ranks, ranks);
     const auto peak = *std::max_element(loads.begin(), loads.end());
     PrefixSelection selection{peak, peak, score.capacity < 0, {0., 0, 0., 0, peak}, {}};
-    const int compare_ranks = search_single_slot && slots > 1 ? ranks : 0;
+    const bool compare_slots = search_single_slot && slots > 1;
+    const int compare_ranks = compare_slots ? ranks : 0;
     for (const auto target : inputs.targets) {
       for (const int budget : {slots, 1}) {
         auto moves = SearchPrefixes(inputs.weights, loads, inputs.nodes, inputs.counts,
@@ -182,6 +171,16 @@ PyObject *SelectPrefix(PyObject *, PyObject *args) {
           Py_RETURN_NONE;
         }
         if (width <= 1) break;
+      }
+    }
+    if (search_waterfill) {
+      for (const int budget : {slots, 1}) {
+        int width = 0;
+        if (!SearchWaterfill(inputs.weights, loads, inputs.nodes, inputs.counts, budget, slots,
+                             multiplier, score, compare_slots, inputs.phases, &selection, &width)) {
+          Py_RETURN_NONE;
+        }
+        if (!compare_slots || width <= 1) break;
       }
     }
     return BuildPrefixResult(selection);
@@ -202,7 +201,7 @@ PyModuleDef module = {PyModuleDef_HEAD_INIT, "_replica_host", nullptr, -1, metho
 
 PyMODINIT_FUNC PyInit__replica_host() {
   PyObject *result = PyModule_Create(&module);
-  if (result != nullptr && PyModule_AddIntConstant(result, "PLANNER_ABI", 3) < 0) {
+  if (result != nullptr && PyModule_AddIntConstant(result, "PLANNER_ABI", 4) < 0) {
     Py_DECREF(result);
     return nullptr;
   }

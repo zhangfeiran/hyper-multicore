@@ -112,15 +112,18 @@ class TestHotReplicaPlacement(unittest.TestCase):
                 costs = receive.ReplicaCost(2., ((1., 4.), (1.25, 1.)), search_single_slot=bool(case % 2))
                 multiplier = 1.5 if case % 3 else 1.
                 capacity = target if case % 4 == 0 else None
-                # pylint: disable-next=protected-access
-                expected = receive._select_python_prefixes(
-                    totals, loads, config, levels, nodes, multiplier, costs, counts, capacity,
-                )
-                with self.subTest(case=case):
-                    moves, peak = native_host.select_prefix(
-                        totals, counts, config, levels, nodes, multiplier, costs, capacity,
+                for search_waterfill in (False, True):
+                    # pylint: disable-next=protected-access
+                    expected = receive._select_python_prefixes(
+                        totals, loads, config, levels, nodes, multiplier, costs, counts, capacity,
+                        search_waterfill=search_waterfill,
                     )
-                    self.assertEqual((tuple(moves), peak), (tuple(expected[0]), expected[1]))
+                    with self.subTest(case=case, search_waterfill=search_waterfill):
+                        moves, peak = native_host.select_prefix(
+                            totals, counts, config, levels, nodes, multiplier, costs, capacity,
+                            search_waterfill=search_waterfill,
+                        )
+                        self.assertEqual((tuple(moves), peak), (tuple(expected[0]), expected[1]))
             self.assertIsNone(native_host.select_prefix(
                 totals, counts, config, (2**30 + 1,), nodes, multiplier, costs, None,
             ))
