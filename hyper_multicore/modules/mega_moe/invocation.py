@@ -24,7 +24,7 @@ from .heap_manager import _HeapCapacityError
 from .hot_replica.checkpoint import agree_replay, route_record
 from .route import (
     _CHECKPOINT_MASK, _INVALID_WEIGHT_MASK, _TENSOR_DUMP_MASK, PreparedTopKRoute,
-    _materialize_route_permutation, prepare_topk_route,
+    _can_push_in_place, _materialize_route_permutation, prepare_topk_route,
 )
 
 if TYPE_CHECKING:
@@ -63,6 +63,7 @@ def prepare_expert_invocation(
     tensor_dump = placement is not None and is_tensor_dump_active()
     mask = _route_participation_mask(hidden, probs, weights, weight_error, tensor_dump)
     pull = resources.spec.dispatch_mode == "pull"
+    push_in_place = _can_push_in_place(hidden, resources.spec, resources.workspace)
     leased_workspace = None
 
     def prepare_workspace(tokens: int, received: int, *, placed: bool = False) -> None:
@@ -74,7 +75,9 @@ def prepare_expert_invocation(
             if placed:
                 placement.statistics["heap_rejections"] += 1
             raise
-        if pull:
+        if push_in_place:
+            resources.workspace.claim()
+        if pull or push_in_place:
             leased_workspace = resources.workspace
 
     record, replay = None, False
@@ -86,7 +89,8 @@ def prepare_expert_invocation(
             if replay:
                 if agree_replay(record, hidden, ids, probs, counts, resources.spec, mask):
                     placement.statistics["route_replays"] += 1
-                    yield _restore_checkpoint_route(record, hidden, ids, resources, prepare_workspace, tensor_dump)
+                    yield _restore_checkpoint_route(record, hidden, ids, resources, prepare_workspace, tensor_dump,
+                                                    claim_workspace=push_in_place)
                     return
                 placement.statistics["route_replay_misses"] += 1
                 record = None
@@ -110,7 +114,8 @@ def prepare_expert_invocation(
         if not pull and not resources.spec.auto_tokens:
             with torch.inference_mode(False):
                 resources.ensure_capacity(route.maximum_received_slots)
-        yield _record_checkpoint_route(route, record, counts, ids, mask)
+        yield _record_checkpoint_route(replace(route, workspace_claimed=leased_workspace is not None),
+                                       record, counts, ids, mask)
     finally:
         if leased_workspace is not None:
             leased_workspace.release()
@@ -123,22 +128,25 @@ def _reject_active_replica_dump(route: PreparedTopKRoute) -> None:
                            "to capture ordinary MegaMoE")
 
 
-def _restore_checkpoint_route(record, hidden, ids, resources, prepare_workspace, tensor_dump):
+def _restore_checkpoint_route(record, hidden, ids, resources, prepare_workspace, tensor_dump, *,
+                              claim_workspace=False):
     """Reuse agreed descriptors, publishing a fresh permutation if recompute is required."""
     route = replace(record.route, checkpoint_record=record, tensor_dump=tensor_dump)
     _reject_active_replica_dump(route)
     if tensor_dump:
         record.allow_activation = False
     resources.workspace.wait_for_reuse()
+    claimed = False
     if not record.allow_activation:
         with torch.inference_mode(False), torch.no_grad():
-            if resources.spec.dispatch_mode == "pull":
+            if claim_workspace or resources.spec.dispatch_mode == "pull":
                 prepare_workspace(route.metadata.plan_tokens, route.maximum_received_slots)
+                claimed = True
             binding = route.weight_binding
             virtual_ids = binding.placement.virtual_ids if binding is not None else ids
             rows, mapping = _materialize_route_permutation(hidden, virtual_ids, resources.spec, resources.workspace)
         route = replace(route, routed_tokens=rows, unpermute_mapping=mapping)
-    return route
+    return replace(route, workspace_claimed=claimed)
 
 
 def _record_checkpoint_route(route, record, counts, ids, mask):

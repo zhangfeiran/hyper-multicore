@@ -19,10 +19,16 @@ from __future__ import annotations
 import logging
 import os
 
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from functools import lru_cache
+from importlib.util import module_from_spec, spec_from_file_location
+from types import CodeType
 from typing import Any
 
 import torch
+from torch.utils import checkpoint as checkpoint_api
 
 from hyper_multicore.scheduler.config import RuntimeConfigC
 from hyper_multicore._loader import load_torch_npu
@@ -32,6 +38,7 @@ from hyper_multicore.torch import ops as multicore_ops
 from ...probability import PROBABILITY_PLANES, probability_stride
 from .plan import MegaMoePlan, record_plan_stream
 from ...route import PreparedTopKRoute, RouteMetadata, restore_topk_output
+from ...spec import _align_capacity
 from ...workspace import MegaMoeWorkspace
 
 
@@ -139,6 +146,22 @@ def _restore_unweighted_output(rows: torch.Tensor, mapping: torch.Tensor, top_k:
     return multicore_ops.moe_token_permute_grad(rows, mapping, rows.shape[0] // top_k, top_k)
 
 
+def _can_reuse_saved_up_proj(ctx: Any, saved: _SavedBackwardState, grad_output: Any) -> bool:
+    """Reuse saved up_proj storage for swiglu_grad when the graph will not replay."""
+    keep_graph = getattr(torch._C._autograd, "_get_current_graph_task_keep_graph", None)  # pylint: disable=protected-access
+    if keep_graph is None or keep_graph() or torch.is_grad_enabled() or is_tensor_dump_active():
+        return False
+    if getattr(ctx, "activation_reservation", None) is not None:
+        return False
+    up_proj = saved.up_proj
+    return (
+        up_proj.is_contiguous()
+        and up_proj.dtype == grad_output.dtype
+        and up_proj.device == grad_output.device
+        and tuple(up_proj.shape) == (saved.dispatch.shape[0], ctx.plan.spec.intermediate_size * 2)
+    )
+
+
 def _stage_backward_source(
     ctx: Any, grad_output: Any, permutation_inputs: tuple[Any, ...], saved: _SavedBackwardState | None = None,
 ) -> tuple[Any, Any]:
@@ -154,10 +177,14 @@ def _stage_backward_source(
                 grad_output.contiguous(), mapping, probs, source,
                 ctx.workspace.probabilities(ctx.plan.spec).slice(ctx.source_rows))
         return source, None
-    if ctx.plan.spec.dispatch_mode == "push":
+    if getattr(ctx.plan.spec, "dispatch_mode", "push") == "push":
         if not ctx.has_unpermute:
             return grad_output, None
-        source = grad_output.new_empty((ctx.source_rows, ctx.plan.spec.hidden_size))
+        # GMM2 recomputation writes its expert output to routed_buffer. Its gradient needs a separate destination.
+        if permutation_inputs[1] is None:
+            source = grad_output.new_empty((ctx.source_rows, ctx.plan.spec.hidden_size))
+        else:
+            source = _workspace_tensor(ctx.workspace.routed_buffer, "routed_buffer")[:ctx.source_rows]
     else:
         source = _workspace_tensor(ctx.workspace.source_buffer, "source_buffer")[:ctx.source_rows]
         if not ctx.has_unpermute:
@@ -173,11 +200,96 @@ def _stage_backward_source(
     return source, grad_probs.to(ctx.topk_dtype) if ctx.needs_input_grad[7] else None
 
 
+@lru_cache(maxsize=1)
+def _checkpoint_pack_signatures():
+    """Resolve the private hook identities only on the qualified Torch ABI."""
+    if torch.__version__.split("+")[0] != "2.7.1":
+        return None
+    try:
+        _, adapter = get_multicore_paths()
+    except (ImportError, NativeComponentUnavailableError):
+        return None
+    checkpoint_hook = getattr(checkpoint_api, "_checkpoint_hook", None)
+    meta_extractor = getattr(checkpoint_api, "_default_meta_extractor", None)
+    if checkpoint_hook is None or meta_extractor is None:
+        return None
+
+    library = adapter.with_name("_checkpoint_pack_271.so")
+    if not library.is_file():
+        return None
+    spec = spec_from_file_location(f"{__package__}._checkpoint_pack_271", library)
+    if spec is None or spec.loader is None:
+        return None
+    try:
+        module = module_from_spec(spec)
+        spec.loader.exec_module(module)
+    except ImportError:
+        return None
+    code = next((part for part in checkpoint_hook.__init__.__code__.co_consts
+                 if isinstance(part, CodeType) and part.co_name == "pack_hook"
+                 and part.co_freevars == ("frame",)), None)
+    return (module.active_pack, meta_extractor, code) if code is not None else None
+
+
+_SINGLE_BACKWARD_PACK: ContextVar[Any] = ContextVar("hmc_single_backward_checkpoint_pack", default=None)
+
+
+def checkpoint_with_single_backward(function: Any, *args: Any, context_fn: Any = None, **kwargs: Any) -> Any:
+    """Use Torch checkpoint with a caller guarantee that the graph is used once."""
+    options = {} if context_fn is None else {"context_fn": context_fn}
+    if (os.environ.get("HMC_A3_SKIP_FIRST_F_SAVE") != "1" or kwargs.get("use_reentrant") is not False
+            or torch.compiler.is_compiling() or kwargs.get("debug", False)
+            or getattr(checkpoint_api, "_checkpoint_debug_enabled", False)
+            or torch._C._current_graph_task_id() != -1):  # pylint: disable=protected-access
+        return checkpoint_api.checkpoint(function, *args, **options, **kwargs)
+    signatures = _checkpoint_pack_signatures()
+    if signatures is None or signatures[0]() is not None:
+        return checkpoint_api.checkpoint(function, *args, **options, **kwargs)
+
+    @contextmanager
+    def _forward_context(context: Any) -> Any:
+        """Bind the active Torch checkpoint pack hook during first forward."""
+        # Torch installs its pack hook before entering the caller context.
+        pack = signatures[0]()
+        with context:
+            token = _SINGLE_BACKWARD_PACK.set(pack)
+            try:
+                yield
+            finally:
+                _SINGLE_BACKWARD_PACK.reset(token)
+
+    def _contexts() -> tuple[Any, Any]:
+        """Wrap caller checkpoint contexts so first forward marks its pack hook."""
+        if context_fn is None:
+            return _forward_context(nullcontext()), nullcontext()
+        forward, replay = context_fn()
+        return _forward_context(forward), replay
+
+    return checkpoint_api.checkpoint(function, *args, context_fn=_contexts, **kwargs)
+
+
+def _checkpoint_storage_supported(spec, tensor):
+    return (spec.architecture == 2201 and spec.dispatch_mode == "push" and not spec.apply_probs_before_fc2
+            and spec.dispatch_split == 128 and spec.transport_engine == "mte"
+            and tensor.dtype == torch.bfloat16 and tensor.device.type == "npu"
+            and not is_tensor_dump_active())
+
+
+def _skip_first_forward_save(spec, tensor):
+    pack = _SINGLE_BACKWARD_PACK.get()
+    if pack is None or not _checkpoint_storage_supported(spec, tensor):
+        return False
+    active_pack, metadata, original = _checkpoint_pack_signatures()
+    return (active_pack() is pack and getattr(pack, "__code__", None) is original
+            and pack.__closure__[0].cell_contents.metadata_fn is metadata)
+
+
 def _allocate_forward_intermediates(
     spec: Any,
     capacity: int,
     routed_tokens: Any,
     dispatch: Any,
+    *, skip_first_save: bool = False,
 ) -> _ForwardIntermediates:
     """Allocate outputs whose received rows are overwritten before use."""
     # GMM and SwiGLU cover the received prefix; an empty rank reads no rows.
@@ -191,7 +303,13 @@ def _allocate_forward_intermediates(
         dtype=routed_tokens.dtype,
         device=routed_tokens.device,
     )
-    return _ForwardIntermediates(up_proj, activation, torch.empty_like(dispatch[:capacity]))
+    padded = _align_capacity(capacity) if skip_first_save else 0
+    if skip_first_save and dispatch.is_contiguous() and 2 * padded <= dispatch.shape[0]:
+        # The first forward only needs the metadata of this tensor after Combine.
+        down_proj = dispatch[-padded:][:capacity]
+    else:
+        down_proj = torch.empty_like(dispatch[:capacity])
+    return _ForwardIntermediates(up_proj, activation, down_proj)
 
 
 def _allocate_backward_intermediates(
@@ -204,6 +322,7 @@ def _allocate_backward_intermediates(
     *, weight_grad_dtype: torch.dtype | None = None,
     group_list: torch.Tensor | None = None,
     all_experts_active: bool = False,
+    reusable_swiglu_grad: Any | None = None,
 ) -> _BackwardIntermediates:
     """Allocate overwritten activations and zero-safe expert gradients."""
     if group_list is None:
@@ -220,10 +339,14 @@ def _allocate_backward_intermediates(
         dtype=grad_output.dtype,
         device=grad_output.device,
     )
-    swiglu_grad = torch.empty(
-        (capacity, spec.intermediate_size * 2),
-        dtype=grad_output.dtype,
-        device=grad_output.device,
+    swiglu_grad = (
+        reusable_swiglu_grad
+        if reusable_swiglu_grad is not None
+        else torch.empty(
+            (capacity, spec.intermediate_size * 2),
+            dtype=grad_output.dtype,
+            device=grad_output.device,
+        )
     )
     gate_dx = reusable_dispatch if reusable_dispatch is not None else torch.empty(
         (capacity, spec.hidden_size),
@@ -260,6 +383,7 @@ def _prepare_forward_execution(
     plan: MegaMoePlan,
     routed_tokens: Any,
     capacity: int,
+    *, skip_first_save: bool = False,
 ) -> _ForwardExecution:
     """Resolve workspace, event counters, and intermediate tensors for forward."""
     dispatch, source = _dispatch_and_source(plan.spec, workspace, routed_tokens, capacity)
@@ -275,6 +399,7 @@ def _prepare_forward_execution(
             capacity,
             routed_tokens,
             dispatch,
+            skip_first_save=skip_first_save,
         ),
     )
 
@@ -285,6 +410,7 @@ def _prepare_backward_execution(
     saved: _SavedBackwardState,
     grad_output: Any,
     *, owner_weights: tuple[torch.Tensor, ...] | None = None,
+    reusable_swiglu_grad: Any | None = None,
 ) -> _BackwardExecution:
     """Resolve workspace, event counters, and intermediate tensors for backward."""
     dispatch = (torch.empty_like(saved.dispatch) if plan.spec.dispatch_mode == "pull"
@@ -311,6 +437,7 @@ def _prepare_backward_execution(
                                else weights[0].dtype),
             group_list=groups,
             all_experts_active=bool(saved.all_experts_active.item()),
+            reusable_swiglu_grad=reusable_swiglu_grad,
         ),
     )
 
@@ -342,11 +469,12 @@ def _save_forward_state(
     metadata: RouteMetadata,
     permutation_inputs: tuple[Any, ...],
     topk_weights: torch.Tensor | None,
+    *, skip_first_save: bool = False,
 ) -> Any:
     """Restore the owned output and save its backward state in the existing call."""
     spec = plan.spec
     output = execution.combine[:ctx.source_rows]
-    if not spec.apply_probs_before_fc2:
+    if not spec.apply_probs_before_fc2 and not skip_first_save:
         output = output.clone()
     intermediates = execution.intermediates
     if spec.dispatch_mode == "pull":
@@ -354,7 +482,8 @@ def _save_forward_state(
     else:
         # Combine has consumed down_proj before SHMEM dispatch is reused.
         saved_dispatch = intermediates.down_proj
-        saved_dispatch.copy_(execution.dispatch[:metadata.expert_capacity])
+        if not skip_first_save:
+            saved_dispatch.copy_(execution.dispatch[:metadata.expert_capacity])
     if ctx.has_unpermute:
         if not spec.apply_probs_before_fc2:
             probs = topk_weights.float().contiguous()
@@ -364,6 +493,8 @@ def _save_forward_state(
             output = _restore_unweighted_output(output, permutation_inputs[0], spec.top_k)
         elif ctx.source_rows:
             output = load_torch_npu().npu_moe_token_unpermute(output, permutation_inputs[0], probs=probs)
+        elif skip_first_save:
+            output = output.new_empty(output.shape)
         else:
             output = output[:0]
     ctx.plan = plan
@@ -660,13 +791,8 @@ def _native_source(tensor: torch.Tensor) -> torch.Tensor:
 def _validate_forward_probabilities(plan, permutation, topk_weights):
     """Check the selected probability placement before leasing a workspace."""
     spec = plan.spec
-    if topk_weights is not None and (
-        permutation is None or (
-            spec.dispatch_mode != "pull" and not spec.apply_probs_before_fc2 and plan.gmm2_recompute_config is None
-        )
-    ):
-        raise ValueError("Integrated output unpermutation requires a permutation and either pull dispatch, "
-                         "pre-FC2 weighting or GMM2 recomputation.")
+    if topk_weights is not None and permutation is None:
+        raise ValueError("Integrated output unpermutation requires an input permutation.")
     if spec.apply_probs_before_fc2 and topk_weights is None:
         raise ValueError("Pre-FC2 weighting requires the original Top-K probabilities and permutation.")
 
@@ -737,11 +863,13 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
                 acquired = True
             # Dispatch and combine overwrite disjoint route ranges before consumers run.
             capacity = metadata.expert_capacity
+            skip_first_save = ctx.has_unpermute and _skip_first_forward_save(spec, routed_tokens)
             execution = _prepare_forward_execution(
                 workspace,
                 plan,
                 routed_tokens,
                 capacity,
+                skip_first_save=skip_first_save,
             )
             if spec.apply_probs_before_fc2:
                 probs = topk_weights.float().contiguous()
@@ -758,6 +886,7 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
             launched = True
             return _save_forward_state(
                 ctx, plan, workspace, execution, owner_weights, metadata, permutation_inputs, topk_weights,
+                skip_first_save=skip_first_save,
             )
         finally:
             if acquired:

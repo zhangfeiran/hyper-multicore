@@ -204,6 +204,11 @@ def _get_mega_bank(hidden, owner, *, tokens, received, preferred_receive=None, p
 class PlacementResources:
     """Select BF16 routes and own their lazy expert bank."""
 
+    replica_slots_per_rank: int | None = None
+    bf16_partials: bool = False
+    prefer_bf16_partials: bool = False
+    requires_fused_return: bool = False
+
     def __init__(self, parent: Any, specification: dict[str, Any], shared: bool, *,
                  bf16_partials: bool = False, rank_nodes: tuple[int, ...] = ()) -> None:
         """Attach lazy placement resources to one existing BF16 owner."""
@@ -411,7 +416,10 @@ class PlacementResources:
     def bank_extent(self) -> int:
         """Keep the guest partial suffix aligned without overlapping weights."""
         spec = self.parent.spec
-        extent = (3 if self._uses_fp32_partials() else 2) * spec.local_experts
+        slots = spec.local_experts
+        if self.replica_slots_per_rank is not None and self.requires_fused_return and supports_bounded_placement(spec):
+            slots = replica_slot_budget(slots, self.replica_slots_per_rank)
+        extent = (3 if self._uses_fp32_partials() else 2) * slots
         if extent % 2 and self.requires_fused_return and spec.hidden_size * spec.intermediate_size % 2:
             # One BF16 expert record makes the end of both allocations a valid FP32 base.
             extent += 1

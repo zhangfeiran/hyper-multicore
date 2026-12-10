@@ -15,6 +15,7 @@
 """BF16 autograd launch and restoration over the common invocation lifecycle."""
 from typing import Any, TYPE_CHECKING
 import torch
+from hyper_multicore.diagnostics.api import is_tensor_dump_active
 
 from ...hot_replica.checkpoint import ActivationReservation
 
@@ -35,6 +36,7 @@ def forward(
     """Launch BF16 experts over the route prepared by the frontend."""
     del module
     pull = resources.spec.dispatch_mode == "pull"
+    claimed = pull or getattr(route, "workspace_claimed", False)
     before_fc2 = resources.spec.apply_probs_before_fc2
     binding = route.weight_binding
     plan_options = {} if binding is None else _replica_plan_options(binding, resources.spec.num_experts)
@@ -47,7 +49,7 @@ def forward(
             save = _save_replay_activations(record, plan.spec, route, hidden_flat, topk_weights)
         output = _execute_mega_moe_without_autograd(
             topk_weights, *weights, route, plan, resources.workspace,
-            workspace_claimed=pull, save_activation=save, **options)
+            workspace_claimed=claimed, save_activation=save, **options)
     elif record is not None and record.allow_activation:
         resources.placement.statistics["skipped_recomputes"] += 1
         return _CheckpointedMegaMoeFunction.apply(
@@ -55,11 +57,18 @@ def forward(
             record.activation, topk_weights, binding,
         ).reshape_as(hidden_states)
     else:
-        integrated_unpermute = pull or before_fc2 or plan.gmm2_recompute_config is not None
+        push_integrated = (
+            not pull and not before_fc2
+            and not getattr(route, "tensor_dump", False) and not is_tensor_dump_active()
+            and getattr(resources.spec, "auto_tokens", False)
+            and hidden_flat.device.type == "npu"
+            and getattr(resources.spec, "hidden_size", 0) * hidden_flat.element_size() % 64 == 0
+        )
+        integrated_unpermute = pull or before_fc2 or push_integrated or plan.gmm2_recompute_config is not None
         output = execute_mega_moe_with_permutation(
             hidden_flat, topk_ids, *weights, route, plan, resources.workspace,
             topk_weights=topk_weights if integrated_unpermute else None,
-            workspace_claimed=pull, **options)
+            workspace_claimed=claimed, **options)
         if not integrated_unpermute:
             output = restore_topk_output(output, route.unpermute_mapping, topk_weights)
     if binding is not None:
