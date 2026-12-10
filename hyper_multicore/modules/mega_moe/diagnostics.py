@@ -34,7 +34,7 @@ from hyper_multicore.scheduler.graph import ComputeGraph, OperatorNode, OpType
 
 MEGA_MOE_OWNER_LABEL = "Expert"
 
-# Native stage IDs mirror ops/common/mega_moe/replica_trace.h.
+# Native stage IDs mirror ops/common/mega_moe/replica_weight_ready.h.
 REPLICA_TRACE_STAGES = {
     0x10100: "ReplicaW13WeightWait",
     0x10101: "ReplicaW2WeightWait",

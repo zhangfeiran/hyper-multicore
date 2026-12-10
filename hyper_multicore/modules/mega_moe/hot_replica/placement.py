@@ -20,12 +20,10 @@ from dataclasses import dataclass
 
 import torch
 
-from hyper_multicore.modules.mega_moe.route import _permute_topk_input
-from hyper_multicore.modules.mega_moe.route_metadata import RouteMetadata
+from hyper_multicore.modules.mega_moe.route import RouteMetadata, _permute_topk_input
 
 from .planner.api import ExpertPlacement, PlacementRequest
-from .planner.capacity import ExpertReplicaConfig
-from .planner.plan import ExpertExecutionPlan, physical_replica_slots
+from .planner.plan import ExpertExecutionPlan, ExpertReplicaConfig, physical_replica_slots
 
 
 @dataclass(frozen=True)

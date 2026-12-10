@@ -21,8 +21,7 @@ from typing import Literal
 import numpy as np
 
 from .api import BasePlanner, ExpertPlacement, PlacementRequest
-from .capacity import ExpertReplicaConfig
-from .plan import ExpertExecutionPlan
+from .plan import ExpertExecutionPlan, ExpertReplicaConfig
 from .receive import ReplicaCost, bf16_cost, receive_limit, select_replica_plan
 
 

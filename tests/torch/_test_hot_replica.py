@@ -15,6 +15,7 @@
 """Two-rank Ascend 910_93 HotReplica placement and checkpoint regression."""
 from collections import defaultdict
 from contextlib import closing, contextmanager, nullcontext
+from datetime import timedelta
 from itertools import product
 import json
 import os
@@ -32,8 +33,9 @@ from hyper_multicore.experimental import (
     BasePlanner, ExpertPlacement, HotReplicaPlanner, MegaMoeTuningOptions, PlacementRequest,
 )
 from hyper_multicore.modules.mega_moe.backends.bf16 import autograd as bf16_autograd
+from hyper_multicore.modules.mega_moe.hot_replica.bf16.native import load_native_extension
 from hyper_multicore.modules.mega_moe.hot_replica.checkpoint import ReplayCheckpoint, wrap_checkpoint
-from hyper_multicore.modules.mega_moe.hot_replica.planner.capacity import ExpertReplicaConfig
+from hyper_multicore.modules.mega_moe.hot_replica.planner.plan import ExpertReplicaConfig
 from hyper_multicore.modules.mega_moe.hot_replica.planner.hot_replica import as_placement
 from hyper_multicore.modules.mega_moe.hot_replica.planner.receive import select_replica_plan
 
@@ -393,6 +395,64 @@ def test_wide_placement_and_hard_receive_limit():
                 receipts.append({"mode": mode, "protocol": protocol, "actual_slots": geometry.width,
                                  "peak_rows": geometry.peak, "fused_returns": 1})
         _receipt(rank, placements=receipts)
+
+
+def test_multirank_weight_publication_and_gradient_return():
+    """Compare home execution to repeated cross-rank replicated execution (supports SSH_STORE_PORT)."""
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.npu.set_device(local_rank)
+    timeout = timedelta(seconds=300)
+    if port := os.environ.get("SSH_STORE_PORT"):
+        store = dist.TCPStore("127.0.0.1", int(port), world_size=None, is_master=False, timeout=timeout)
+        dist.init_process_group("hccl", store=store, rank=int(os.environ["RANK"]),
+                                world_size=int(os.environ["WORLD_SIZE"]), timeout=timeout)
+    else:
+        dist.init_process_group("hccl", timeout=timeout)
+    device = torch.device("npu", local_rank)
+    try:
+        assert dist.get_world_size() == 2
+        ep_group = dist.new_group(ranks=(1, 0))
+        rank, global_rank = dist.get_rank(ep_group), dist.get_rank()
+        planner = HotReplicaPlanner(replica_slots_per_rank=1, receive_capacity_percent=100, cross_node_cost=1.5)
+        options = {"group": ep_group, "capacity_growth_factor": 1.0, "initial_capacity_factor": 2.5,
+                   "numerics": MegaMoeNumericsOptions(apply_probs_before_fc2=True)}
+        results = []
+        with (closing(_expert(512, 256, 2, 1, **options)) as home,
+              closing(_expert(512, 256, 2, 1, planner, **options)) as replica):
+            for round_index in range(3):
+                gen = torch.Generator(device="cpu").manual_seed(519 + rank)
+                x = (torch.randn((256, 512), generator=gen) * 0.02).to(device=device, dtype=torch.bfloat16)
+                x.requires_grad_()
+                weights = tuple(
+                    (torch.randn(shape, generator=gen) * 0.02 + round_index * 0.001)
+                    .to(device=device, dtype=torch.bfloat16).requires_grad_()
+                    for shape in ((2, 512, 512), (2, 256, 512))
+                )
+                probs = torch.ones((256, 1), dtype=torch.float32, device=device, requires_grad=True)
+                ids = torch.zeros((256, 1), dtype=torch.int32, device=device)
+                upstream = torch.randn((256, 512), generator=gen).to(device=device, dtype=torch.bfloat16)
+                inputs = (ids, (x, probs, *weights), upstream)
+                _compare(_train(replica, *inputs), _train(home, *inputs), rtol=.02, atol=.002)
+                placement = replica._resource_group.resources.placement  # pylint: disable=protected-access
+                assert placement.pool is not None and placement.statistics["placements"]
+                owners = placement.bounded.geometry.owners
+                assert owners == ((-1,), (0,)) and placement.pool.statistics.get("fused_gradient_returns", 0) > 0
+                shmem_rank, shmem_size = load_native_extension("_hot_replica_shared_bridge").runtime_state()
+                assert (shmem_rank, shmem_size) == (rank, 2), (rank, shmem_rank, shmem_size)
+                nodes = placement.rank_nodes
+                results.append({
+                    "ep_rank": rank, "global_rank": global_rank, "shmem_pe": shmem_rank, "world_size": shmem_size,
+                    "rank_nodes": nodes, "guest_owners": owners, "remote_edge": nodes[0] != nodes[1],
+                    "execution_modes": dict(placement.statistics), "bank_statistics": dict(placement.pool.statistics),
+                })
+            torch.npu.synchronize()
+        result = {"ep_rank": rank, "global_rank": global_rank, "rounds": results}
+        (Path(os.environ["HOT_REPLICA_TEST_RESULTS"]) / f"rank-{global_rank}.json").write_text(
+            json.dumps(result, indent=2) + "\n")
+        print("HOT_REPLICA_MULTIRANK_RESULT " + json.dumps(result), flush=True)
+        dist.destroy_process_group(ep_group)
+    finally:
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":

@@ -199,7 +199,7 @@ def load_backend(python: Path, payload: Path, common: Path, sdk: dict, backend: 
         "if sys.argv[7]:\n"
         "    sys.path.insert(0, sys.argv[8])\n"
         "    from pathlib import Path\n"
-        "    from hyper_multicore.modules.mega_moe.hot_replica.planner.native_host import load_replica_planner\n"
+        "    from hyper_multicore.modules.mega_moe.hot_replica.planner.receive import load_replica_planner\n"
         "    load_replica_planner(Path(sys.argv[7]))\n"
     )
     root = common / sdk["shmem_root"]

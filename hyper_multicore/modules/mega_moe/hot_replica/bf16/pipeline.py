@@ -28,8 +28,6 @@ from hyper_multicore.modules.mega_moe.route import _upload_route_tensor
 from hyper_multicore.scheduler.config import RuntimeConfigC
 from hyper_multicore.shmem._api import _put_sdma
 
-from .bounded_placement import supports_bounded_placement
-
 _LINE_WORDS = 16
 _LAUNCH_MAGIC = 0x4D4F4F4E45505752
 _LAUNCH_EXTENSION_VERSION = 1
@@ -37,6 +35,11 @@ _BAND_BYTES = 4 * 1024**2
 _MAX_BANDS = 64
 _MAX_EPOCH = (1 << 31) - 1
 _NO_OWNER = (1 << 64) - 1
+
+
+def supports_bounded_placement(spec: Any) -> bool:
+    """A3 MTE Push and Pull use the same agreed quota plan."""
+    return spec.architecture == 2201 and spec.transport_engine == "mte"
 
 
 def projection_shapes(hidden: int, intermediate: int, layout: str) -> tuple[tuple[int, int], tuple[int, int]]:

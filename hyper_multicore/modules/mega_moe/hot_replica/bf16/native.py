@@ -25,7 +25,7 @@ from types import ModuleType
 from hyper_multicore._loader import query_npu_arch, validate_native_compatibility
 from hyper_multicore._native_manifest import HOT_REPLICA_BF16_TARGETS, SHMEM_DEPENDENCIES, select_shmem_backend
 
-from ..planner.native_host import load_replica_planner
+from ..planner.receive import load_replica_planner
 
 
 @lru_cache(maxsize=None)

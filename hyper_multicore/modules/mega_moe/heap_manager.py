@@ -23,7 +23,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from typing import Any, NoReturn
+from typing import Any, NoReturn, Protocol
 
 import torch
 
@@ -38,8 +38,38 @@ from .spec import (
     _grow_source_capacity,
     _resolve_receive_capacity,
 )
-from .symmetric import RestartableSymmetricOwner
 from .workspace import MegaMoeWorkspace, _spec_workspace_bytes
+
+
+class RestartableSymmetricOwner(Protocol):
+    """Describe, validate and bind one owner's ordered symmetric allocations."""
+
+    capacity_floor: int
+
+    def describe_restart_allocations(
+        self, spec: MegaMoeSpec, dtype: torch.dtype, receive_capacity: int,
+    ) -> tuple[_lifecycle._AllocationReplacement, ...]:
+        """Describe replacements without changing the owner."""
+
+    def validate_restart_allocations(
+        self, spec: MegaMoeSpec, dtype: torch.dtype, current_capacity: int,
+        replacements: tuple[_lifecycle._AllocationReplacement, ...],
+    ) -> bool:
+        """Check the frozen preflight mapping and report materialization."""
+
+    def validate_restarted_allocations(
+        self, spec: MegaMoeSpec, dtype: torch.dtype, receive_capacity: int, tensors: tuple[torch.Tensor, ...],
+    ) -> None:
+        """Check this owner's result slice before any owner binds it."""
+
+    def bind_restarted_allocations(
+        self, spec: MegaMoeSpec, dtype: torch.dtype, device: Any, receive_capacity: int,
+        tensors: tuple[torch.Tensor, ...],
+    ) -> None:
+        """Publish a validated result slice."""
+
+    def close(self) -> None:
+        """Drain and release the owner's symmetric storage."""
 
 
 _HEAP_GRANULARITY_BYTES = 2 * 1024 * 1024

@@ -33,7 +33,7 @@ import torch
 from hyper_multicore import _collective, shmem
 from hyper_multicore.shmem import _lifecycle
 
-from hyper_multicore.modules.mega_moe.symmetric import agree_symmetric_teardown
+from hyper_multicore.modules.mega_moe.workspace import agree_symmetric_teardown
 
 from ..placement import _LoweredPlacement
 from .pipeline import ReplicaPipeline, projection_shapes

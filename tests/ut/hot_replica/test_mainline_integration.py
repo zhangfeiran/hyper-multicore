@@ -29,7 +29,7 @@ from hyper_multicore import MegaMoeExperts
 from hyper_multicore.experimental import HotReplicaPlanner, MegaMoeTuningOptions
 from hyper_multicore.modules.mega_moe import invocation, module, route, resources as resource_module
 from hyper_multicore.modules.mega_moe.hot_replica import checkpoint as replay
-from hyper_multicore.modules.mega_moe.hot_replica.bf16 import bank, capability, native
+from hyper_multicore.modules.mega_moe.hot_replica.bf16 import bank, native
 from hyper_multicore.modules.mega_moe.hot_replica.bf16 import resources as placement_module
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.bank import ReplicaExecutionMode
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.resources import ExpertWeightBinding, PlacementResources
@@ -89,16 +89,16 @@ def test_a3_bf16_pull_requires_runtime_row_get(tmp_path, runtime_rows, manifest_
     selected["manifest"] = {"architectures": {"arch22": architecture}}
     native._selection.cache_clear()
     with (
-        patch.object(capability, "load_torch_npu"),
-        patch.object(capability, "query_npu_arch", return_value=2201),
+        patch.object(resource_module, "load_torch_npu"),
+        patch.object(resource_module, "query_npu_arch", return_value=2201),
         patch.object(torch.npu, "get_device_name", return_value="Ascend910_9391"),
         patch.object(native, "validate_native_compatibility", return_value=selected),
-        patch.object(capability._collective, "exchange", side_effect=lambda value, **_: [value, value]),
+        patch.object(resource_module._collective, "exchange", side_effect=lambda value, **_: [value, value]),
     ):
-        assert capability.require_capability(tensor, None) == (True, (0, 0))
+        assert resource_module.require_capability(tensor, None) == (True, (0, 0))
         expected = nullcontext() if runtime_rows else pytest.raises(RuntimeError, match="runtime-row GET support")
         with expected:
-            assert capability.require_capability(tensor, None, dispatch_mode="pull") == (True, (0, 0))
+            assert resource_module.require_capability(tensor, None, dispatch_mode="pull") == (True, (0, 0))
     native._selection.cache_clear()
 
 
@@ -112,15 +112,15 @@ def test_placement_requires_a3_and_the_optional_native_artifacts(name, arch, mes
     tensor = SimpleNamespace(device=SimpleNamespace(type="npu", index=5), dtype=torch.bfloat16)
     native._selection.cache_clear()
     with (
-        patch.object(capability, "load_torch_npu"),
-        patch.object(capability, "query_npu_arch", return_value=arch),
+        patch.object(resource_module, "load_torch_npu"),
+        patch.object(resource_module, "query_npu_arch", return_value=arch),
         patch.object(torch.npu, "get_device_name", return_value=name) as device_name,
         patch.object(native, "validate_native_compatibility", return_value={
             "variant": {}, "manifest": {"architectures": {"arch22": {"npu_arch": 2201}}},
         }) as manifest,
         pytest.raises((RuntimeError, ValueError), match=message),
     ):
-        capability._require_a3(tensor)
+        resource_module._require_a3(tensor)
     device_name.assert_called_once_with(5)
     assert manifest.called == name.startswith("Ascend910_93")
 

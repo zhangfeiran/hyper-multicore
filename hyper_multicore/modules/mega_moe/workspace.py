@@ -35,8 +35,14 @@ from hyper_multicore.scheduler.config import (
 from hyper_multicore.shmem import _lifecycle
 
 from .probability import PROBABILITY_PLANES, ProbabilityPlane
-from .symmetric import agree_symmetric_teardown
 from .spec import MegaMoeSpec, _resolve_receive_capacity
+
+
+def agree_symmetric_teardown(group: Any, remaining: tuple[bool, ...], *, owner: str) -> None:
+    """Ensure peers will free the same ordered allocations, including on retry."""
+    peers = _collective.exchange(remaining, group=group, failure_prefix=f"{owner} symmetric teardown")
+    if any(peer != remaining for peer in peers):
+        raise RuntimeError(f"{owner} partial symmetric teardown differs across ranks; restart the process")
 
 # The composed Cube-only GMM and SwiGLU-grad kernels do not use these
 # tensor arguments. Keep non-empty ABI placeholders; native tiling reserves

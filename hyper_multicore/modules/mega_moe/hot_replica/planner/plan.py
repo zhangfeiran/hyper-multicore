@@ -22,7 +22,42 @@ from dataclasses import dataclass
 from functools import cached_property
 from itertools import chain
 
-from .capacity import ExpertReplicaConfig, _integer
+def _integer(value: int, name: str, minimum: int = 1) -> int:
+    """Validate one integer configuration value without accepting booleans."""
+    if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}, got {value!r}")
+    return value
+
+
+@dataclass(frozen=True)
+class ExpertReplicaConfig:
+    """Logical ownership and per-rank resident guest budget."""
+
+    num_experts: int
+    ep_size: int
+    replica_slots_per_rank: int
+
+    def __post_init__(self) -> None:
+        _integer(self.num_experts, "num_experts")
+        _integer(self.ep_size, "ep_size")
+        _integer(self.replica_slots_per_rank, "replica_slots_per_rank", 0)
+        if self.num_experts % self.ep_size:
+            raise ValueError("num_experts must be divisible by ep_size")
+
+    @property
+    def home_experts(self) -> int:
+        """Return the number of optimizer-owned experts on each rank."""
+        return self.num_experts // self.ep_size
+
+    @property
+    def slots_per_rank(self) -> int:
+        """Return the uniform home-plus-guest execution shape."""
+        return self.home_experts + self.replica_slots_per_rank
+
+    @property
+    def physical_experts(self) -> int:
+        """Return the backend's physical route-ID range."""
+        return self.ep_size * self.slots_per_rank
 
 
 def physical_replica_slots(config: ExpertReplicaConfig, rank: int, guests: Sequence[int] = ()) -> tuple[int, ...]:

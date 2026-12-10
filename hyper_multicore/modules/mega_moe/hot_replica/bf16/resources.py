@@ -16,29 +16,132 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, replace
 from hashlib import sha256
 import weakref
 from typing import Any, TYPE_CHECKING
 
+import numpy as np
 import torch
 
 from hyper_multicore import _collective
 
 from hyper_multicore.modules.mega_moe.heap_manager import _HeapCapacityError, _WorkspaceLayout
-from hyper_multicore.modules.mega_moe.route import PlacementWire, PlacementWireCache
-from hyper_multicore.modules.mega_moe.spec import _COMMUNICATION_SPLIT, _align_capacity, _resolve_receive_capacity
+from hyper_multicore.modules.mega_moe.route import (
+    PlacementWire, PlacementWireCache, RouteMetadata, _host_count_metadata, _upload_route_tensor,
+)
+from hyper_multicore.modules.mega_moe.spec import (
+    MegaMoeSpec, _COMMUNICATION_SPLIT, _align_capacity, _resolve_receive_capacity,
+)
 
 from ..checkpoint import is_checkpointing
-from ..placement import _LoweredPlacement, validate_lowered_ids, validate_quotas
+from ..placement import _LoweredPlacement, remap_expert_ids, validate_lowered_ids, validate_quotas
 from ..planner.api import BasePlanner, PlacementRequest
 from ..planner.hot_replica import HotReplicaPlanner, replica_slot_budget
-from ..planner.receive import receive_limit
+from ..planner.plan import ExpertExecutionPlan, ExpertReplicaConfig
+from ..planner.receive import ReplicaCost, receive_limit
 from .bank import ExpertWeightBinding, ReplicaExecutionMode, SharedExpertPool
-from .bounded_placement import BoundedPlacement, render_geometry, supports_bounded_placement
-from .pipeline import ReplicaPipeline, fused_replica_slots, supports_pipeline
+from .pipeline import ReplicaPipeline, fused_replica_slots, supports_bounded_placement, supports_pipeline
 
 if TYPE_CHECKING:
     from hyper_multicore.modules.mega_moe.route import _RouteSummary
+
+
+@dataclass(frozen=True)
+class _Geometry:
+    """Cached routing tables and capacity shared by calls with equal source counts."""
+
+    sorted_ids: torch.Tensor
+    counts: torch.Tensor
+    copies: torch.Tensor
+    owners: tuple[tuple[int, ...], ...]
+    width: int
+    peak: int
+    local: int
+    metadata: RouteMetadata | None
+    owner_rows: tuple[int, ...]
+    published_slots: int
+
+    def lower(self, hidden: torch.Tensor, ids: torch.Tensor, inverse: torch.Tensor | None) -> _LoweredPlacement:
+        """Remap this call's original Top-K order against the cached geometry."""
+        remapped = remap_expert_ids(hidden, ids, self.sorted_ids, inverse)
+        return _LoweredPlacement(
+            remapped, self.counts, self.copies, self.width, self.peak, self.local,
+            self.published_slots, self.owners, self.owner_rows, self.metadata,
+        )
+
+
+def render_geometry(
+    plan: ExpertExecutionPlan, spec: MegaMoeSpec, device: torch.device, maximum: int,
+    *, borrowed: int | None = None, prepare_metadata: bool = True,
+) -> _Geometry:
+    """Pack count rows and only active guest columns in the common route format."""
+    config = plan.config
+    rank, home, ranks, full = spec.rank_id, config.home_experts, config.ep_size, config.slots_per_rank
+    if borrowed is None:
+        borrowed = plan.compact_borrowed_width
+    width = home + borrowed
+    if any(expert >= 0 for row in plan.slot_to_logical for expert in row[width:]):
+        raise ValueError("render_plan cannot truncate active guest slots")
+    owners = tuple(row[home:width] for row in plan.slot_to_logical)
+    table = np.frombuffer(plan.dispatch_counts_bytes, dtype=np.int32).reshape(ranks, ranks, full)
+    if np.any(table[:, :, width:]):
+        raise ValueError("render_plan cannot truncate nonzero guest dispatch counts")
+    table = table[:, :, :width].copy().reshape(ranks, -1)
+    logical = np.asarray(plan.slot_to_logical, dtype=np.int32)[:, :width].reshape(-1)
+    slots = np.argsort(logical, kind="stable").astype(np.int32, copy=False)
+    sorted_ids = np.repeat(slots, table[rank, slots])
+    items = (sorted_ids, table, np.asarray(owners, dtype=np.int32))
+    ids, counts, copies = (_upload_route_tensor(torch.from_numpy(item), device) for item in items)
+    receive = plan.destination_loads
+    metadata = None
+    if prepare_metadata:
+        metadata = _host_count_metadata(table, spec, max(1, receive[rank]), device)
+        metadata = replace(metadata, plan_tokens=max(128, ((maximum + 127) // 128) * 128),
+                           local_num_tokens=len(sorted_ids) // spec.top_k)
+    published = max((slot + 1 for slot, expert in enumerate(owners[rank]) if expert >= 0), default=0)
+    return _Geometry(ids, counts, copies, owners, borrowed, max(receive), receive[rank], metadata,
+                     plan.destination_counts[rank][:home], published)
+
+
+class BoundedPlacement:
+    """Cache the last immutable geometry for one execution resource."""
+
+    def __init__(self, spec: MegaMoeSpec, *, replica_slots_per_rank: int | None = None,
+                 nodes: tuple[int, ...] = ()) -> None:
+        """Fix the topology and slot budget for this resource lifetime."""
+        self.spec = spec
+        slots = replica_slot_budget(spec.local_experts, replica_slots_per_rank)
+        self.config = ExpertReplicaConfig(spec.num_experts, spec.ep_size, slots)
+        self.nodes = nodes
+        self.snapshot = self.key = self.geometry = None
+
+    def clear(self) -> None:
+        """Release cached device tensors owned by the last rendered geometry."""
+        self.key = self.snapshot = self.geometry = None
+
+    def select(
+        self, hidden: torch.Tensor, ids: torch.Tensor, counts: torch.Tensor, source_rows: list[int],
+        inverse: torch.Tensor | None, prices: ReplicaCost, snapshot: PlacementWire | None = None,
+        *, planner: HotReplicaPlanner, host_rows: list[list[int]] | None = None, limit: int | None = None,
+    ) -> _LoweredPlacement | None:
+        """Choose and materialize one plan for the agreed counts and receive budget."""
+        spec = self.spec
+        if snapshot is not None:
+            wire = snapshot.wire[:, 3:]
+        elif host_rows is not None:
+            wire = np.asarray(host_rows, dtype=np.int32)[:, 3:]
+        else:
+            wire = counts.cpu().numpy()
+        stream = torch.npu.current_stream(hidden.device) if hidden.device.type == "npu" else None
+        key = (prices, hidden.device, stream, torch.is_inference_mode_enabled(), limit)
+        if self.key != key or not np.array_equal(self.snapshot, wire):
+            plan = planner._search(wire, self.config, self.nodes, prices, limit)  # pylint: disable=protected-access
+            geometry = None if plan is None else render_geometry(
+                plan, spec, hidden.device, max(source_rows) // spec.top_k, prepare_metadata=not spec.batch_experts,
+            )
+            self.key, self.snapshot, self.geometry = key, wire.copy(), geometry
+        return None if self.geometry is None else self.geometry.lower(hidden, ids, inverse)
 
 
 _SHARED_BANKS = weakref.WeakKeyDictionary()

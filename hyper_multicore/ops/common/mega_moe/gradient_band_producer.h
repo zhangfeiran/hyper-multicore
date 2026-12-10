@@ -1,24 +1,44 @@
-/**
- * Copyright 2026 Huawei Technologies Co., Ltd.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+// Copyright 2026 Huawei Technologies Co., Ltd. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
 #ifndef HMC_MOE_GRADIENT_BAND_PRODUCER_H
 #define HMC_MOE_GRADIENT_BAND_PRODUCER_H
 
-#include "replica_epoch.h"
+#include "kernel_operator.h"
 
 namespace MulticoreRuntime {
+
+constexpr uint64_t kReplicaFlagLineBytes = 64;
+constexpr uint64_t kA3EpochPollCycles = 50;
+
+__aicore__ inline void PublishReplicaEpoch(GM_ADDR address, int32_t epoch) {
+  AscendC::GlobalTensor<int32_t> flag;
+  flag.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(address), 1);
+  AscendC::PipeBarrier<PIPE_ALL>();
+  flag.SetValue(0, epoch);
+  AscendC::DataCacheCleanAndInvalid<int32_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
+                                    AscendC::DcciDst::CACHELINE_OUT>(flag);
+  AscendC::PipeBarrier<PIPE_ALL>();
+}
+
+__aicore__ inline void WaitReplicaEpoch(uint64_t address, uint64_t epoch) {
+  const auto word = reinterpret_cast<const __gm__ volatile int32_t *>(address);
+  AscendC::GlobalTensor<int32_t> flag;
+  flag.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(address), 1);
+  AscendC::DataCacheCleanAndInvalid<int32_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
+                                    AscendC::DcciDst::CACHELINE_OUT>(flag);
+  uint64_t refreshed = AscendC::GetSystemCycle();
+  while (*word < static_cast<int32_t>(epoch)) {
+    // Keep waiting lanes from continuously invalidating cache lines while a
+    // peer SDMA write or producer tile is in flight.
+    const uint64_t now = AscendC::GetSystemCycle();
+    if (now - refreshed >= kA3EpochPollCycles) {
+      AscendC::DataCacheCleanAndInvalid<int32_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
+                                        AscendC::DcciDst::CACHELINE_OUT>(flag);
+      refreshed = now;
+    }
+  }
+  AscendC::PipeBarrier<PIPE_ALL>();
+}
 
 class GradientBandProducer {
  public:

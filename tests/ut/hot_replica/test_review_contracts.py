@@ -26,7 +26,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from hyper_multicore.experimental import ExpertPlacement
-from hyper_multicore.modules.mega_moe.hot_replica.bf16 import bank, bounded_placement
+from hyper_multicore.modules.mega_moe.hot_replica.bf16 import bank, resources as replica_resources
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.bank import ExpertWeightBinding, ReplicaExecutionMode
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.resources import PlacementResources
 from hyper_multicore.modules.mega_moe.hot_replica.checkpoint import ReplayCheckpoint
@@ -86,7 +86,7 @@ def _exercise_quota_agreement(rank, rendezvous):
                 resources._select_custom(planner, request, hidden, ids, None, None, mandatory=False)
             assert resources.pool is None
 
-        lower = bounded_placement._Geometry.lower
+        lower = replica_resources._Geometry.lower
 
         def _wrong_position(geometry, *args):
             result = lower(geometry, *args)
@@ -94,7 +94,7 @@ def _exercise_quota_agreement(rank, rendezvous):
 
         planner.plan.return_value = good
         with (
-            patch.object(bounded_placement._Geometry, "lower", _wrong_position),
+            patch.object(replica_resources._Geometry, "lower", _wrong_position),
             pytest.raises(ValueError, match="rank=0.*logical expert at a source Top-K position"),
         ):
             resources._select_custom(planner, request, hidden, ids, None, None, mandatory=False)

@@ -15,16 +15,60 @@
 """Precision-independent workspace, lease and distributed resource ownership."""
 from collections.abc import Mapping
 from dataclasses import replace
+from pathlib import Path
+import socket
 from typing import Any
 import torch
 import torch.distributed as dist
 from hyper_multicore import _collective, shmem
+from hyper_multicore._loader import load_torch_npu, query_npu_arch
 from . import transport as moe_transport
 from .heap_manager import _get_heap_manager, _workspace_layout
-from .hot_replica.bf16.capability import require_capability
+from .hot_replica.bf16.native import load_replica_capabilities
 from .hot_replica.bf16.resources import PlacementResources
 from .spec import MegaMoeSpec, bind_mega_moe_spec
 from .workspace import MegaMoeWorkspace, _workspace_event_experts
+
+
+def _require_a3(tensor, *, dispatch_mode: str = "push") -> bool:
+    """Reject devices sharing arch22 unless their actual SOC is Atlas A3."""
+    if tensor.device.type != "npu" or tensor.dtype != torch.bfloat16:
+        raise ValueError("HotReplica requires BF16 input on an Atlas A3 NPU")
+    load_torch_npu()
+    index = torch.npu.current_device() if tensor.device.index is None else tensor.device.index
+    name, arch = torch.npu.get_device_name(index).lower(), query_npu_arch(index)
+    if arch != 2201 or not any(part in name for part in ("910_93", "910c")):
+        raise ValueError(f"HotReplica supports Atlas A3 only, input device {index} is {name}")
+    capabilities = load_replica_capabilities(arch)
+    if dispatch_mode == "pull" and not capabilities.get("bf16_pull_runtime_rows", False):
+        raise RuntimeError("BF16 HotReplica Pull on Ascend910_93 requires an A3 wheel with runtime-row GET support")
+    return bool(capabilities.get("bf16_replica_partials", False))
+
+
+def require_capability(
+    tensor: torch.Tensor, group: torch.distributed.ProcessGroup, *, dispatch_mode: str = "push",
+) -> tuple[bool, tuple[int, ...]]:
+    """Agree on the device artifacts and node labels before planning any route."""
+    local_error, bf16_partials = None, False
+    try:
+        bf16_partials = _require_a3(tensor, dispatch_mode=dispatch_mode)
+    except Exception as error:  # pylint: disable=broad-exception-caught
+        local_error = error
+    try:
+        node = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+    except OSError:
+        node = ""
+    failure = None if local_error is None else _collective.failure_report(local_error)
+    reports = _collective.exchange(
+        (bf16_partials, node or socket.gethostname(), failure), group=group,
+        failure_prefix="HotReplica capability failed while converging ranks",
+    )
+    capabilities, nodes, failures = zip(*reports)
+    if any(failure is not None for failure in failures):
+        details = _collective.format_collective_failures(failures)
+        raise RuntimeError(f"HotReplica capability failed on {details}") from local_error
+    labels = {node: rank for rank, node in enumerate(dict.fromkeys(nodes))}
+    return all(capabilities), tuple(labels[node] for node in nodes)
 
 class _MegaMoeExecutionResources:
     """Own one shape-bound plan and workspace in the shared SHMEM lifecycle."""

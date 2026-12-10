@@ -16,8 +16,7 @@
 
 from __future__ import annotations
 
-from .capacity import ExpertReplicaConfig
-from .plan import ExpertExecutionPlan, physical_replica_slots
+from .plan import ExpertExecutionPlan, ExpertReplicaConfig, physical_replica_slots
 
 
 class ReplicaCapacityError(ValueError):

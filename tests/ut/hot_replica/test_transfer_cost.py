@@ -19,7 +19,7 @@ from dataclasses import replace
 import pytest
 
 from hyper_multicore.modules.mega_moe.hot_replica.planner.api import PlacementRequest
-from hyper_multicore.modules.mega_moe.hot_replica.planner.capacity import ExpertReplicaConfig
+from hyper_multicore.modules.mega_moe.hot_replica.planner.plan import ExpertReplicaConfig
 from hyper_multicore.modules.mega_moe.hot_replica.planner.hot_replica import HotReplicaPlanner, as_placement
 from hyper_multicore.modules.mega_moe.hot_replica.planner.receive import ReplicaCost, bf16_cost, select_replica_plan
 
@@ -98,10 +98,10 @@ def test_equal_replica_cost_prefers_fewer_cross_node_token_rows():
 def test_automatic_budget_can_choose_a_separate_single_slot_trajectory():
     """A full-budget trajectory can miss a cheaper physical width at the same exposed cost."""
     counts = (
-        (8, 14, 9, 13, 22, 23, 17, 21, 22, 15, 4, 6),
-        (9, 6, 1, 18, 23, 17, 1, 23, 10, 1, 1, 18),
-        (15, 16, 16, 5, 1, 16, 2, 5, 2, 19, 2, 21),
-        (7, 12, 3, 18, 7, 18, 19, 1, 19, 2, 13, 21),
+        (2, 20, 9, 3, 17, 0, 20, 2, 3, 0, 20, 20),
+        (0, 0, 17, 17, 20, 0, 3, 20, 0, 5, 3, 5),
+        (3, 5, 1, 0, 0, 5, 0, 0, 1, 0, 0, 3),
+        (0, 17, 17, 1, 20, 1, 0, 17, 5, 20, 20, 0),
     )
     budget = ExpertReplicaConfig(12, 4, 3)
     prices = ReplicaCost(setup=1., phases=((3., 3.),))
@@ -114,45 +114,26 @@ def test_automatic_budget_can_choose_a_separate_single_slot_trajectory():
 
 
 def test_automatic_waterfill_handles_heavy_and_moderate_skew_across_scales():
-    """Incremental water-filling finds the peak-vs-copy optimum without hardcoded gates."""
-    nodes = (0,) * 16 + (1,) * 16
-    config = ExpertReplicaConfig(96, 32, 3)
-    prices = bf16_cost(5120, 1792, 24, True, search_single_slot=True)
-    planner = HotReplicaPlanner()
-
-    # EP32 rho=4 (T=4K): avoid both 1-edge 81,920 and 29-edge mean fragmentation.
-    row4 = (341 + 33 * 93, 341, 341) + (308,) * 93
-    counts4 = (row4,) * 32
-    mean4 = sum(row4)
-    plan4 = select_replica_plan(counts4, config, nodes=nodes, prices=prices)
-    request4 = PlacementRequest(counts4, 4 * mean4, mean4 * 32, 0, 5120, 1792, 24, True, rank_nodes=nodes)
-    plan4.validate()
-    assert max(plan4.destination_loads) <= 40000
-    assert sum(plan4.replica_slots_used) <= 12
-    assert planner.plan(request4) == as_placement(plan4)
-
-    # EP32 rho=2 (T=4K): do not stall at the 1-edge 49,152 midpoint cliff.
-    row2 = (341 + 11 * 93, 341, 341) + (330,) * 93
-    counts2 = (row2,) * 32
-    plan2 = select_replica_plan(counts2, config, nodes=nodes, prices=prices)
-    plan2.validate()
-    assert max(plan2.destination_loads) <= 38000
-    assert 3 <= sum(plan2.replica_slots_used) <= 8
-
-    # EP32 rho=6 (T=4K): avoid 29+ copy fragmentation and keep cold guests from relaying.
-    row6 = (341 + 55 * 93, 341, 341) + (286,) * 93
-    counts6 = (row6,) * 32
-    plan6 = select_replica_plan(counts6, config, nodes=nodes, prices=prices)
-    plan6.validate()
-    assert max(plan6.destination_loads) <= 42000
-    assert sum(plan6.replica_slots_used) <= 16
-    owners6 = {e // 3 for row in plan6.slot_to_logical for e in row[3:] if e >= 0}
-    assert owners6 == {0}
-
-    # EP32 rho=8 small-batch (T=1K): adapt above 1.5x mean when edge/mean is large.
-    row8_small = (85 + 19 * 93, 85, 85) + (66,) * 93
-    counts8_small = (row8_small,) * 32
-    plan8_small = select_replica_plan(counts8_small, config, nodes=nodes, prices=prices)
-    plan8_small.validate()
-    assert max(plan8_small.destination_loads) <= 16000
-    assert sum(plan8_small.replica_slots_used) <= 8
+    """Exact water-filling targets find the peak-vs-copy optimum across skew regimes."""
+    nodes, config = (0,) * 16 + (1,) * 16, ExpertReplicaConfig(96, 32, 3)
+    prices, planner = bf16_cost(5120, 1792, 24, True, search_single_slot=True), HotReplicaPlanner()
+    cases = (
+        # (hot_base, delta_per_cold, cold, max_peak, min_edges, max_edges, check_planner, check_owner0)
+        (341, 33, 308, 40000, 1, 12, True, False),   # EP32 rho=4 T=4K
+        (341, 11, 330, 38000, 3, 8, False, False),   # EP32 rho=2 T=4K
+        (341, 55, 286, 42000, 1, 16, False, True),   # EP32 rho=6 T=4K
+        (85, 19, 66, 16000, 1, 8, False, False),     # EP32 rho=8 T=1K
+    )
+    for base, step, cold, max_peak, min_edges, max_edges, check_planner, check_owner0 in cases:
+        row = (base + step * 93, base, base) + (cold,) * 93
+        counts = (row,) * 32
+        plan = select_replica_plan(counts, config, nodes=nodes, prices=prices)
+        plan.validate()
+        assert max(plan.destination_loads) <= max_peak
+        assert min_edges <= sum(plan.replica_slots_used) <= max_edges
+        if check_planner:
+            mean = sum(row)
+            req = PlacementRequest(counts, 4 * mean, mean * 32, 0, 5120, 1792, 24, True, rank_nodes=nodes)
+            assert planner.plan(req) == as_placement(plan)
+        if check_owner0:
+            assert {e // 3 for r in plan.slot_to_logical for e in r[3:] if e >= 0} == {0}

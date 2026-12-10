@@ -27,9 +27,9 @@ from unittest.mock import patch
 import torch
 
 from hyper_multicore.experimental import HotReplicaPlanner, PlacementRequest
-from hyper_multicore.modules.mega_moe.hot_replica.bf16.bounded_placement import render_geometry
-from hyper_multicore.modules.mega_moe.hot_replica.planner.capacity import ExpertReplicaConfig
-from hyper_multicore.modules.mega_moe.hot_replica.planner import hot_replica, native_host, receive
+from hyper_multicore.modules.mega_moe.hot_replica.bf16.resources import render_geometry
+from hyper_multicore.modules.mega_moe.hot_replica.planner.plan import ExpertReplicaConfig
+from hyper_multicore.modules.mega_moe.hot_replica.planner import hot_replica, receive
 from hyper_multicore.modules.mega_moe.hot_replica.planner.receive import receive_limit, select_replica_plan
 
 
@@ -88,10 +88,10 @@ class TestHotReplicaPlacement(unittest.TestCase):
 
     def test_compiled_prefix_selector_matches_python(self) -> None:
         """Use the production extension and compare exact moves, including tie-breaking."""
-        planner_dir = Path(native_host.__file__).parents[1]
+        planner_dir = Path(receive.__file__).parents[1]
         rng = Random(64)
         config = ExpertReplicaConfig(12, 4, 2)
-        with tempfile.TemporaryDirectory() as directory, patch.object(native_host, "_backend", None):
+        with tempfile.TemporaryDirectory() as directory, patch.object(receive, "_backend", None):
             library = planner_dir.parents[2] / "host/_replica_host.so"
             if (planner_dir / "csrc/replica_planner.cpp").is_file():
                 build = [sys.executable, str(planner_dir / "build.py"), "--phase", "planner", "--output-dir", directory]
@@ -99,9 +99,9 @@ class TestHotReplicaPlacement(unittest.TestCase):
                 library = Path(directory) / library.name
             elif not library.is_file():
                 self.skipTest("Installed wheel has no optional A3 Host Planner")
-            with patch.object(native_host, "_PLANNER_ABI", -1), self.assertRaisesRegex(RuntimeError, "ABI mismatch"):
-                native_host.load_replica_planner(library)
-            native_host.load_replica_planner(library)
+            with patch.object(receive, "_PLANNER_ABI", -1), self.assertRaisesRegex(RuntimeError, "ABI mismatch"):
+                receive.load_replica_planner(library)
+            receive.load_replica_planner(library)
             for case in range(80):
                 counts = tuple(tuple(rng.randrange(12) for _ in range(12)) for _ in range(4))
                 totals = tuple(map(sum, zip(*counts)))
@@ -112,18 +112,15 @@ class TestHotReplicaPlacement(unittest.TestCase):
                 costs = receive.ReplicaCost(2., ((1., 4.), (1.25, 1.)), search_single_slot=bool(case % 2))
                 multiplier = 1.5 if case % 3 else 1.
                 capacity = target if case % 4 == 0 else None
-                for search_waterfill in (False, True):
-                    # pylint: disable-next=protected-access
-                    expected = receive._select_python_prefixes(
-                        totals, loads, config, levels, nodes, multiplier, costs, counts, capacity,
-                        search_waterfill=search_waterfill,
+                # pylint: disable-next=protected-access
+                expected = receive._select_python_prefixes(
+                    totals, loads, config, levels, nodes, multiplier, costs, counts, capacity,
+                )
+                with self.subTest(case=case):
+                    moves, peak = receive.select_prefix(
+                        totals, counts, config, levels, nodes, multiplier, costs, capacity,
                     )
-                    with self.subTest(case=case, search_waterfill=search_waterfill):
-                        moves, peak = native_host.select_prefix(
-                            totals, counts, config, levels, nodes, multiplier, costs, capacity,
-                            search_waterfill=search_waterfill,
-                        )
-                        self.assertEqual((tuple(moves), peak), (tuple(expected[0]), expected[1]))
-            self.assertIsNone(native_host.select_prefix(
+                    self.assertEqual((tuple(moves), peak), (tuple(expected[0]), expected[1]))
+            self.assertIsNone(receive.select_prefix(
                 totals, counts, config, (2**30 + 1,), nodes, multiplier, costs, None,
             ))
