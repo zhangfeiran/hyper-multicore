@@ -80,8 +80,8 @@
               },
               {
                 "path": "hyper_multicore/ops/patches/mx_quant_tail_axis_logical_worker.patch",
-                "sha256": "bc16fdc3d3b3d97daefb168fc6c7324d912d57c72f67a9df2400c36c3f52f0f5",
-                "purpose": "bind the row-only MXFP8 quantization kernel to an expert-local worker"
+                "sha256": "a4f78ec7380922c1f1d6fe70f8a6e5c46fb5a9c2295e13aa108585e8d45643d7",
+                "purpose": "bind a task-local row quantization worker and the locked alignment helper"
               }
             ],
             "upgrade_policy": "compare row and column data and scales against the CANN operators before upgrading",
