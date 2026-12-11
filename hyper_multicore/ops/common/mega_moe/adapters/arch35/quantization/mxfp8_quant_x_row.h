@@ -26,8 +26,8 @@ __aicore__ inline void QuantizeMxInputRows(GM_ADDR source, GM_ADDR output, GM_AD
   tiling.colTailLen = width;
   tiling.rowNormalBlockNum = rows_per_worker;
   tiling.rowTailLen = rows - (active - 1) * rows_per_worker;
-  // Keep the row-only provider below this task's private UB budget.
-  constexpr uint32_t kUbBytes = 64 * 1024;
+  // Budget 192 KiB of Ascend950's 248 KiB UB for the provider's double buffers.
+  constexpr uint32_t kUbBytes = 192 * 1024;
   constexpr uint32_t kUbReserve = 2048;
   constexpr uint32_t kGroupsPerTile = 8;
   constexpr uint32_t kBytesPerTile = 256 * (2 * sizeof(bfloat16_t) + 2) +
