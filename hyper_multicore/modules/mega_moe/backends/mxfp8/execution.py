@@ -144,7 +144,7 @@ class MXFP8Execution:
 
     def _allocate_weight_gradients(self, weights, dtype, device, all_experts_active):
         """Initialize only outputs that the full-K TN producers can skip."""
-        if self.placement is None:
+        if self.placement is None or self.placement.owner_rows is None:
             allocate = torch.empty if all_experts_active else torch.zeros
             return tuple(allocate(weight.logical_shape, dtype=dtype, device=device) for weight in weights)
         owners = tuple(torch.empty(weight.logical_shape, dtype=dtype, device=device) for weight in weights)
@@ -179,7 +179,7 @@ class MXFP8Execution:
         dw1, dw2 = self._allocate_weight_gradients((weight1, weight2), partial_dtype, device,
                                                    metadata.all_experts_active or bounded)
         if bounded:
-            multicore_ops.zero_empty_expert_gradients(dw1, dw2, group_list)
+            multicore_ops.zero_empty_expert_gradients(dw1, dw2, group_list[:dw1.shape[0]])
         workspace.claim()
         try:
             if not pull:
@@ -201,9 +201,11 @@ class MXFP8Execution:
             if self.placement is None:
                 self._launch(buffers, plan.backward, events, plan, direction="backward")
             else:
+                gradient_options = {"device_groups": group_list} if bounded else {}
                 with self.weight_prefetch.lease((weight1, weight2), self.placement,
                                                 backward=True) as (guests, ready), \
-                        self.gradient_pool.native_return(self.placement, plan.backward, (dw1, dw2)) as returns:
+                        self.gradient_pool.native_return(self.placement, plan.backward, (dw1, dw2),
+                                                         **gradient_options) as returns:
                     self._launch([*buffers, *guests, ready, *returns], plan.backward, events, plan, direction="backward")
             grad_hidden = multicore_ops.moe_token_permute_grad(
                 routed_buffer[:metadata.source_rows], mapping,

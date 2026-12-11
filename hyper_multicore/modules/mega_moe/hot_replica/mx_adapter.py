@@ -11,6 +11,7 @@ import torch
 from .. import route
 from ..heap_manager import _HeapCapacityError
 from .bf16.resources import _get_mega_bank, _release_mega_bank
+from .mx_fixed_route import MXFixedReplicaRoute
 from .mx_gradient import MXGradientPool
 from .mx_prefetch import MXWeightPrefetch
 from .placement import _LoweredPlacement
@@ -121,7 +122,7 @@ class MXPlacementResources:
     """Select MXFP8 routes and own their lazy prefetch and FP32 return banks."""
 
     def __init__(self, parent, *, replica_slots_per_rank=None, dedicated_bank=False, cross_node_cost=None,
-                 receive_capacity_percent=None, rank_nodes=()):
+                 receive_capacity_percent=None, rank_nodes=(), fixed_replica_experts=None):
         self.parent = parent
         self.pool = None
         self.dedicated_bank = dedicated_bank
@@ -135,6 +136,8 @@ class MXPlacementResources:
         slots = replica_slot_budget(spec.local_experts, replica_slots_per_rank)
         self.config = ExpertReplicaConfig(spec.num_experts, spec.ep_size, slots)
         self.nodes = rank_nodes or (0,) * spec.ep_size
+        self.fixed_replica_experts = fixed_replica_experts
+        self._fixed_route = None
         self._geometry_cache = OrderedDict()
         self._geometry_cache_bytes = 0
         self._previous_active = False
@@ -170,6 +173,8 @@ class MXPlacementResources:
                     raise
                 mask |= route._INVALID_COUNTS_MASK
         stream = torch.npu.current_stream(hidden.device)
+        if self.fixed_replica_experts is not None:
+            return self._prepare_fixed_route(hidden, ids, flat_ids, supplied_counts, mask, stream)
         inverse = None
         router_counts = supplied_counts is not None
         if not router_counts and hidden.shape[0] * max(spec.hidden_size, spec.top_k) <= 2**31 - 1:
@@ -209,6 +214,53 @@ class MXPlacementResources:
         return route._finalize_dynamic_route(
             permuted, counts, summary, raw, metadata, None, gathered, spec, workspace,
             hidden.device, hidden.shape[0])
+
+    def _prepare_fixed_route(self, hidden, ids, flat_ids, supplied_counts, mask, stream):
+        """Use the same fixed weight and gradient endpoints for each valid route."""
+        parent, spec = self.parent, self.parent.spec
+        workspace = parent.workspace
+        if self._fixed_route is None:
+            self._fixed_route = MXFixedReplicaRoute(self.fixed_replica_experts, spec, hidden.device)
+        fixed = self._fixed_route
+        tokens = hidden.shape[0]
+        valid = tokens <= spec.max_local_num_tokens and not (mask & route._INVALID_ROUTE_INPUT_MASK)
+        inverse = flat_ids.new_empty(0, dtype=torch.int32)
+        if valid:
+            inverse, computed = _source_indices(hidden, ids, spec)
+            if supplied_counts is None:
+                supplied_counts = computed
+        counts, payload, invalid = route._dynamic_route_payload(
+            hidden, flat_ids, spec, supplied_counts, mask, workspace, stream=stream,
+        )
+        workspace.wait_for_reuse(stream=stream)
+        gathered, work = route._start_dynamic_gather(payload, spec)
+        if work is not None:
+            work.wait()
+        active_spec = parent._route_spec(spec.ep_size * fixed.width)
+        if invalid:
+            # Preserve collective participation and reject the same wire on every device.
+            flat_ids = flat_ids[:0]
+        virtual_wire, virtual_ids = fixed.prepare(gathered, flat_ids, inverse, spec.rank_id)
+        metadata = route._bounded_route_metadata(virtual_wire, active_spec, tokens)
+        if invalid:
+            stream.synchronize()
+            raise RuntimeError("Input exceeds max_source_tokens or has invalid MegaMoe route participation")
+        cap = spec.max_receive_rows
+        placement = _LoweredPlacement(
+            virtual_ids=virtual_ids.view_as(ids), counts_by_source=virtual_wire[:, 3:], copies=fixed.copies,
+            borrowed_capacity=1, receive_capacity=cap, local_receive_capacity=cap, published_slots=1,
+            copies_by_rank=fixed.copies_by_rank, owner_rows=None, route_metadata=metadata,
+        )
+        if self.pool is None:
+            self._allocate_banks(hidden, spec.local_num_tokens, cap)
+        parent.prepare_auto_workspace(spec.local_num_tokens, cap, hidden)
+        routed, mapping = route._permute_topk_input(hidden, placement.virtual_ids)
+        self.statistics["invocations"] += 1
+        self.statistics["placements"] += 1
+        return route.PreparedTopKRoute(
+            routed, mapping, counts, metadata.combine_size.reshape(spec.ep_size, fixed.width), metadata,
+            maximum_received_slots=cap, weight_binding=MXBindings(placement, self.pool.prefetch, self.pool),
+        )
 
     def _select(self, hidden, gathered, summary, raw, source_rows, mask, stream, *, snapshot=None, use_snapshot=False):
         spec = self.parent.spec

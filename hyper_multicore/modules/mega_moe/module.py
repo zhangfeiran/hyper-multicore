@@ -211,6 +211,13 @@ class MegaMoeExperts(MulticoreModule):
         planner = tuning.expert_placement
         if planner is not None and not isinstance(planner, BasePlanner):
             raise TypeError("expert_placement must be a BasePlanner or None")
+        fixed_replicas = tuning.fixed_replica_experts
+        if fixed_replicas is not None:
+            if planner is not None:
+                raise ValueError("fixed_replica_experts supplies its own placement policy")
+            if tuning.max_receive_rows is None or tuning.max_source_tokens is None:
+                raise ValueError("Fixed replicas require both device route bounds")
+            planner = HotReplicaPlanner(replica_slots_per_rank=1)
         if tuning.replica_bank not in ("shared", "dedicated"):
             raise ValueError("replica_bank must be shared or dedicated")
         if tuning.replica_bank == "dedicated" and planner is None:
@@ -221,8 +228,9 @@ class MegaMoeExperts(MulticoreModule):
                 limit = getattr(tuning, name)
                 if type(limit) is not int or not 0 < limit <= 2**31 - _COMMUNICATION_SPLIT:
                     raise ValueError(f"{name} must be a positive INT32 bound when using bounded device routing")
-            if precision != "mxfp8" or tuning.dispatch_mode != "push" or planner is not None:
-                raise ValueError("Bounded device routing requires MXFP8 Push with home experts")
+            if (precision != "mxfp8" or tuning.dispatch_mode != "push"
+                    or (planner is not None and fixed_replicas is None)):
+                raise ValueError("Bounded device routing requires MXFP8 Push with home or fixed replica experts")
         placement_options = _placement_options(
             planner, tuning.replica_bank, precision, ep_size, num_experts,
             tuning.dispatch_mode, numerics.partial_weight_grad_dtype,
@@ -231,6 +239,7 @@ class MegaMoeExperts(MulticoreModule):
             "local_num_tokens": _align_capacity(tuning.max_source_tokens or _COMMUNICATION_SPLIT),
             "max_local_num_tokens": tuning.max_source_tokens,
             "max_receive_rows": tuning.max_receive_rows,
+            "fixed_replica_experts": fixed_replicas,
             "hidden_size": hidden_size,
             "intermediate_size": intermediate_size,
             "num_experts": num_experts,
@@ -323,6 +332,16 @@ class MegaMoeExperts(MulticoreModule):
             auto_tokens=specification.get("auto_tokens", False),
         )
         local_num_tokens = specification["local_num_tokens"]
+        copies = specification.get("fixed_replica_experts")
+        if copies is not None:
+            experts, peers = specification["num_experts"], specification["ep_size"]
+            if (not isinstance(copies, tuple) or len(copies) != peers
+                    or any(type(expert) is not int or not -1 <= expert < experts for expert in copies)):
+                raise ValueError("fixed_replica_experts requires one logical expert ID or -1 per EP rank")
+            guests = {rank for rank, expert in enumerate(copies) if expert >= 0}
+            owners = {copies[guest] // (experts // peers) for guest in guests}
+            if not guests or len(owners) != len(guests) or guests & owners:
+                raise ValueError("Fixed replicas require distinct owners and guests with at most one edge each")
         if (specification.get("max_receive_rows") is not None
                 and local_num_tokens * max(specification["hidden_size"], specification["top_k"]) > 2**31 - 1):
             raise ValueError("Aligned max_source_tokens exceeds the native route limit")

@@ -11,6 +11,7 @@ import torch
 
 from hyper_multicore import shmem
 from hyper_multicore.modules.mega_moe.route import _upload_route_tensor
+from hyper_multicore.torch import ops as multicore_ops
 
 from .bf16.bank import SharedExpertPool
 from .mx_prefetch import MXWeightPrefetch
@@ -124,7 +125,7 @@ class MXGradientPool(SharedExpertPool):
         return (*guests, (flags + scratch,))
 
     @contextmanager
-    def native_return(self, placement, runtime, owners):
+    def native_return(self, placement, runtime, owners, *, device_groups=None):
         """Lease FP32 destinations through the final per-projection peer ACKs."""
         host = runtime.host
         slots = placement.borrowed_capacity
@@ -149,10 +150,14 @@ class MXGradientPool(SharedExpertPool):
             self.cache_generation = epoch + 1
             guests = tuple(bank.view(torch.float32).view(self.guest_slots, *owner.shape[1:])[:slots]
                            for bank, owner in zip((first, second), owners))
-            for slot, expert in enumerate(placement.copies_by_rank[self.rank]):
-                if expert >= 0 and placement.owner_rows[home + slot] == 0:
-                    for guest in guests:
-                        guest[slot].zero_()
+            if device_groups is not None:
+                guest_groups = device_groups[home:] - device_groups[home - 1]
+                multicore_ops.zero_empty_expert_gradients(*guests, guest_groups)
+            else:
+                for slot, expert in enumerate(placement.copies_by_rank[self.rank]):
+                    if expert >= 0 and placement.owner_rows[home + slot] == 0:
+                        for guest in guests:
+                            guest[slot].zero_()
             auxiliary = auxiliary.view(torch.int32)
             ready = auxiliary.data_ptr()
             flag_bytes = self.flag_words * auxiliary.element_size()

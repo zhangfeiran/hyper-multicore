@@ -209,6 +209,7 @@ class _MegaMoeExecutionResources:
                 dedicated_bank=specification.get("replica_bank") == "dedicated",
                 cross_node_cost=specification.get("cross_node_cost"),
                 receive_capacity_percent=specification.get("receive_capacity_percent"), rank_nodes=rank_nodes,
+                fixed_replica_experts=specification.get("fixed_replica_experts"),
             )
         elif placement:
             self.placement = PlacementResources(
@@ -281,7 +282,8 @@ class _MegaMoeExecutionResources:
         """Reject different allocation manifests before acquiring symmetric memory."""
         if self.spec.ep_size == 1:
             return
-        fields = ("local_num_tokens", "max_local_num_tokens", "max_receive_rows", "hidden_size", "intermediate_size",
+        fields = ("local_num_tokens", "max_local_num_tokens", "max_receive_rows", "fixed_replica_experts",
+                  "hidden_size", "intermediate_size",
                   "num_experts", "top_k", "initial_capacity_factor", "capacity_growth_factor", "dispatch_mode",
                   "dispatch_split", "combine_split", "activation_parameters",
                   "apply_probs_before_fc2", "partial_weight_grad_dtype", "expert_weight_layout",

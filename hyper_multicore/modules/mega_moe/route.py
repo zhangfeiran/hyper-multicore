@@ -1080,24 +1080,29 @@ def _prepare_bounded_route(
         permuted = _permute_topk_input(hidden, ids)
     if work is not None:
         work.wait()
+    metadata = _bounded_route_metadata(gathered, spec, tokens)
+    if invalid:
+        # The rank has already joined the exchange and the same device check also fails on its peers.
+        stream.synchronize()
+        raise RuntimeError("Input exceeds max_source_tokens or has invalid MegaMoe route participation")
+    prepare_workspace(spec.local_num_tokens, spec.max_receive_rows)
+    return PreparedTopKRoute(
+        routed_tokens=permuted[0], unpermute_mapping=permuted[1], tokens_per_expert=counts,
+        received_counts=metadata.combine_size.reshape(spec.ep_size, spec.local_experts),
+        maximum_received_slots=spec.max_receive_rows, metadata=metadata,
+    )
+
+
+def _bounded_route_metadata(gathered: torch.Tensor, spec: MegaMoeSpec, tokens: int) -> RouteMetadata:
+    """Compute exact descriptors while checking every source and destination on the device."""
     ub = _packed_route_ub(gathered, spec, header=3)
     if ub is None:
         raise RuntimeError("Bounded device route metadata does not fit this NPU's UB")
     offsets, sizes = multicore_ops.bounded_route_offsets(
         gathered, spec.rank_id, ub, spec.hidden_size, spec.max_local_num_tokens, spec.max_receive_rows, spec.top_k,
     )
-    if invalid:
-        # The rank has already joined the exchange and the same device check also fails on its peers.
-        stream.synchronize()
-        raise RuntimeError("Input exceeds max_source_tokens or has invalid MegaMoe route participation")
-    prepare_workspace(spec.local_num_tokens, spec.max_receive_rows)
     metadata = _unpack_route_offsets(offsets, sizes, spec, spec.receive_capacity)
-    metadata = metadata.with_active_experts(False, tokens, spec.local_num_tokens)
-    return PreparedTopKRoute(
-        routed_tokens=permuted[0], unpermute_mapping=permuted[1], tokens_per_expert=counts,
-        received_counts=metadata.combine_size.reshape(spec.ep_size, spec.local_experts),
-        maximum_received_slots=spec.max_receive_rows, metadata=metadata,
-    )
+    return metadata.with_active_experts(False, tokens, spec.local_num_tokens)
 
 
 def _resolve_dynamic_permutation(

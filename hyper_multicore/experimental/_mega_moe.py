@@ -79,6 +79,10 @@ class MegaMoeTuningOptions:
             Set together with max_receive_rows to use A5 MXFP8 Push device routing.
         max_receive_rows: Fixed upper bound on the sum of received Top-K rows per
             rank. The device rejects routes exceeding either bound without dropping rows.
+        fixed_replica_experts: With both device-routing bounds, one logical expert
+            to borrow per EP rank (or -1 for an unused slot). Each owner may donate
+            one expert and may not also borrow. The device chooses the number of
+            rows sent over these fixed edges.
     """
 
     dispatch_mode: Literal["push", "pull"] = "push"
@@ -91,3 +95,4 @@ class MegaMoeTuningOptions:
     replica_bank: Literal["shared", "dedicated"] = "shared"
     max_source_tokens: int | None = None
     max_receive_rows: int | None = None
+    fixed_replica_experts: tuple[int, ...] | None = None
