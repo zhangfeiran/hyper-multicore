@@ -389,6 +389,12 @@ GC 时机不一致或仍有反向图会延后回收；持续保持活模型/图�
 Push 初次绑定预留 128 个 source token，初始接收行数按
 `ceil(min(initial_capacity_factor, EP) × 128 × top_k)` 向上对齐到 128 行，`EP` 为 `ep_group` 的成员数。
 Pull 用 `initial_capacity_factor` 计算初始 source token 预留量，按 128 个 token 对齐并受描述符容量限制。
+
+A5 MXFP8 Push 的 home-expert 路径可以同时设置 `max_source_tokens` 和 `max_receive_rows`。
+前者限制每 rank 提交的 token 数，后者限制每 rank 接收的 Top-K 展开行数。两者对所有 EP
+rank 使用相同配置，实际接收与发送容量各自按 128 对齐预留。设备依照当前路由表生成精确的
+offsets，并在源行数、接收行数或梯度参与状态越界时使本次执行失败。设备路径保留每条路由，
+并直接按分组清零空专家的 dW。启用这组上限需要匹配的 Ascend950 native 制品。
 后续按 `capacity_growth_factor` 扩容。两种倍率均须为至少 1.0 的有限数。
 显式 heap 预算不足时，运行时尝试满足本次最小需求，仍不足则报错。
 

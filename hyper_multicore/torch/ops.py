@@ -1070,3 +1070,14 @@ def route_offsets_and_summary(
     """Build descriptors and a validation summary when both fit this device launch."""
     _load_native()
     return torch.ops.hyper_multicore.route_offsets_and_summary(payload, rank, ub_bytes, hidden_size)
+
+
+def bounded_route_offsets(
+    payload: torch.Tensor, rank: int, ub_bytes: int, hidden_size: int,
+    max_source_tokens: int, max_receive_rows: int, top_k: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Validate the route and produce row and element descriptors on the device."""
+    _load_native()
+    return torch.ops.hyper_multicore.bounded_route_offsets(
+        payload, rank, ub_bytes, hidden_size, max_source_tokens, max_receive_rows, top_k,
+    )

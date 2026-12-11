@@ -41,6 +41,7 @@ from .hot_replica.planner.api import BasePlanner
 from .hot_replica.planner.hot_replica import HotReplicaPlanner
 from .spec import (
     _COMMUNICATION_SPLIT,
+    _align_capacity,
     _grow_source_capacity,
     _resolve_capacity_factors,
 )
@@ -215,12 +216,21 @@ class MegaMoeExperts(MulticoreModule):
         if tuning.replica_bank == "dedicated" and planner is None:
             raise ValueError("A dedicated replica bank requires expert_placement")
         ep_size = _resolve_ep_size(ep_group)
+        if tuning.max_source_tokens is not None or tuning.max_receive_rows is not None:
+            for name in ("max_source_tokens", "max_receive_rows"):
+                limit = getattr(tuning, name)
+                if type(limit) is not int or not 0 < limit <= 2**31 - _COMMUNICATION_SPLIT:
+                    raise ValueError(f"{name} must be a positive INT32 bound when using bounded device routing")
+            if precision != "mxfp8" or tuning.dispatch_mode != "push" or planner is not None:
+                raise ValueError("Bounded device routing requires MXFP8 Push with home experts")
         placement_options = _placement_options(
             planner, tuning.replica_bank, precision, ep_size, num_experts,
             tuning.dispatch_mode, numerics.partial_weight_grad_dtype,
         )
         specification = {
-            "local_num_tokens": _COMMUNICATION_SPLIT,
+            "local_num_tokens": _align_capacity(tuning.max_source_tokens or _COMMUNICATION_SPLIT),
+            "max_local_num_tokens": tuning.max_source_tokens,
+            "max_receive_rows": tuning.max_receive_rows,
             "hidden_size": hidden_size,
             "intermediate_size": intermediate_size,
             "num_experts": num_experts,
@@ -313,6 +323,9 @@ class MegaMoeExperts(MulticoreModule):
             auto_tokens=specification.get("auto_tokens", False),
         )
         local_num_tokens = specification["local_num_tokens"]
+        if (specification.get("max_receive_rows") is not None
+                and local_num_tokens * max(specification["hidden_size"], specification["top_k"]) > 2**31 - 1):
+            raise ValueError("Aligned max_source_tokens exceeds the native route limit")
         if specification["dispatch_mode"] == "pull" and initial_capacity_factor > 1.0:
             local_num_tokens = _grow_source_capacity(
                 local_num_tokens, local_num_tokens, initial_capacity_factor,

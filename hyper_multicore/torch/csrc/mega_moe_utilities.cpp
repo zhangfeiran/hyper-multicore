@@ -112,17 +112,27 @@ TORCH_LIBRARY_IMPL(hyper_multicore, Meta, m) { m.impl("zero_empty_expert_grad_",
 extern "C" void HmcLaunchRouteMetadata_arch2201(unsigned blocks, void* stream, uint8_t* counts, uint8_t* offsets,
                                        uint8_t* sizes, uint8_t* summary, int32_t ep, int32_t experts,
                                        int32_t rank, int32_t stride, int32_t group,
-                                       int32_t programs, int32_t bytes, int32_t row_stride, int32_t hidden_size, bool attach_summary);
+                                       int32_t programs, int32_t bytes, int32_t row_stride, int32_t hidden_size,
+                                       int32_t max_source_tokens, int32_t max_receive_rows, int32_t top_k);
 extern "C" void HmcLaunchRouteMetadata_arch3510(unsigned blocks, void* stream, uint8_t* counts, uint8_t* offsets,
                                        uint8_t* sizes, uint8_t* summary, int32_t ep, int32_t experts,
                                        int32_t rank, int32_t stride, int32_t group,
-                                       int32_t programs, int32_t bytes, int32_t row_stride, int32_t hidden_size, bool attach_summary);
+                                       int32_t programs, int32_t bytes, int32_t row_stride, int32_t hidden_size,
+                                       int32_t max_source_tokens, int32_t max_receive_rows, int32_t top_k);
 namespace {
+struct RouteBounds {
+  int64_t max_source_tokens = 0;
+  int64_t max_receive_rows = 0;
+  int64_t top_k = 0;
+};
+
 std::tuple<at::Tensor, at::Tensor, at::Tensor> RouteMetadata(const at::Tensor& counts, int64_t rank, int64_t ub,
-                                                          int64_t hidden_size, bool include_summary) {
+                                                          int64_t hidden_size, bool include_summary,
+                                                          RouteBounds bounds = {}) {
   TORCH_CHECK(counts.dim() == 2 && counts.scalar_type() == at::kInt && counts.stride(1) == 1,
               "expected row-contiguous int32 [source,expert]");
-  const int64_t p = counts.size(0), e = counts.size(1) - (include_summary ? 3 : 0);
+  const bool bounded = bounds.max_receive_rows != 0;
+  const int64_t p = counts.size(0), e = counts.size(1) - (include_summary || bounded ? 3 : 0);
   TORCH_CHECK(p > 0 && e > 0 && e % p == 0 && rank >= 0 && rank < p && p <= INT32_MAX && e <= INT32_MAX / p,
               "invalid geometry");
   const auto row_stride = counts.stride(0);
@@ -134,16 +144,28 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> RouteMetadata(const at::Tensor& c
   const auto bytes = (aligned(span) + 3 * stride + 2 * aligned(local)) * 4;
   TORCH_CHECK(ub > 0 && bytes <= ub / 4 * 3 && bytes <= INT32_MAX, "route offset scratch exceeds device UB");
   TORCH_CHECK(hidden_size > 0 && hidden_size <= INT32_MAX, "invalid hidden size");
+  if (bounded) {
+    TORCH_CHECK(bounds.top_k > 0 && bounds.top_k <= e && bounds.max_source_tokens > 0 &&
+                    bounds.max_source_tokens <= INT32_MAX / std::max(hidden_size, bounds.top_k) &&
+                    bounds.max_receive_rows > 0 && bounds.max_receive_rows <= INT32_MAX,
+                "invalid bounded route geometry");
+  }
   const int64_t copies = hidden_size == 1 ? 1 : 2;
   c10::DeviceGuard guard(counts.device());
   int64_t group = 1;
   while ((group * local) % 16 != 0) ++group;
+  int64_t cores = 0;
+  if (include_summary || bounded) {
+    const auto status = aclrtGetDeviceInfo(counts.get_device(), ACL_DEV_ATTR_VECTOR_CORE_NUM, &cores);
+    TORCH_CHECK(status == ACL_SUCCESS && cores >= 2, "cannot query current NPU vector-core count: ", status);
+    if (bounded) {
+      const auto limit = cores / 2;
+      group *= (p + group * limit - 1) / (group * limit);
+    }
+  }
   const auto programs = (p + group - 1) / group;
   int64_t blocks = 2 * programs;
   if (include_summary) {
-    int64_t cores = 0;
-    const auto status = aclrtGetDeviceInfo(counts.get_device(), ACL_DEV_ATTR_VECTOR_CORE_NUM, &cores);
-    TORCH_CHECK(status == ACL_SUCCESS && cores > 0, "cannot query current NPU vector-core count: ", status);
     const auto summary_blocks = std::min(p, cores - blocks);
     // Each offset block scans its group twice. Keep each summary block within
     // two groups of rows and use a separate reduction when no such slots remain.
@@ -161,7 +183,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> RouteMetadata(const at::Tensor& c
                                 HMC_UTILITY_ARCH35(HmcLaunchRouteMetadata));
     launch(blocks, stream, static_cast<uint8_t*>(counts.data_ptr()), static_cast<uint8_t*>(offsets.data_ptr()),
            static_cast<uint8_t*>(sizes.data_ptr()), summary.defined() ? static_cast<uint8_t*>(summary.data_ptr()) : nullptr,
-           p, e, rank, stride, group, programs, bytes, row_stride, hidden_size, false);
+           p, e, rank, stride, group, programs, bytes, row_stride, hidden_size,
+           bounds.max_source_tokens, bounds.max_receive_rows, bounds.top_k);
     return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
   };
   at_npu::native::OpCommand::RunOpApi("HmcRouteOffsets", run);
@@ -184,15 +207,27 @@ std::tuple<OptionalTensor, OptionalTensor, OptionalTensor> RouteOffsetsAndSummar
   }
   return {offsets, sizes, summary};
 }
+
+std::tuple<at::Tensor, at::Tensor> BoundedRouteOffsets(
+    const at::Tensor& payload, int64_t rank, int64_t ub, int64_t hidden_size,
+    int64_t max_source_tokens, int64_t max_receive_rows, int64_t top_k) {
+  TORCH_CHECK(max_receive_rows > 0, "bounded route requires a positive receive limit");
+  auto [offsets, sizes, unused] = RouteMetadata(payload, rank, ub, hidden_size, false,
+                                                {max_source_tokens, max_receive_rows, top_k});
+  return {offsets, sizes};
+}
 }  // namespace
 TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
   m.def("route_offsets(Tensor counts, int rank, int ub, int hidden_size=1) -> (Tensor, Tensor)");
   m.def("route_offsets_and_summary(Tensor payload, int rank, int ub, int hidden_size) -> "
         "(Tensor?, Tensor?, Tensor?)");
+  m.def("bounded_route_offsets(Tensor payload, int rank, int ub, int hidden_size, "
+        "int max_source_tokens, int max_receive_rows, int top_k) -> (Tensor, Tensor)");
 }
 TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) {
   m.impl("route_offsets", RouteOffsets);
   m.impl("route_offsets_and_summary", RouteOffsetsAndSummary);
+  m.impl("bounded_route_offsets", BoundedRouteOffsets);
 }
 
 #if HMC_UTILITY_ARCH3510

@@ -641,6 +641,9 @@ def prepare_topk_route(
             if not spec.dynamic_tokens or spec.ep_size == 1:
                 raise
             autograd_mask |= _INVALID_COUNTS_MASK
+    if spec.max_receive_rows is not None:
+        return _prepare_bounded_route(hidden_states, topk_ids, flat_ids, spec, tokens_per_expert,
+                                      workspace, autograd_mask, prepare_workspace)
     if spec.dynamic_tokens:
         return _prepare_dynamic_route(hidden_states, topk_ids, flat_ids, spec, tokens_per_expert,
                                       workspace, autograd_mask, prepare_workspace, select_placement,
@@ -1028,9 +1031,11 @@ def _dynamic_route_payload(
     """Pack one group-consistent wire format, including coordinated overflow flags."""
     tokens = hidden_states.shape[0]
     flexible = spec.auto_tokens
-    overflow = (tokens * max(spec.hidden_size, spec.top_k) > 2**31 - 1 if flexible
+    bounded = spec.max_receive_rows is not None
+    overflow = (tokens * max(spec.hidden_size, spec.top_k) > 2**31 - 1 if flexible and not bounded
                 else tokens > spec.max_local_num_tokens)
-    invalid = overflow or bool(autograd_mask & _INVALID_COUNTS_MASK)
+    invalid_mask = _INVALID_ROUTE_INPUT_MASK if bounded else _INVALID_COUNTS_MASK
+    invalid = overflow or bool(autograd_mask & invalid_mask)
     counts = (torch.zeros(spec.num_experts, dtype=torch.int32, device=hidden_states.device) if invalid
               else _resolve_counts(flat_ids, supplied_counts, spec))
     payload_dtype = torch.int32 if flexible else torch.int64
@@ -1050,6 +1055,49 @@ def _start_dynamic_gather(payload: torch.Tensor, spec: MegaMoeSpec) -> tuple[tor
         gathered = torch.empty((spec.ep_size, payload.numel()), dtype=payload.dtype, device=payload.device)
         work = dist.all_gather_into_tensor(gathered.reshape(-1), payload, group=spec.ep_group, async_op=True)
     return gathered, work
+
+
+def _prepare_bounded_route(
+    hidden: torch.Tensor, ids: torch.Tensor, flat_ids: torch.Tensor, spec: MegaMoeSpec,
+    supplied_counts: torch.Tensor | None, workspace: MegaMoeWorkspace | None, autograd_mask: int,
+    prepare_workspace: Callable[..., None] | None,
+) -> PreparedTopKRoute:
+    """Prepare an exact route inside the precommitted limits without a host count summary."""
+    if prepare_workspace is None or workspace is None:
+        raise RuntimeError("Bounded device routing requires a managed workspace")
+    tokens = hidden.shape[0]
+    valid_source = tokens <= spec.max_local_num_tokens and not (autograd_mask & _INVALID_ROUTE_INPUT_MASK)
+    stream = torch.npu.current_stream(hidden.device)
+    permuted = None
+    if valid_source and _can_fuse_count(hidden, spec, supplied_counts):
+        permuted, supplied_counts = _permute_and_count(hidden, ids, spec)
+    counts, payload, invalid = _dynamic_route_payload(
+        hidden, flat_ids, spec, supplied_counts, autograd_mask, workspace, stream=stream,
+    )
+    workspace.wait_for_reuse(stream=stream)
+    gathered, work = _start_dynamic_gather(payload, spec)
+    if valid_source and permuted is None:
+        permuted = _permute_topk_input(hidden, ids)
+    if work is not None:
+        work.wait()
+    ub = _packed_route_ub(gathered, spec, header=3)
+    if ub is None:
+        raise RuntimeError("Bounded device route metadata does not fit this NPU's UB")
+    offsets, sizes = multicore_ops.bounded_route_offsets(
+        gathered, spec.rank_id, ub, spec.hidden_size, spec.max_local_num_tokens, spec.max_receive_rows, spec.top_k,
+    )
+    if invalid:
+        # The rank has already joined the exchange and the same device check also fails on its peers.
+        stream.synchronize()
+        raise RuntimeError("Input exceeds max_source_tokens or has invalid MegaMoe route participation")
+    prepare_workspace(spec.local_num_tokens, spec.max_receive_rows)
+    metadata = _unpack_route_offsets(offsets, sizes, spec, spec.receive_capacity)
+    metadata = metadata.with_active_experts(False, tokens, spec.local_num_tokens)
+    return PreparedTopKRoute(
+        routed_tokens=permuted[0], unpermute_mapping=permuted[1], tokens_per_expert=counts,
+        received_counts=metadata.combine_size.reshape(spec.ep_size, spec.local_experts),
+        maximum_received_slots=spec.max_receive_rows, metadata=metadata,
+    )
 
 
 def _resolve_dynamic_permutation(

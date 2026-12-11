@@ -75,6 +75,10 @@ class MegaMoeTuningOptions:
         replica_bank: "shared" leases one compatible bank across serial
             layers and "dedicated" reserves a bank for this resource group.
             MXFP8 shares weight prefetch buffers and the FP32 gradient bank.
+        max_source_tokens: Fixed upper bound on tokens submitted by each EP rank.
+            Set together with max_receive_rows to use A5 MXFP8 Push device routing.
+        max_receive_rows: Fixed upper bound on the sum of received Top-K rows per
+            rank. The device rejects routes exceeding either bound without dropping rows.
     """
 
     dispatch_mode: Literal["push", "pull"] = "push"
@@ -85,3 +89,5 @@ class MegaMoeTuningOptions:
     scheduler: MegaMoeSchedulerOptions | None = None
     expert_placement: BasePlanner | None = None
     replica_bank: Literal["shared", "dedicated"] = "shared"
+    max_source_tokens: int | None = None
+    max_receive_rows: int | None = None

@@ -36,7 +36,7 @@ from .spec import (
     _align_capacity,
     _grow_receive_capacity,
     _grow_source_capacity,
-    _resolve_receive_capacity,
+    _initial_receive_capacity,
 )
 from .workspace import MegaMoeWorkspace, _spec_workspace_bytes
 
@@ -143,11 +143,7 @@ def _workspace_layout(
     if token_capacity is not None:
         physical["local_num_tokens"] = token_capacity
     if capacity is None:
-        capacity = _resolve_receive_capacity(
-            specification["initial_capacity_factor"] if specification.get("dispatch_mode", "push") == "push" else None,
-            physical["local_num_tokens"] * specification["top_k"],
-            specification["ep_size"],
-        )
+        capacity = _initial_receive_capacity(physical)
     signature = tuple(sorted((key, value) for key, value in specification.items() if key != "ep_group"))
     return _WorkspaceLayout(
         required_bytes=_spec_workspace_bytes(physical, dtype, receive_capacity=capacity),

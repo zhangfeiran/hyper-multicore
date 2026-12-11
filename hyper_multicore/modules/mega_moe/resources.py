@@ -254,7 +254,8 @@ class _MegaMoeExecutionResources:
             self.spec.precision, self.spec.transport_engine, self.spec.ready_depth,
             self.spec.schedule_policy, self.spec.lowering, self.spec.prioritize_routed_backward,
             self.spec.initial_capacity_factor, self.spec.capacity_growth_factor,
-            self.spec.dispatch_split, self.spec.combine_split, self.spec.max_local_num_tokens, self.spec.auto_tokens,
+            self.spec.dispatch_split, self.spec.combine_split, self.spec.max_local_num_tokens,
+            self.spec.max_receive_rows, self.spec.auto_tokens,
         )
 
     def prepare_auto_workspace(self, tokens: int, received: int, tensor: torch.Tensor) -> None:
@@ -280,7 +281,7 @@ class _MegaMoeExecutionResources:
         """Reject different allocation manifests before acquiring symmetric memory."""
         if self.spec.ep_size == 1:
             return
-        fields = ("local_num_tokens", "max_local_num_tokens", "hidden_size", "intermediate_size",
+        fields = ("local_num_tokens", "max_local_num_tokens", "max_receive_rows", "hidden_size", "intermediate_size",
                   "num_experts", "top_k", "initial_capacity_factor", "capacity_growth_factor", "dispatch_mode",
                   "dispatch_split", "combine_split", "activation_parameters",
                   "apply_probs_before_fc2", "partial_weight_grad_dtype", "expert_weight_layout",
