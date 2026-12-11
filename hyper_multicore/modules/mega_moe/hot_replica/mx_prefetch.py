@@ -3,13 +3,18 @@
 """Lease phase-current MX guest weight buffers during projection prefetch."""
 from contextlib import contextmanager
 import struct
+from weakref import WeakKeyDictionary
 
 import torch
 import torch.distributed as dist
+from hyper_multicore import _collective
 from hyper_multicore.modules.mega_moe.route import _upload_route_tensor
 from hyper_multicore.torch.ops import _load_native
 
 from .planner.plan import _replica_transfers
+
+
+_PREWARMED_WEIGHT_DEVICES = WeakKeyDictionary()
 
 
 class MXWeightPrefetch:
@@ -30,6 +35,34 @@ class MXWeightPrefetch:
         self.epoch = 0
         self.used = False
         self.leased = False
+
+    def prewarm_channels(self):
+        """Open both weight directions once per EP group/device under the heap lock."""
+        device = self.ready.device
+        if device in _PREWARMED_WEIGHT_DEVICES.get(self.group, ()):
+            return
+        peers = [(index, peer) for index, peer in enumerate(self.members) if index != self.rank]
+        requests = []
+
+        def prepare_requests():
+            self.stream.wait_stream(torch.npu.current_stream(device))
+            with torch.npu.stream(self.stream):
+                send = torch.zeros(32, dtype=torch.uint8, device=device)
+                receives = torch.empty((len(peers), 32), dtype=torch.uint8, device=device)
+                for index, (group_rank, peer) in enumerate(peers):
+                    tx = dist.P2POp(dist.isend, send, peer, self.group)
+                    rx = dist.P2POp(dist.irecv, receives[index], peer, self.group)
+                    requests.extend((tx, rx) if self.rank < group_rank else (rx, tx))
+
+        def exchange():
+            with torch.npu.stream(self.stream):
+                for work in dist.batch_isend_irecv(requests):
+                    work.wait()
+                self.stream.synchronize()
+
+        _collective.collective_call(prepare_requests, stage="MXFP8 HotReplica prewarm buffers", group=self.group)
+        _collective.collective_call(exchange, stage="MXFP8 HotReplica channel prewarm", group=self.group)
+        _PREWARMED_WEIGHT_DEVICES.setdefault(self.group, set()).add(device)
 
     def wait_for_release(self):
         """Drain the last transfers and guest readers before closing the bank."""

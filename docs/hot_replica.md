@@ -32,6 +32,8 @@ experts = MegaMoeExperts(
 
 A5 MXFP8 使用 `MegaMoeNumericsOptions(partial_weight_grad_dtype="float32")`，FP32 原属参数、TN 累加和公开 dW 使用 FP32。运行时设置 `HCCL_OP_EXPANSION_MODE=AICPU_CacheDisable`、`HYPER_MULTICORE_SHMEM_DATA_ENGINE=mte_udma`，UDMA QP 数支持 8、16、32。内部切点按 64 行对齐，显式接收硬限继续生效。重算拉取当前列轴权重，反向使用当前行轴权重。
 
+单节点 EP8 在首次实际选出副本时，于权重预取流建立同组七个 peer 的双向 HCCL 通道。相同 EP 通信组和设备上的各层复用已建立的通道。
+
 ## 接口说明
 
 `HotReplicaPlanner`、`BasePlanner`、`PlacementRequest`、`ExpertPlacement` 及 `MegaMoeTuningOptions` 均从 `hyper_multicore.experimental` 导入（实验接口）。
