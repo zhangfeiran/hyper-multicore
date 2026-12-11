@@ -228,7 +228,7 @@ std::tuple<OptionalTensor, OptionalTensor, OptionalTensor> BoundedReplicaPlan(
   TORCH_CHECK(payload.dim() == 2 && payload.is_contiguous() && payload.scalar_type() == at::kInt,
               "bounded replica planning needs a contiguous INT32 count wire");
   const auto peers = payload.size(0), experts = payload.size(1) - 3;
-  TORCH_CHECK(peers > 1 && experts > peers && experts % peers == 0 && rank >= 0 && rank < peers &&
+  TORCH_CHECK(peers > 1 && experts >= peers && experts % peers == 0 && rank >= 0 && rank < peers &&
                   cap > 0 && cap <= INT32_MAX && source_cap > 0 && source_cap <= INT32_MAX &&
                   top_k > 0 && top_k <= experts,
               "invalid bounded replica topology");

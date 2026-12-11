@@ -124,13 +124,14 @@ class TestNativeUtilities(unittest.TestCase):
               card_mark="allcards", essential_mark="essential")
     def test_route_offsets_propagates_launch_status(self) -> None:
         """Feature: Native routing launch error propagation.
-        Description: Execute RouteOffsets for supported NPU architectures and an unsupported architecture.
+        Description: Execute route offsets and bounded replica planning with one expert per rank.
         Expectation: Select the matching provider, propagate launch errors and reject unsupported devices before launch.
         """
         with tempfile.TemporaryDirectory(prefix="hmc-native-utilities-") as directory:
             executable = _compile_native_utilities(Path(directory))
-            for arch, status in ((2201, 0), (2201, 17), (3510, 0), (3510, 17), (9999, 0)):
-                with self.subTest(arch=arch, status=status):
-                    result = subprocess.run([str(executable), str(status), str(arch)],
-                                            check=False, capture_output=True, text=True)
-                    self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
+            for operation in ("route", "replica"):
+                for arch, status in ((2201, 0), (2201, 17), (3510, 0), (3510, 17), (9999, 0)):
+                    with self.subTest(arch=arch, status=status, operation=operation):
+                        result = subprocess.run([str(executable), str(status), str(arch), operation],
+                                                check=False, capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)

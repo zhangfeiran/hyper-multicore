@@ -20,22 +20,24 @@ int launch_calls = 0;
 int status_reads = 0;
 }  // namespace launch_test
 
+static void RecordLaunch(int arch) {
+  launch_test::selected_arch = arch;
+  ++launch_test::launch_calls;
+  launch_test::last_status = launch_test::injected_status;
+}
+
 extern "C" void HmcLaunchRouteMetadata_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
                                        int32_t, int32_t, int32_t,
                                        int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool attach_summary) {
   if (attach_summary) throw std::logic_error("unexpected attached summary for route_offsets");
-  launch_test::selected_arch = 2201;
-  ++launch_test::launch_calls;
-  launch_test::last_status = launch_test::injected_status;
+  RecordLaunch(2201);
 }
 
 extern "C" void HmcLaunchRouteMetadata_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
                                        int32_t, int32_t, int32_t,
                                        int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool attach_summary) {
   if (attach_summary) throw std::logic_error("unexpected attached summary for route_offsets");
-  launch_test::selected_arch = 3510;
-  ++launch_test::launch_calls;
-  launch_test::last_status = launch_test::injected_status;
+  RecordLaunch(3510);
 }
 
 extern "C" void HmcLaunchMxRouteSummary_arch3510(unsigned, void*, const int32_t*, int64_t*, uint32_t, uint32_t, bool) {
@@ -43,15 +45,19 @@ extern "C" void HmcLaunchMxRouteSummary_arch3510(unsigned, void*, const int32_t*
 }
 
 extern "C" void HmcLaunchBoundedReplicaPlan_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
-                                            uint8_t*, uint8_t*, uint8_t*,
-                                            int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) {
-  throw std::logic_error("unexpected bounded replica plan for route_offsets");
+                                                  uint8_t*, uint8_t*, uint8_t*,
+                                                  int32_t, int32_t home, int32_t, int32_t,
+                                                  int32_t, int32_t, int32_t) {
+  if (home != 1) throw std::logic_error("expected one home expert per rank");
+  RecordLaunch(2201);
 }
 
 extern "C" void HmcLaunchBoundedReplicaPlan_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
-                                            uint8_t*, uint8_t*, uint8_t*,
-                                            int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) {
-  throw std::logic_error("unexpected bounded replica plan for route_offsets");
+                                                  uint8_t*, uint8_t*, uint8_t*,
+                                                  int32_t, int32_t home, int32_t, int32_t,
+                                                  int32_t, int32_t, int32_t) {
+  if (home != 1) throw std::logic_error("expected one home expert per rank");
+  RecordLaunch(3510);
 }
 
 extern "C" void HmcLaunchZeroCold_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, int64_t, int64_t, int64_t) {
@@ -77,7 +83,7 @@ extern "C" void HmcLaunchPermuteFromMapping_arch3510(unsigned, void*, uint8_t*, 
 }
 
 int main(int argc, char** argv) {
-  if (argc != 3) {
+  if (argc != 4) {
     return 2;
   }
   launch_test::injected_status = std::stoi(argv[1]);
@@ -85,10 +91,22 @@ int main(int argc, char** argv) {
   const bool supported = launch_test::npu_arch == 2201 || launch_test::npu_arch == 3510;
   bool raised = false;
   try {
-    auto counts = at::zeros({2, 4}, at::TensorOptions().dtype(at::kInt));
-    using Route = std::tuple<at::Tensor, at::Tensor>(const at::Tensor&, int64_t, int64_t, int64_t);
-    auto route = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::route_offsets", "").typed<Route>();
-    route.redispatch(c10::DispatchKeySet(c10::DispatchKey::PrivateUse1), counts, 0, 262144, 128);
+    const auto options = at::TensorOptions().dtype(at::kInt);
+    const auto key = c10::DispatchKeySet(c10::DispatchKey::PrivateUse1);
+    if (std::string(argv[3]) == "replica") {
+      using Output = std::tuple<c10::optional<at::Tensor>, c10::optional<at::Tensor>, c10::optional<at::Tensor>>;
+      using Plan = Output(const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t,
+                          int64_t, int64_t, int64_t, int64_t);
+      auto plan = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::bounded_replica_plan", "")
+                      .typed<Plan>();
+      plan.redispatch(key, at::zeros({2, 5}, options), at::zeros({2}, options), at::ones({2, 2}, options),
+                      0, 262144, 32, 16, 1);
+    } else {
+      using Route = std::tuple<at::Tensor, at::Tensor>(const at::Tensor&, int64_t, int64_t, int64_t);
+      auto route = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::route_offsets", "")
+                       .typed<Route>();
+      route.redispatch(key, at::zeros({2, 4}, options), 0, 262144, 128);
+    }
   } catch (const c10::Error& error) {
     if (!supported && std::string(error.what()).find("unsupported NPU architecture for MoE utility") !=
                           std::string::npos && launch_test::launch_calls == 0 && launch_test::status_reads == 0) {
