@@ -186,6 +186,13 @@ def test_mx_priority_waits_for_full_dx_before_weight_gradients(policy):
     combines = [task for task in cfg.all_tasks[:cfg.task_num]
                 if task.task_type == TaskType.TASK_SHMEM_PUT_MEM_SIGNAL and task.outputs[0].input_position == 13]
     assert {task.dependent_event for task in combines} == dx_events
+    combine_event, = {task.trigger_event for task in combines}
+    assert cfg.all_event_num_triggers[combine_event] == len(combines)
+    assert sum(task.trigger_event == combine_event for task in cfg.all_tasks[:cfg.task_num]) == len(combines)
+    terminate = cfg.all_tasks[cfg.task_num]
+    assert terminate.task_type == TaskType.TASK_TERMINATE
+    assert terminate.dependent_event == combine_event
+    assert terminate.trigger_event == combine_event + 1
     for projection in ('dw_down', 'dw_up'):
         start, count = stages[projection]
         assert {task.dependent_event for task in cfg.all_tasks[start:start + count]} == {join_event}

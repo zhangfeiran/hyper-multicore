@@ -221,6 +221,9 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
         order = ['dispatch', 'quant_dy', 'dw2', 'da', 'swiglu_grad_quant', 'dw1', 'dx', 'combine']
     if prioritize_routed:
         order = ['dispatch', 'quant_dy', 'da', 'swiglu_grad_quant', 'dx', 'combine']
+        # Combine owns its fixed, cross-rank credit. Advancing the per-expert
+        # cursor here would let the last dW producer signal that same event.
+        graph.get_op('combine').fill_config.advance = 'vector_only'
         graph.add_op(OperatorNode(
             name='join_dx', op_type=OpType.BARRIER, inputs=[], outputs=[], param_positions=[],
             split_value=1, split_spec=SplitSpec(None, lambda tsv: tsv.single_rank_expert_num),
@@ -268,6 +271,7 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
     combine = graph.get_op('combine')
     if prioritize_routed:
         values.pre_pre_event_num = values.all_event_num - 1
+        values.pre_event_num = values.all_event_num
     add_terminate(cfg, values, combine.task_num)
     revise_task_queue(cfg, values, dispatch_vectors, combine_vector_start - dispatch_vectors, combine.task_num)
     add_dynamic_data(cfg, values, glist)
