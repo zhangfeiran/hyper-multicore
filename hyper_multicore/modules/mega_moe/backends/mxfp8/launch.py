@@ -38,6 +38,15 @@ def require_mxfp8_source_packet() -> None:
         raise RuntimeError("The loaded MXFP8 provider lacks packed source dispatch")
 
 
+@lru_cache(maxsize=1)
+def require_mxfp8_packet_row_offsets() -> None:
+    """Verify that packed Dispatch applies its own packet stride."""
+    _load_mxfp8_native()
+    capability = getattr(torch.ops.hyper_multicore, "mega_moe_mxfp8_packet_row_offsets", None)
+    if capability is None or not capability():
+        raise RuntimeError("The loaded MXFP8 provider lacks packed Dispatch row offsets")
+
+
 def _byte_aliases(buffers: Sequence[torch.Tensor]) -> list[torch.Tensor]:
     aliases = []
     for tensor in buffers:

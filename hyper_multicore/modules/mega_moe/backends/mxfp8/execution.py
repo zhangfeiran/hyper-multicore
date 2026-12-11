@@ -13,7 +13,8 @@ from hyper_multicore.torch import ops as multicore_ops
 
 from .autograd import MXFP8ForwardState
 from .diagnostics import current_mx_profile_scope, mx_profile_capture_enabled, profile_mx_launch
-from .launch import launch_mxfp8_experts, prepare_mxfp8_launch, require_mxfp8_row_quant_input
+from .launch import (launch_mxfp8_experts, prepare_mxfp8_launch, require_mxfp8_packet_row_offsets,
+                     require_mxfp8_row_quant_input)
 from .weights import MXFP8PhysicalWeight
 from ...route import PreparedTopKRoute
 
@@ -89,15 +90,20 @@ class MXFP8Execution:
         row_only_input = not retain_backward and os.environ.get("HYPER_MULTICORE_A5_MX_FORWARD_ROW_QUANT_X") == "1"
         if row_only_input or packed_input:
             require_mxfp8_row_quant_input()
+        packet_row_offsets = (
+            packed_input and os.environ.get("HYPER_MULTICORE_A5_MX_PACKET_ROW_OFFSETS") == "1"
+        )
+        if packet_row_offsets:
+            require_mxfp8_packet_row_offsets()
         plan = resources.plan_for_capacity(plan_capacity, device, tokens=metadata.plan_tokens,
                                            route_experts=route_experts, row_only_input=row_only_input or packed_input,
-                                           packed_input=packed_input)
+                                           packed_input=packed_input, packet_row_offsets=packet_row_offsets)
         spec = plan.spec
         transport = metadata.for_kernel(spec.hidden_size)
         dispatch = transport
         if packed_input:
             packet_width = route.routed_tokens.shape[1]
-            dispatch = metadata.for_kernel(packet_width)
+            dispatch = metadata if packet_row_offsets else metadata.for_kernel(packet_width)
         if pull:
             dispatch_buffer = torch.empty((capacity, spec.hidden_size), dtype=torch.bfloat16, device=device)
             source_buffer = workspace.source_buffer

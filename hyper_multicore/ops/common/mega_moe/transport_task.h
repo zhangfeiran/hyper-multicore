@@ -33,7 +33,7 @@ __aicore__ inline void TransferProbability(const MulticoreRuntime::TaskDesc &tas
 }
 
 /** Translate expert routing descriptors; transport mechanisms remain in SHMEM. */
-template <typename T>
+template <typename T, bool OffsetsInRows = false>
 __aicore__ inline void ExecuteTransfer(const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs,
                                       GM_ADDR metadata, GM_ADDR events, int64_t row_width = 0) {
   using MulticoreRuntime::GetShmemTransferEngine;
@@ -48,7 +48,8 @@ __aicore__ inline void ExecuteTransfer(const MulticoreRuntime::TaskDesc &task, G
   const auto engine = static_cast<plane::TransferEngine>(static_cast<uint32_t>(GetShmemTransferEngine(task)) >> 4);
   const bool pull = task.task_type == TaskType::TASK_SHMEM_GET_MEM;
   auto sizes = reinterpret_cast<__gm__ int32_t *>(inputs[task.inputs[3].input_position]);
-  const int64_t total = sizes[task.inputs[3].base_ptr_offset];
+  const int64_t unit = OffsetsInRows ? hidden : 1;
+  const int64_t total = static_cast<int64_t>(sizes[task.inputs[3].base_ptr_offset]) * unit;
   if (total < 0) AscendC::Trap();
   const uint64_t extent = static_cast<uint64_t>(task.task_split_value) * hidden;
   if (extent == 0) AscendC::Trap();
@@ -59,11 +60,16 @@ __aicore__ inline void ExecuteTransfer(const MulticoreRuntime::TaskDesc &task, G
     const int64_t count = total - first < extent ? total - first : extent;
     auto destination_offsets = reinterpret_cast<__gm__ int64_t *>(inputs[task.inputs[0].input_position]);
     auto source_offsets = reinterpret_cast<__gm__ int64_t *>(inputs[task.inputs[2].input_position]);
-    const int64_t destination = destination_offsets[task.inputs[0].base_ptr_offset];
-    const int64_t source = source_offsets[task.inputs[2].base_ptr_offset];
-    const uint64_t limit = ~uint64_t{0} / sizeof(T);
-    if (first > limit || source < 0 || destination < 0 || static_cast<uint64_t>(source) > limit - first ||
-        static_cast<uint64_t>(destination) > limit - first) AscendC::Trap();
+    const int64_t destination_offset = destination_offsets[task.inputs[0].base_ptr_offset];
+    const int64_t source_offset = source_offsets[task.inputs[2].base_ptr_offset];
+    constexpr uint64_t limit = INT64_MAX / sizeof(T);
+    if (first > limit || source_offset < 0 || destination_offset < 0 ||
+        static_cast<uint64_t>(source_offset) > (limit - first) / unit ||
+        static_cast<uint64_t>(destination_offset) > (limit - first) / unit) {
+      AscendC::Trap();
+      return;
+    }
+    const int64_t source = source_offset * unit, destination = destination_offset * unit;
     auto dst = inputs[task.outputs[0].input_position] + (destination + first) * sizeof(T);
     auto src = inputs[task.inputs[1].input_position] + (source + first) * sizeof(T);
     if (pull) plane::get_complete<T>(dst, src, count, peer, engine);

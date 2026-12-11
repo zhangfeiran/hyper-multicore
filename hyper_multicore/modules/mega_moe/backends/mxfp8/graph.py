@@ -31,6 +31,8 @@ from hyper_multicore.tasks.utils import add_dynamic_data, add_terminate, advance
 from ...spec import MegaMoeSpec
 from ...schedule import TWO_EXPERT_PIPELINE, configure_expert_queues
 
+_PACKED_DISPATCH_ROW_OFFSETS = 1 << 5
+
 
 @dataclass
 class _MXTaskValues(TaskSplitValue):
@@ -163,7 +165,8 @@ class _JoinExpertDx:
 
 def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
                        home_experts: int | None = None, gradient_helpers: bool = False,
-                       row_only_input: bool = False, packed_input: bool = False) -> MXFP8Runtime:
+                       row_only_input: bool = False, packed_input: bool = False,
+                       packet_row_offsets: bool = False) -> MXFP8Runtime:
     """Wire per-expert dependencies; preserve adopted math, transport and task boundaries."""
     activation_parameters = spec.activation_parameters
     validate_mxfp8_activation(activation_parameters)
@@ -177,6 +180,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
         raise ValueError("Row-only input quantization requires an MX forward graph")
     if packed_input and (not row_only_input or spec.dispatch_mode != "push"):
         raise ValueError("Packed native input requires a row-only MX Push forward graph")
+    if packet_row_offsets and not packed_input:
+        raise ValueError("Row offsets require packed MXFP8 Dispatch")
     activation_first = gradient_helpers and spec.schedule_policy in ('auto', TWO_EXPERT_PIPELINE)
     values = _MXTaskValues(tp=1, ep=spec.ep_size, seq_size=spec.local_num_tokens,
                            all_expert_num=spec.num_experts, top_k=spec.top_k,
@@ -263,6 +268,9 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
             if op.predecessors and op.name not in ('dw1', 'dw2'):
                 values.pre_pre_event_num = event_bases[op.predecessors[0].name]
         op.fill_config.fill(cfg, op, values)
+        if packet_row_offsets and op.name == 'dispatch':
+            for index in range(start, values.pre_task_num):
+                cfg.all_tasks[index].extra_value_1 |= _PACKED_DISPATCH_ROW_OFFSETS
         if prioritize_routed and op.name in ('dw1', 'dw2'):
             for index in range(start, values.pre_task_num):
                 cfg.all_tasks[index].dependent_event = _dx_join_event(values)

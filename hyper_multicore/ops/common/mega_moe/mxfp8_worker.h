@@ -75,8 +75,16 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
       case 141:
         if (task.inputs[1].data_type == 1) {
           if (task.task_type != TaskType::TASK_SHMEM_PUT_MEM_SIGNAL) AscendC::Trap();
-          MulticoreMoE::ExecuteTransfer<uint8_t>(task, input_list, input_list[TILING_IDX], input_list[EVENT_IDX],
-                                                MulticoreMx::MxSourcePacketWidth(launch->hidden));
+          const int64_t packet_width = MulticoreMx::MxSourcePacketWidth(launch->hidden);
+          // Mirrors _PACKED_DISPATCH_ROW_OFFSETS on the MX Python graph.
+          constexpr uint32_t kPacketRowOffsets = 1U << 5;
+          if (task.extra_value_1 & kPacketRowOffsets) {
+            MulticoreMoE::ExecuteTransfer<uint8_t, true>(
+                task, input_list, input_list[TILING_IDX], input_list[EVENT_IDX], packet_width);
+          } else {
+            MulticoreMoE::ExecuteTransfer<uint8_t>(
+                task, input_list, input_list[TILING_IDX], input_list[EVENT_IDX], packet_width);
+          }
         } else {
           MulticoreMoE::ExecuteTransfer<bfloat16_t>(task, input_list, input_list[TILING_IDX], input_list[EVENT_IDX]);
         }
