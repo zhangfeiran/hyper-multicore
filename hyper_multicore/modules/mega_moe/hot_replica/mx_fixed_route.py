@@ -4,6 +4,8 @@
 
 import torch
 
+from hyper_multicore._device import device_ub_bytes
+from hyper_multicore.torch import ops as multicore_ops
 from ..route import _upload_route_tensor
 
 
@@ -73,6 +75,14 @@ class MXDeviceReplicaRoute:
         self.peers = spec.ep_size
         self.num_experts = spec.num_experts
         self.cap = spec.max_receive_rows
+        self.native_inputs = None
+        if torch.device(device).type == "npu" and hasattr(torch.ops.hyper_multicore, "bounded_replica_plan"):
+            ub = device_ub_bytes(torch.device(device).index)
+            if ub is not None:
+                nodes = _upload_route_tensor(torch.tensor(rank_nodes, dtype=torch.int32), device)
+                allowed = mte_edges or ((1,) * spec.ep_size,) * spec.ep_size
+                edges = _upload_route_tensor(torch.tensor(allowed, dtype=torch.int32), device)
+                self.native_inputs = nodes, edges, ub, spec.max_local_num_tokens, spec.top_k
         self.mte_edges = _upload_route_tensor(torch.tensor(mte_edges, dtype=torch.bool), device) if mte_edges else None
         nodes = dict.fromkeys(rank_nodes)
         self.node_ranks = tuple(
@@ -88,6 +98,19 @@ class MXDeviceReplicaRoute:
 
     def prepare(self, gathered, flat_ids, inverse, rank):
         """Pair overflows with spare capacity and render exact source-rank suffixes."""
+        if self.native_inputs is not None and gathered.is_contiguous():
+            nodes, edges, ub, source_cap, top_k = self.native_inputs
+            wire, copies, mapping = multicore_ops.bounded_replica_plan(
+                gathered, nodes, edges, rank, ub, self.cap, source_cap, top_k,
+            )
+            if wire is not None:
+                starts, retained, targets = mapping.unbind()
+                logical = flat_ids.to(torch.int64)
+                occurrence = inverse - starts.index_select(0, logical)
+                virtual = torch.where(occurrence < retained.index_select(0, logical),
+                                      self.home_slots.index_select(0, logical),
+                                      targets.index_select(0, logical)).to(torch.int32)
+                return wire, virtual, copies
         counts = gathered[:, 3:]
         experts = counts.sum(dim=0, dtype=torch.int32).view(self.peers, self.home)
         loads = experts.sum(dim=1, dtype=torch.int32)

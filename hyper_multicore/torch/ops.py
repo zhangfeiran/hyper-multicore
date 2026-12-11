@@ -1081,3 +1081,14 @@ def bounded_route_offsets(
     return torch.ops.hyper_multicore.bounded_route_offsets(
         payload, rank, ub_bytes, hidden_size, max_source_tokens, max_receive_rows, top_k,
     )
+
+
+def bounded_replica_plan(
+    payload: torch.Tensor, nodes: torch.Tensor, edges: torch.Tensor, rank: int, ub_bytes: int,
+    max_receive_rows: int, max_source_tokens: int, top_k: int,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Choose bounded replica edges and return physical counts and local token metadata."""
+    _load_native()
+    return torch.ops.hyper_multicore.bounded_replica_plan(
+        payload, nodes, edges, rank, ub_bytes, max_receive_rows, max_source_tokens, top_k,
+    )

@@ -27,6 +27,11 @@ extern "C" void HmcLaunchZeroCold_arch3510(unsigned blocks, void* stream, uint8_
 #else
 #define HMC_UTILITY_ARCH35(name) (static_cast<decltype(&name##_arch3510)>(nullptr))
 #endif
+extern "C" void HmcLaunchBoundedReplicaPlan_arch2201(unsigned, void *, uint8_t *, uint8_t *, uint8_t *,
+    uint8_t *, uint8_t *, uint8_t *, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
+extern "C" void HmcLaunchBoundedReplicaPlan_arch3510(unsigned, void *, uint8_t *, uint8_t *, uint8_t *,
+    uint8_t *, uint8_t *, uint8_t *, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
+
 namespace {
 int64_t UtilityArchitecture(int32_t device) {
   int64_t npu_arch = 0;
@@ -216,6 +221,45 @@ std::tuple<at::Tensor, at::Tensor> BoundedRouteOffsets(
                                                 {max_source_tokens, max_receive_rows, top_k});
   return {offsets, sizes};
 }
+
+std::tuple<OptionalTensor, OptionalTensor, OptionalTensor> BoundedReplicaPlan(
+    const at::Tensor& payload, const at::Tensor& nodes, const at::Tensor& edges,
+    int64_t rank, int64_t ub, int64_t cap, int64_t source_cap, int64_t top_k) {
+  TORCH_CHECK(payload.dim() == 2 && payload.is_contiguous() && payload.scalar_type() == at::kInt,
+              "bounded replica planning needs a contiguous INT32 count wire");
+  const auto peers = payload.size(0), experts = payload.size(1) - 3;
+  TORCH_CHECK(peers > 1 && experts > peers && experts % peers == 0 && rank >= 0 && rank < peers &&
+                  cap > 0 && cap <= INT32_MAX && source_cap > 0 && source_cap <= INT32_MAX &&
+                  top_k > 0 && top_k <= experts,
+              "invalid bounded replica topology");
+  TORCH_CHECK(nodes.dim() == 1 && nodes.size(0) == peers && edges.dim() == 2 &&
+                  edges.size(0) == peers && edges.size(1) == peers &&
+                  nodes.is_contiguous() && edges.is_contiguous() &&
+                  nodes.scalar_type() == at::kInt && edges.scalar_type() == at::kInt &&
+                  nodes.device() == payload.device() && edges.device() == payload.device(),
+              "replica node and MTE tables must be contiguous INT32 on the route device");
+  const auto aligned = [](int64_t value) { return (value + 7) / 8 * 8; };
+  const auto width = experts + peers + 3;
+  const auto words = aligned(payload.numel()) + aligned(peers * width) + aligned(experts) +
+                     aligned(3 * experts) + aligned(edges.numel()) + 6 * aligned(peers);
+  if (ub <= 0 || words * 4 > ub / 4 * 3 || source_cap > INT32_MAX / top_k / peers) return {};
+  const c10::DeviceGuard guard(payload.device());
+  auto wire = at::empty({peers, width}, payload.options());
+  auto copies = at::empty({peers, 1}, payload.options());
+  auto mapping = at::empty({3, experts}, payload.options());
+  const auto stream = c10_npu::getCurrentNPUStream().stream(false);
+  auto run = [=]() -> int {
+    auto launch = SelectUtility(payload.get_device(), HMC_UTILITY_ARCH22(HmcLaunchBoundedReplicaPlan),
+                                HMC_UTILITY_ARCH35(HmcLaunchBoundedReplicaPlan));
+    launch(1, stream, static_cast<uint8_t*>(payload.data_ptr()), static_cast<uint8_t*>(nodes.data_ptr()),
+           static_cast<uint8_t*>(edges.data_ptr()), static_cast<uint8_t*>(wire.data_ptr()),
+           static_cast<uint8_t*>(copies.data_ptr()), static_cast<uint8_t*>(mapping.data_ptr()),
+           peers, experts / peers, rank, cap, source_cap, top_k, words * 4);
+    return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
+  };
+  at_npu::native::OpCommand::RunOpApi("HmcBoundedReplicaPlan", run);
+  return {wire, copies, mapping};
+}
 }  // namespace
 TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
   m.def("route_offsets(Tensor counts, int rank, int ub, int hidden_size=1) -> (Tensor, Tensor)");
@@ -223,11 +267,14 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
         "(Tensor?, Tensor?, Tensor?)");
   m.def("bounded_route_offsets(Tensor payload, int rank, int ub, int hidden_size, "
         "int max_source_tokens, int max_receive_rows, int top_k) -> (Tensor, Tensor)");
+  m.def("bounded_replica_plan(Tensor payload, Tensor nodes, Tensor edges, int rank, int ub, int cap, "
+        "int max_source_tokens, int top_k) -> (Tensor?, Tensor?, Tensor?)");
 }
 TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) {
   m.impl("route_offsets", RouteOffsets);
   m.impl("route_offsets_and_summary", RouteOffsetsAndSummary);
   m.impl("bounded_route_offsets", BoundedRouteOffsets);
+  m.impl("bounded_replica_plan", BoundedReplicaPlan);
 }
 
 #if HMC_UTILITY_ARCH3510
