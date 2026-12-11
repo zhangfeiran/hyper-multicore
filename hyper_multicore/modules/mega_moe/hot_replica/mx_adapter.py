@@ -135,7 +135,6 @@ class MXPlacementResources:
         slots = replica_slot_budget(spec.local_experts, replica_slots_per_rank)
         self.config = ExpertReplicaConfig(spec.num_experts, spec.ep_size, slots)
         self.nodes = rank_nodes or (0,) * spec.ep_size
-        self._prewarm_weight_channels = len(rank_nodes) == spec.ep_size == 8 and len(set(rank_nodes)) == 1
         self._geometry_cache = OrderedDict()
         self._geometry_cache_bytes = 0
         self._previous_active = False
@@ -304,9 +303,8 @@ class MXPlacementResources:
                 return
             self.pool = _get_mega_bank(hidden, self, tokens=tokens, received=received,
                                        mx_guest_slots=self.config.replica_slots_per_rank)
-            if self._prewarm_weight_channels:
-                try:
-                    self.pool.prefetch.prewarm_channels()
-                except Exception:
-                    _release_mega_bank(self)
-                    raise
+            try:
+                self.pool.prefetch.prewarm_channels()
+            except Exception:
+                _release_mega_bank(self)
+                raise

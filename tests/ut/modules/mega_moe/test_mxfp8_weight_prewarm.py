@@ -2,12 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the MXFP8 weight-channel prewarm without a device."""
 from contextlib import nullcontext
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 
-from hyper_multicore.modules.mega_moe.hot_replica import mx_prefetch
+from hyper_multicore.modules.mega_moe.hot_replica import mx_adapter, mx_prefetch
 
 
 @pytest.fixture
@@ -71,3 +72,24 @@ def test_failed_weight_prewarm_can_retry(weight_prefetch):
     assert batch.call_count == 2
     first.stream.synchronize.assert_not_called()
     retry.stream.synchronize.assert_called_once()
+
+
+@pytest.mark.parametrize("rank_nodes", [(0, 0, 0, 0), (0,) * 8 + (1,) * 8, tuple(i // 8 for i in range(128))])
+def test_first_mx_bank_prewarms_ep_group(monkeypatch, rank_nodes):
+    """Use the bank's weight group for both single- and multi-node placement."""
+    spec = SimpleNamespace(ep_size=len(rank_nodes), local_experts=6, num_experts=6 * len(rank_nodes))
+    parent = SimpleNamespace(spec=spec, heap_manager=SimpleNamespace(access=nullcontext))
+    owner = mx_adapter.MXPlacementResources(parent, rank_nodes=rank_nodes)
+    hidden = Mock()
+    pool = Mock()
+    allocate = Mock(return_value=pool)
+    monkeypatch.setattr(mx_adapter, "_get_mega_bank", allocate)
+
+    assert owner.pool is None
+    owner._allocate_banks(hidden, tokens=4096, received=32768)
+    owner._allocate_banks(hidden, tokens=4096, received=32768)
+
+    assert owner.pool is pool
+    allocate.assert_called_once_with(hidden, owner, tokens=4096, received=32768,
+                                     mx_guest_slots=owner.config.replica_slots_per_rank)
+    pool.prefetch.prewarm_channels.assert_called_once_with()
