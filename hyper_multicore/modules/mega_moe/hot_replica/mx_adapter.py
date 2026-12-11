@@ -221,6 +221,7 @@ class MXPlacementResources:
     def _prepare_bounded_replicas(self, hidden, ids, flat_ids, supplied_counts, mask, stream):
         """Prepare bounded physical slots and the invocation's weight and gradient edges."""
         parent, spec = self.parent, self.parent.spec
+        mask = route._source_packet_mask(spec, mask)
         workspace = parent.workspace
         if self._bounded_route is None:
             if self.fixed_replica_experts is None:
@@ -265,7 +266,7 @@ class MXPlacementResources:
         if self.pool is None:
             self._allocate_banks(hidden, spec.local_num_tokens, cap)
         parent.prepare_auto_workspace(spec.local_num_tokens, cap, hidden)
-        routed, mapping = route._permute_topk_input(hidden, placement.virtual_ids)
+        routed, mapping = route._permute_topk_input(route._bounded_permutation_input(hidden, mask), placement.virtual_ids)
         self.statistics["invocations"] += 1
         self.statistics["placements"] += 1
         return route.PreparedTopKRoute(

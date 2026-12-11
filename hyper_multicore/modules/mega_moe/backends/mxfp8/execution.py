@@ -83,13 +83,21 @@ class MXFP8Execution:
         capacity = metadata.expert_capacity
         plan_capacity = capacity if pull else workspace.expert_capacity
         route_experts = None if self.placement is None else self.placement.counts_by_source.shape[1]
+        packed_input = route.routed_tokens.dtype == torch.int8
+        if packed_input and (retain_backward or pull):
+            raise RuntimeError("Packed MXFP8 input requires an unsaved Push forward")
         row_only_input = not retain_backward and os.environ.get("HYPER_MULTICORE_A5_MX_FORWARD_ROW_QUANT_X") == "1"
-        if row_only_input:
+        if row_only_input or packed_input:
             require_mxfp8_row_quant_input()
         plan = resources.plan_for_capacity(plan_capacity, device, tokens=metadata.plan_tokens,
-                                           route_experts=route_experts, row_only_input=row_only_input)
+                                           route_experts=route_experts, row_only_input=row_only_input or packed_input,
+                                           packed_input=packed_input)
         spec = plan.spec
         transport = metadata.for_kernel(spec.hidden_size)
+        dispatch = transport
+        if packed_input:
+            packet_width = route.routed_tokens.shape[1]
+            dispatch = metadata.for_kernel(packet_width)
         if pull:
             dispatch_buffer = torch.empty((capacity, spec.hidden_size), dtype=torch.bfloat16, device=device)
             source_buffer = workspace.source_buffer
@@ -97,7 +105,7 @@ class MXFP8Execution:
             source_buffer = route.routed_tokens
         forward = plan.forward
         x_row, x_scale, x_col, x_col_scale = _quantized_buffers(
-            capacity, spec.hidden_size, spec.local_experts, device, row_only=row_only_input)
+            capacity, spec.hidden_size, spec.local_experts, device, row_only=row_only_input or packed_input)
         a_row, a_scale, a_col, a_col_scale = _quantized_buffers(
             capacity, spec.intermediate_size, spec.local_experts, device)
         up = torch.empty((capacity, 2 * spec.intermediate_size), dtype=torch.bfloat16, device=device)
@@ -107,10 +115,12 @@ class MXFP8Execution:
         try:
             if not pull:
                 dispatch_buffer = workspace.expert_buffer
+                if packed_input:
+                    dispatch_buffer = dispatch_buffer.view(torch.uint8).view(-1)[:capacity * packet_width]
             routed_buffer = workspace.routed_buffer
             buffers = [
-                dispatch_buffer, transport.dispatch_target_off, source_buffer,
-                transport.dispatch_src_off, transport.dispatch_size,
+                dispatch_buffer, dispatch.dispatch_target_off, source_buffer,
+                dispatch.dispatch_src_off, dispatch.dispatch_size,
                 weight1.col_data, metadata.group_list, up, a_row, weight2.col_data, metadata.group_list, down,
                 routed_buffer, transport.combine_target_off,
                 transport.combine_src_off, transport.combine_size,

@@ -163,7 +163,7 @@ class _JoinExpertDx:
 
 def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
                        home_experts: int | None = None, gradient_helpers: bool = False,
-                       row_only_input: bool = False) -> MXFP8Runtime:
+                       row_only_input: bool = False, packed_input: bool = False) -> MXFP8Runtime:
     """Wire per-expert dependencies; preserve adopted math, transport and task boundaries."""
     activation_parameters = spec.activation_parameters
     validate_mxfp8_activation(activation_parameters)
@@ -175,11 +175,15 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
         raise ValueError("MX gradient return requires guest slots and FP32 TN output")
     if row_only_input and not forward:
         raise ValueError("Row-only input quantization requires an MX forward graph")
+    if packed_input and (not row_only_input or spec.dispatch_mode != "push"):
+        raise ValueError("Packed native input requires a row-only MX Push forward graph")
     activation_first = gradient_helpers and spec.schedule_policy in ('auto', TWO_EXPERT_PIPELINE)
     values = _MXTaskValues(tp=1, ep=spec.ep_size, seq_size=spec.local_num_tokens,
                            all_expert_num=spec.num_experts, top_k=spec.top_k,
                            compute_stages=4 if forward else 6, dispatch_mode=spec.dispatch_mode)
     specs = _buffer_specs(spec, forward, home_experts is not None, gradient_helpers)
+    if packed_input:
+        specs[0].dtype_size = specs[2].dtype_size = 1
     graph, gmms, quants = ComputeGraph(), [], []
     _add_transport(graph, specs, forward=forward, dispatch_split=spec.dispatch_split, combine_split=spec.combine_split)
     h, width, capacity, cubes = spec.hidden_size, spec.intermediate_size, spec.receive_capacity, spec.num_cube_cores

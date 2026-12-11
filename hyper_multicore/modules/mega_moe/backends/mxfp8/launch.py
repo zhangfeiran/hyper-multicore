@@ -29,6 +29,15 @@ def require_mxfp8_row_quant_input() -> None:
         raise RuntimeError("The loaded MXFP8 provider lacks row-only input quantization")
 
 
+@lru_cache(maxsize=1)
+def require_mxfp8_source_packet() -> None:
+    """Bind the packed dispatch wire to the matching native provider."""
+    _load_mxfp8_native()
+    capability = getattr(torch.ops.hyper_multicore, "mega_moe_mxfp8_source_packet", None)
+    if capability is None or not capability():
+        raise RuntimeError("The loaded MXFP8 provider lacks packed source dispatch")
+
+
 def _byte_aliases(buffers: Sequence[torch.Tensor]) -> list[torch.Tensor]:
     aliases = []
     for tensor in buffers:

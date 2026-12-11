@@ -35,11 +35,11 @@ __aicore__ inline void TransferProbability(const MulticoreRuntime::TaskDesc &tas
 /** Translate expert routing descriptors; transport mechanisms remain in SHMEM. */
 template <typename T>
 __aicore__ inline void ExecuteTransfer(const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs,
-                                      GM_ADDR metadata, GM_ADDR events) {
+                                      GM_ADDR metadata, GM_ADDR events, int64_t row_width = 0) {
   using MulticoreRuntime::GetShmemTransferEngine;
   using MulticoreRuntime::TaskType;
   auto topology = reinterpret_cast<__gm__ int64_t *>(metadata);
-  const int64_t ep = topology[1], experts = topology[2], hidden = topology[3];
+  const int64_t ep = topology[1], experts = topology[2], hidden = row_width == 0 ? topology[3] : row_width;
   if (ep <= 0 || experts <= 0 || experts % ep || hidden <= 0 || task.task_split_num % experts) AscendC::Trap();
   const int64_t fragments = task.task_split_num / experts;
   if (fragments <= 0) AscendC::Trap();

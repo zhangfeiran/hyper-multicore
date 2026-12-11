@@ -72,8 +72,15 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
       case 146:
         MulticoreMx::ExecuteMxQuantTask(task, input_list); break;
       case 105:
-      case 141: MulticoreMoE::ExecuteTransfer<bfloat16_t>(task, input_list,
-                                                        input_list[TILING_IDX], input_list[EVENT_IDX]); break;
+      case 141:
+        if (task.inputs[1].data_type == 1) {
+          if (task.task_type != TaskType::TASK_SHMEM_PUT_MEM_SIGNAL) AscendC::Trap();
+          MulticoreMoE::ExecuteTransfer<uint8_t>(task, input_list, input_list[TILING_IDX], input_list[EVENT_IDX],
+                                                MulticoreMx::MxSourcePacketWidth(launch->hidden));
+        } else {
+          MulticoreMoE::ExecuteTransfer<bfloat16_t>(task, input_list, input_list[TILING_IDX], input_list[EVENT_IDX]);
+        }
+        break;
 #endif
       default: AscendC::Trap();
     }

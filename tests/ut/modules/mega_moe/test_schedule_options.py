@@ -177,6 +177,32 @@ def test_mxfp8_row_only_input_preserves_the_rest_of_forward(home_experts):
             assert bytes(after) == bytes(before)
 
 
+def test_mxfp8_packed_input_changes_only_dispatch_and_input_quant_type():
+    """Keep Combine and its BF16 extents independent of the packet format."""
+    spec = MegaMoeSpec(512, 512, 128, 24, 8, 1.25, 8192, 4, None, 0, 32,
+                       architecture=3510, transport_engine="udma", precision="mxfp8",
+                       dispatch_split=512, combine_split=512)
+    row = build_mxfp8_runtime(spec, forward=True, row_only_input=True)
+    packed = build_mxfp8_runtime(spec, forward=True, row_only_input=True, packed_input=True)
+    assert packed.buffer_count == row.buffer_count
+    assert packed.config.task_num == row.config.task_num
+    changed = set()
+    for index in range(row.config.task_num):
+        plain, packet = row.config.all_tasks[index], packed.config.all_tasks[index]
+        assert packet.task_type == plain.task_type
+        assert packet.dependent_event == plain.dependent_event and packet.trigger_event == plain.trigger_event
+        if bytes(packet) != bytes(plain):
+            if packet.task_type == TaskType.TASK_MX_QUANT:
+                assert packet.inputs[0].data_type == 1 and packet.num_outputs == 2
+                changed.add("decode")
+            else:
+                assert packet.task_type == TaskType.TASK_SHMEM_PUT_MEM_SIGNAL
+                assert packet.inputs[1].input_position == 2 and packet.inputs[1].data_type == 1
+                assert packet.outputs[0].input_position == 0 and packet.outputs[0].data_type == 1
+                changed.add("dispatch")
+    assert changed == {"decode", "dispatch"}
+
+
 @pytest.mark.parametrize('precision,mode', [('bf16', 'push'), ('bf16', 'pull'),
                                            ('mxfp8', 'push'), ('mxfp8', 'pull')])
 def test_builder_order_preserves_task_owners_events_and_transport(precision, mode):

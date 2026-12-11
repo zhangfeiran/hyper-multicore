@@ -131,12 +131,23 @@ __aicore__ inline void ExecuteMxQuantRange(const MxQuantDescriptor& r, GM_ADDR s
 
 __aicore__ inline void ExecuteMxQuant(const MxQuantDescriptor& r, GM_ADDR source, GM_ADDR gradient,
                                      GM_ADDR group_list, GM_ADDR row, GM_ADDR row_scale,
-                                     GM_ADDR column, GM_ADDR column_scale) {
+                                     GM_ADDR column, GM_ADDR column_scale, bool packed_input) {
   AscendC::GlobalTensor<int64_t> groups;
   groups.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(group_list));
   groups.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
   const int64_t start = r.expert_index == 0 ? 0 : groups.GetValue(r.expert_index - 1);
   const int64_t count = groups.GetValue(r.expert_index) - start;
+  if (packed_input) {
+    if (column != nullptr || column_scale != nullptr || r.task_type != MX_QUANT_TASK || count < 0 || start < 0) {
+      AscendC::Trap();
+      return;
+    }
+    if (count > 0) {
+      UnpackMxInputRows(source + start * MxSourcePacketWidth(r.columns), row + start * r.columns,
+                        row_scale + start * (r.columns / 32), count, r.columns, r.worker_index, r.worker_count);
+    }
+    return;
+  }
   if (column == nullptr) {
     if (column_scale != nullptr || r.task_type != MX_QUANT_TASK || count < 0 || start < 0) AscendC::Trap();
     if (count > 0) {
@@ -171,7 +182,7 @@ __aicore__ inline void ExecuteMxQuantTask(const MulticoreRuntime::TaskDesc& task
     backward ? input_list[task.inputs[1].input_position] : nullptr,
     input_list[task.inputs[group_slot].input_position], input_list[task.outputs[0].input_position],
     input_list[task.outputs[1].input_position], row_only ? nullptr : input_list[task.outputs[2].input_position],
-    row_only ? nullptr : input_list[task.outputs[3].input_position]);
+    row_only ? nullptr : input_list[task.outputs[3].input_position], task.inputs[0].data_type == 1);
 }
 }  // namespace MulticoreMx
 #endif

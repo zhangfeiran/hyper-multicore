@@ -20,6 +20,7 @@ from array import array
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+import os
 from threading import Lock
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -699,6 +700,7 @@ def _validate_dynamic_sizes(rows: list[list[int]], spec: MegaMoeSpec) -> None:
 
 _INVALID_WEIGHT_MASK = 1 << 5
 _TENSOR_DUMP_MASK = 1 << 6
+_SOURCE_FP8_PACKET_MASK = 1 << 8
 _INVALID_COUNTS_MASK = 1 << 9
 _CHECKPOINT_MASK = 1 << 10
 _INVALID_TOPK_MASK = 1 << 11
@@ -1057,6 +1059,43 @@ def _start_dynamic_gather(payload: torch.Tensor, spec: MegaMoeSpec) -> tuple[tor
     return gathered, work
 
 
+def _source_packet_mask(spec: MegaMoeSpec, mask: int) -> int:
+    """Agree on the physical dispatch format through the bounded count wire."""
+    if (spec.precision == "mxfp8" and spec.dispatch_mode == "push" and (mask & 1) == 0
+            and os.environ.get("HYPER_MULTICORE_A5_MX_SOURCE_FP8_PACKET") == "1"):
+        width = _source_packet_width(spec.hidden_size)
+        if width <= 128 * 1024 and width * spec.max_local_num_tokens <= 2**31 - 1:
+            return mask | _SOURCE_FP8_PACKET_MASK
+    return mask
+
+
+def _source_packet_width(hidden_size: int) -> int:
+    """Return the byte stride of an FP8 row, its E8M0 scales and padding."""
+    return (hidden_size + hidden_size // 32 + 31) // 32 * 32
+
+
+def _bounded_permutation_input(hidden: torch.Tensor, mask: int) -> torch.Tensor:
+    """Quantize each original token once and append its aligned E8M0 bytes."""
+    if not (mask & _SOURCE_FP8_PACKET_MASK):
+        return hidden
+    from .backends.mxfp8.launch import require_mxfp8_source_packet
+
+    require_mxfp8_source_packet()
+    tokens, width = hidden.shape
+    scales_width = width // 32
+    packet_width = _source_packet_width(width)
+    padding = packet_width - width - scales_width
+    if tokens == 0:
+        return hidden.new_empty((0, packet_width), dtype=torch.int8)
+    data, scales = load_torch_npu().npu_dynamic_mx_quant(
+        hidden.contiguous(), axis=-1, round_mode="rint", dst_type=torch.float8_e4m3fn, scale_alg=1,
+    )
+    parts = (data.view(torch.int8), scales.view(torch.int8).reshape(tokens, scales_width))
+    if padding:
+        parts += (hidden.new_zeros((tokens, padding), dtype=torch.int8),)
+    return torch.cat(parts, dim=1)
+
+
 def _prepare_bounded_route(
     hidden: torch.Tensor, ids: torch.Tensor, flat_ids: torch.Tensor, spec: MegaMoeSpec,
     supplied_counts: torch.Tensor | None, workspace: MegaMoeWorkspace | None, autograd_mask: int,
@@ -1065,11 +1104,12 @@ def _prepare_bounded_route(
     """Prepare an exact route inside the precommitted limits without a host count summary."""
     if prepare_workspace is None or workspace is None:
         raise RuntimeError("Bounded device routing requires a managed workspace")
+    autograd_mask = _source_packet_mask(spec, autograd_mask)
     tokens = hidden.shape[0]
     valid_source = tokens <= spec.max_local_num_tokens and not (autograd_mask & _INVALID_ROUTE_INPUT_MASK)
     stream = torch.npu.current_stream(hidden.device)
     permuted = None
-    if valid_source and _can_fuse_count(hidden, spec, supplied_counts):
+    if valid_source and not (autograd_mask & _SOURCE_FP8_PACKET_MASK) and _can_fuse_count(hidden, spec, supplied_counts):
         permuted, supplied_counts = _permute_and_count(hidden, ids, spec)
     counts, payload, invalid = _dynamic_route_payload(
         hidden, flat_ids, spec, supplied_counts, autograd_mask, workspace, stream=stream,
@@ -1077,7 +1117,7 @@ def _prepare_bounded_route(
     workspace.wait_for_reuse(stream=stream)
     gathered, work = _start_dynamic_gather(payload, spec)
     if valid_source and permuted is None:
-        permuted = _permute_topk_input(hidden, ids)
+        permuted = _permute_topk_input(_bounded_permutation_input(hidden, autograd_mask), ids)
     if work is not None:
         work.wait()
     metadata = _bounded_route_metadata(gathered, spec, tokens)

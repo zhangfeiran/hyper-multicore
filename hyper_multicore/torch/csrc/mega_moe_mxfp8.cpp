@@ -57,6 +57,7 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
   m.def("mega_moe_mxfp8_abi_version() -> int", []() -> int64_t { return 3; });
   m.def("mega_moe_mxfp8_device_edges() -> bool", []() { return true; });
   m.def("mega_moe_mxfp8_row_quant_input() -> bool", []() { return true; });
+  m.def("mega_moe_mxfp8_source_packet() -> bool", []() { return true; });
 }
 TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) {
   m.impl("mega_moe_mxfp8", &MegaMoeMxfp8);
