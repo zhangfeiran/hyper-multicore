@@ -28,6 +28,7 @@ from hyper_multicore.shmem._ordering import SubmissionOrder
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
 from hyper_multicore.scheduler.config import TaskType
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
+from hyper_multicore.diagnostics.common.graph import validate_mega_kernel_diagnostic_contract
 
 
 @pytest.mark.parametrize('ep,mode', [(4, 'push'), (8, 'pull'), (64, 'push')])
@@ -160,6 +161,42 @@ def test_active_mx_activation_gradient_waits_for_dy_before_dw2():
         first, second = [layout['tasks'][index + start] for start in (da, dw2)]
         assert first['dependent_event'] == second['dependent_event'] != event
         assert second['trigger_event'] == event
+
+
+@pytest.mark.parametrize('policy', ['builder_order', 'two_expert_pipeline'])
+def test_mx_priority_waits_for_full_dx_before_weight_gradients(policy):
+    """Keep the Combine's per-expert fence and join local dX only for dW."""
+    spec = MegaMoeSpec(513, 5120, 1792, 12, 8, None, 8192, 2, None, 1, 32,
+                       architecture=3510, transport_engine='udma', precision='mxfp8',
+                       partial_weight_grad_dtype='float32', schedule_policy=policy,
+                       prioritize_routed_backward=True)
+    plan = build_mxfp8_runtime(spec, forward=False)
+    cfg = plan.config
+    layout = explain_schedule(cfg)
+    stages = layout['schedule']['stages']
+    dx_start, dx_count = stages['dx']
+    experts, cubes = spec.local_experts, spec.num_cube_cores
+    dx_events = {task.trigger_event for task in cfg.all_tasks[dx_start:dx_start + dx_count]}
+    assert len(dx_events) == experts
+    assert all(cfg.all_event_num_triggers[event] == cubes for event in dx_events)
+    joins = [task for task in cfg.all_tasks[:cfg.task_num] if task.task_type == TaskType.TASK_BEGIN_TASK_GRAPH]
+    assert {task.dependent_event for task in joins} == dx_events
+    join_event, = {task.trigger_event for task in joins}
+    assert cfg.all_event_num_triggers[join_event] == len(joins) == experts
+    combines = [task for task in cfg.all_tasks[:cfg.task_num]
+                if task.task_type == TaskType.TASK_SHMEM_PUT_MEM_SIGNAL and task.outputs[0].input_position == 13]
+    assert {task.dependent_event for task in combines} == dx_events
+    for projection in ('dw_down', 'dw_up'):
+        start, count = stages[projection]
+        assert {task.dependent_event for task in cfg.all_tasks[start:start + count]} == {join_event}
+    for queue in layout['queues'][:cubes]:
+        if policy == 'builder_order':
+            assert all(dx_start <= tid < dx_start + dx_count for tid in queue['tasks'][experts:2 * experts])
+        assert all(layout['tasks'][tid]['dependent_event'] == join_event for tid in queue['tasks'][2 * experts:])
+    validate_mega_kernel_diagnostic_contract(plan.graph, cfg, 68)
+    assert serialize_runtime_config(cfg)
+    assert not build_mxfp8_runtime(spec, forward=False, home_experts=4, gradient_helpers=True).config.schedule_info.get(
+        'prioritize_routed_backward')
 
 
 @pytest.mark.parametrize('tokens', [128, 256, 768, 4096])

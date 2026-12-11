@@ -27,6 +27,8 @@ def validate_schedule_options(options):
     value = options.queue_ready_lookahead
     if value is not None and (not isinstance(value, int) or isinstance(value, bool) or value not in (0, 1, 8)):
         raise ValueError('MegaMoE queue ready lookahead must be 0, 1 or 8')
+    if not isinstance(options.prioritize_routed_backward, bool):
+        raise TypeError('prioritize_routed_backward must be a boolean')
     if options.lowering not in ('auto', 'dense', 'compact'):
         raise ValueError('MegaMoE lowering must be auto, dense or compact')
     for name, flag in (('batch_experts', options.batch_experts), ('nominal_schedule', options.nominal_schedule)):
@@ -46,6 +48,7 @@ class ExpertStages:
     forward: bool
     original_cubes: tuple
     original_vectors: tuple
+    deferred_cubes: tuple = ()
 
     def tasks(self, role, expert, lane):
         """Return the tasks for an expert stage and worker."""
@@ -56,7 +59,7 @@ class ExpertStages:
         return range(begin + expert * width + lane, begin + (expert + 1) * width, self.cores)
 
 
-def _expert_stages(graph, spec, forward, cfg, mx_activation_first):
+def _expert_stages(graph, spec, forward, cfg, mx_activation_first, prioritize_routed):
     """Identify which expert and math stage own each scheduled task."""
     # These are mathematical roles, not descriptor ports or physical worker IDs.
     if spec.precision == 'bf16':
@@ -77,7 +80,11 @@ def _expert_stages(graph, spec, forward, cfg, mx_activation_first):
     for op in graph.topological_sort():
         offsets[op.name] = (offset, op.task_num)
         offset += op.task_num
-    ranges = {role: offsets[aliases.get(role, role)] for role in (*cubes, *vectors)}
+    deferred = ()
+    if prioritize_routed:
+        cubes, deferred = ('da', 'dx'), ('dw_down', 'dw_up')
+    all_cubes = (*cubes, *deferred)
+    ranges = {role: offsets[aliases.get(role, role)] for role in (*all_cubes, *vectors)}
     def project(indices, roles):
         queues = [[] for _ in range(spec.num_cube_cores)]
         for tid in indices:
@@ -90,15 +97,15 @@ def _expert_stages(graph, spec, forward, cfg, mx_activation_first):
         return tuple(tuple(queue) for queue in queues)
     return ExpertStages(MappingProxyType(ranges), cubes, vectors, spec.num_cube_cores,
                         spec.local_experts, forward,
-                        project(cfg.cube_task_indices[:cfg.task_index_num[0]], cubes),
-                        project(cfg.vector_task_indices[:cfg.task_index_num[1]], vectors))
+                        project(cfg.cube_task_indices[:cfg.task_index_num[0]], all_cubes),
+                        project(cfg.vector_task_indices[:cfg.task_index_num[1]], vectors), deferred)
 
 
 def _two_expert_pipeline(stages):
     """Interleave adjacent experts; leave task coverage and dependencies intact."""
     cubes = [[] for _ in range(stages.cores)]
     vectors = [[] for _ in range(2 * stages.cores)]
-    front = 1 if stages.forward else 2
+    front = 1 if stages.forward or stages.deferred_cubes else 2
     for lane in range(stages.cores):
         for expert in range(stages.experts + 1):
             if expert < stages.experts:
@@ -107,6 +114,9 @@ def _two_expert_pipeline(stages):
             if expert:
                 for role in stages.cubes[front:]:
                     cubes[lane].extend(stages.tasks(role, expert - 1, lane))
+        for role in stages.deferred_cubes:
+            for expert in range(stages.experts):
+                cubes[lane].extend(stages.tasks(role, expert, lane))
         if len(stages.vectors) == 2:
             vectors[2 * lane].extend(stages.tasks(stages.vectors[0], 0, lane))
         for expert in range(stages.experts):
@@ -167,11 +177,12 @@ def describe_schedule_policy(name):
 
 def configure_expert_queues(
     cfg, graph, spec, *, forward, mx_gradient_helpers=False, mx_activation_first=False, bf16_replica_helpers=False,
+    dx_join_tasks=(),
 ):
     """Compile a policy over fixed QP0 owners and serialize the existing queue ABI."""
     if spec.schedule_policy == 'auto':
         spec = replace(spec, schedule_policy=TWO_EXPERT_PIPELINE)
-    stages = _expert_stages(graph, spec, forward, cfg, mx_activation_first)
+    stages = _expert_stages(graph, spec, forward, cfg, mx_activation_first, bool(dx_join_tasks))
     describe_schedule_policy(spec.schedule_policy)
     cubes, math = _POLICIES[spec.schedule_policy](stages)
     if mx_gradient_helpers:
@@ -181,6 +192,8 @@ def configure_expert_queues(
         _reserve_replica_workers(math, mx_gradient_helpers=mx_gradient_helpers)
     communication = [tid for tid in cfg.vector_task_indices[:cfg.task_index_num[1]]
                      if cfg.all_tasks[tid].task_type in (*TRANSPORT_TASKS, TaskType.TASK_TERMINATE)]
+    for expert, tid in enumerate(dx_join_tasks):
+        math[2 * (expert % stages.cores)].append(tid)
     vectors = transport_queues(cfg, spec, communication)
     if spec.architecture == 3510 and spec.precision == 'mxfp8' and spec.transport_engine == 'udma':
         # These queues own arithmetic dependencies only. Transport keeps its QP0 polling interval.
@@ -196,6 +209,8 @@ def configure_expert_queues(
                             'phase': 'forward' if forward else 'backward',
                             'ep_size': spec.ep_size, 'ep_rank': spec.rank_id,
                             'stages': dict(stages.ranges)}
+    if dx_join_tasks:
+        result.schedule_info['prioritize_routed_backward'] = True
     return result
 
 

@@ -252,7 +252,7 @@ class _MegaMoeExecutionResources:
             self.spec.expert_weight_layout, self.spec.apply_probs_before_fc2, self.spec.partial_weight_grad_dtype,
             self.spec.activation_parameters,
             self.spec.precision, self.spec.transport_engine, self.spec.ready_depth,
-            self.spec.schedule_policy, self.spec.lowering,
+            self.spec.schedule_policy, self.spec.lowering, self.spec.prioritize_routed_backward,
             self.spec.initial_capacity_factor, self.spec.capacity_growth_factor,
             self.spec.dispatch_split, self.spec.combine_split, self.spec.max_local_num_tokens, self.spec.auto_tokens,
         )
@@ -286,7 +286,8 @@ class _MegaMoeExecutionResources:
                   "apply_probs_before_fc2", "partial_weight_grad_dtype", "expert_weight_layout",
                   "ep_size", "auto_tokens",
                   "precision", "transport_engine", "ready_depth", "schedule_policy", "lowering",
-                  "batch_experts", "nominal_schedule", "hot_replica", "planner_key", "replica_bank")
+                  "batch_experts", "nominal_schedule", "hot_replica", "planner_key", "replica_bank",
+                  "prioritize_routed_backward")
         # Both backends exchange BF16 hidden rows. The literal tags identify the route protocol.
         manifest = ("dynamic_tokens_v3", "bfloat16", self.spec.expert_weight_layout, self.spec.architecture,
                     tuple(tuple(spec.get(key) for key in fields) for spec in specifications))

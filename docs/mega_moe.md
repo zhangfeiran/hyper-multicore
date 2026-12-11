@@ -411,6 +411,13 @@ experts = MegaMoeExperts(
 参数、checkpoint 与优化器状态由外层模型管理，接入方式见
 [Checkpoint 与参数归属](../examples/README.md#checkpoint与参数归属)。
 
+### Ascend950 MXFP8 原属反向调度
+
+MXFP8 Push 的原属反向还可试用
+`MegaMoeSchedulerOptions(prioritize_routed_backward=True)`，通过 `MegaMoeTuningOptions(scheduler=...)` 传入。
+这一选项默认关闭。开启时，所有本地专家的 `dX` 就绪后再提交两组 `dW`，每个专家的 Combine 仍可在自己的
+`dX` 就绪后发送。
+
 ### Ascend950 MXFP8 路由摘要
 
 普通路由可在 offset 算子有空闲 AIV 时同时生成摘要，其余调用使用通用张量归约。

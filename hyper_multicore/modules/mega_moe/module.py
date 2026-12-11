@@ -100,6 +100,8 @@ def _resolve_expert_options(precision, activation, numerics_options, tuning_opti
         raise ValueError("partial_weight_grad_dtype must be native, float32 or None")
     scheduler = validate_schedule_options(tuning.scheduler)
     _validate_precision_schedule(precision, scheduler)
+    if scheduler.prioritize_routed_backward and (precision != "mxfp8" or tuning.dispatch_mode != "push"):
+        raise ValueError("prioritize_routed_backward requires MXFP8 Push")
     activation_parameters = _resolve_activation_parameters(activation)
     if precision == "mxfp8":
         validate_mxfp8_activation(activation_parameters)
@@ -241,6 +243,7 @@ class MegaMoeExperts(MulticoreModule):
             "batch_experts": bool(scheduler.batch_experts),
             "nominal_schedule": bool(scheduler.nominal_schedule),
             "lowering": scheduler.lowering,
+            "prioritize_routed_backward": scheduler.prioritize_routed_backward,
         }
         specification["auto_tokens"] = True
         specification = self._resolve_specification(specification)

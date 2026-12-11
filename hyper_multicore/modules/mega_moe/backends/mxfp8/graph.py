@@ -16,7 +16,7 @@
 from dataclasses import dataclass
 from typing import Any
 from hyper_multicore.modules.mega_moe.numerics import validate_mxfp8_activation
-from hyper_multicore.scheduler.config import (TaskSplitValue,
+from hyper_multicore.scheduler.config import (TaskAiCoreType, TaskDescC, TaskSplitValue, TaskType,
     init_task_split_value, configure_ready_handshake, validate_runtime_config, mega_moe_event_capacity)
 from hyper_multicore.scheduler.graph import ComputeGraph, OperatorNode, OpType, TensorSpec, SplitSpec
 from hyper_multicore.scheduler.runtime import allocate_runtime_config
@@ -27,7 +27,7 @@ from hyper_multicore.tasks.quantization_mxfp8 import (MX_QUANT_TASK, MX_SWIGLU_T
     Mxfp8QuantFillConfig, serialize_mx_quant_descriptors)
 from hyper_multicore.tasks.activation import encode_activation_bound
 from hyper_multicore.tasks.swiglu_mxfp8 import Mxfp8SwiGLUFillConfig
-from hyper_multicore.tasks.utils import add_dynamic_data, add_terminate
+from hyper_multicore.tasks.utils import add_dynamic_data, add_terminate, advance_tsv_vector_only
 from ...spec import MegaMoeSpec
 from ...schedule import TWO_EXPERT_PIPELINE, configure_expert_queues
 
@@ -136,6 +136,31 @@ def _mx_gradient_ready_events(cfg: Any, experts: int, cubes: int) -> tuple:
     return tuple(tuple(group[0] for group in projection) for projection in events)
 
 
+def _dx_join_event(values):
+    # Terminate uses Combine + 1, and peer readiness starts at Combine + 3.
+    return values.all_event_num + 2
+
+
+class _JoinExpertDx:
+    """Publish one credit for each complete expert dX."""
+
+    @staticmethod
+    def fill(cfg, op, values):
+        event = _dx_join_event(values)
+        cfg.all_event_num_triggers[event] = op.task_num
+        for expert in range(op.task_num):
+            index = values.pre_task_num + expert
+            cfg.all_tasks[index] = TaskDescC(
+                task_type=TaskType.TASK_BEGIN_TASK_GRAPH,
+                task_aicore_type=TaskAiCoreType.TASK_AICORE_VECTOR,
+                dependent_event=values.pre_pre_event_num + expert + 1, trigger_event=event,
+                task_index=expert, task_split_num=op.task_num, task_split_value=1,
+            )
+            cfg.vector_task_indices[values.pre_vector_task_num + expert] = index
+        cfg.task_index_num[1] += op.task_num
+        advance_tsv_vector_only(values, op.task_num)
+
+
 def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
                        home_experts: int | None = None, gradient_helpers: bool = False) -> MXFP8Runtime:
     """Wire per-expert dependencies; preserve adopted math, transport and task boundaries."""
@@ -155,6 +180,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
     graph, gmms, quants = ComputeGraph(), [], []
     _add_transport(graph, specs, forward=forward, dispatch_split=spec.dispatch_split, combine_split=spec.combine_split)
     h, width, capacity, cubes = spec.hidden_size, spec.intermediate_size, spec.receive_capacity, spec.num_cube_cores
+    prioritize_routed = (spec.prioritize_routed_backward and not forward and home_experts is None
+                         and spec.dispatch_mode == 'push')
     vectors = 2 * cubes
     glist, gtable, qtable = (6, 25, 26) if forward else (19, 31, 32)
     types = {MX_QUANT_TASK: OpType.QUANTIZE, MX_SWIGLU_TASK: OpType.SWIGLU_QUANT,
@@ -192,6 +219,16 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
         _gmm('dw1', 'TN', (h, 2 * width, capacity), [17, 27], 18, (30, 28))
         _gmm('dx', 'NT', (capacity, h, 2 * width), [10, 11], 12, (26, 29), projection=0)
         order = ['dispatch', 'quant_dy', 'dw2', 'da', 'swiglu_grad_quant', 'dw1', 'dx', 'combine']
+    if prioritize_routed:
+        order = ['dispatch', 'quant_dy', 'da', 'swiglu_grad_quant', 'dx', 'combine']
+        graph.add_op(OperatorNode(
+            name='join_dx', op_type=OpType.BARRIER, inputs=[], outputs=[], param_positions=[],
+            split_value=1, split_spec=SplitSpec(None, lambda tsv: tsv.single_rank_expert_num),
+            tiling_position=-1, fill_config=_JoinExpertDx(),
+        ))
+        graph.add_edge('dx', 'join_dx')
+        graph.add_edge('join_dx', 'dw2')
+        graph.add_edge('join_dx', 'dw1')
     for left, right in zip(order, order[1:]):
         if activation_first and right == 'da':
             left = 'quant_dy'
@@ -203,9 +240,24 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
     init_task_split_value(values)
     values.rank_id = spec.rank_id
     dw2_start = 0
+    event_bases = {}
+    dx_join_tasks = range(0)
+    dispatch_vectors = graph.get_op('dispatch').task_num
+    combine_vector_start = 0
     for op in graph.topological_sort():
         start = values.pre_task_num
+        if op.name == 'combine':
+            combine_vector_start = values.pre_vector_task_num
+        if prioritize_routed:
+            event_bases[op.name] = values.pre_event_num
+            if op.predecessors and op.name not in ('dw1', 'dw2'):
+                values.pre_pre_event_num = event_bases[op.predecessors[0].name]
         op.fill_config.fill(cfg, op, values)
+        if prioritize_routed and op.name in ('dw1', 'dw2'):
+            for index in range(start, values.pre_task_num):
+                cfg.all_tasks[index].dependent_event = _dx_join_event(values)
+        if op.name == 'join_dx':
+            dx_join_tasks = range(start, values.pre_task_num)
         if activation_first and op.name == 'dw2':
             dw2_start = start
         if activation_first and op.name == 'da':
@@ -214,18 +266,17 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
             for offset in range(op.task_num):
                 cfg.all_tasks[start + offset].dependent_event = cfg.all_tasks[dw2_start + offset].dependent_event
     combine = graph.get_op('combine')
+    if prioritize_routed:
+        values.pre_pre_event_num = values.all_event_num - 1
     add_terminate(cfg, values, combine.task_num)
-    middle_vectors = sum(graph.get_op(name).task_num for name in order
-                         if name not in ('dispatch', 'combine') and graph.get_op(name).op_type
-                         in (OpType.QUANTIZE, OpType.SWIGLU_QUANT, OpType.SWIGLU_GRAD_QUANT))
-    revise_task_queue(cfg, values, graph.get_op('dispatch').task_num, middle_vectors, combine.task_num)
+    revise_task_queue(cfg, values, dispatch_vectors, combine_vector_start - dispatch_vectors, combine.task_num)
     add_dynamic_data(cfg, values, glist)
     cfg.task_num = sum(op.task_num for op in graph.topological_sort())
     cfg.atomic_add_values[0] = 1
     configure_ready_handshake(cfg, values)
     validate_runtime_config(cfg, values, cubes)
     cfg = configure_expert_queues(cfg, graph, spec, forward=forward, mx_gradient_helpers=gradient_helpers,
-                                  mx_activation_first=activation_first)
+                                  mx_activation_first=activation_first, dx_join_tasks=dx_join_tasks)
     gradient_ready = _mx_gradient_ready_events(cfg, spec.local_experts, cubes) if gradient_helpers else ()
     native_operator = 'HyperMegaMoeMxfp8' if forward else 'HyperMegaMoeMxfp8Grad'
     return MXFP8Runtime(graph, cfg, serialize_mx_gmm_descriptors(gmms),

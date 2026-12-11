@@ -73,7 +73,8 @@ class Resources(_MegaMoeExecutionResources):
             if not 1 <= capacity <= limit:
                 raise ValueError(f"Pull receive capacity must be in [1, {limit}]")
             capacity = limit
-        key = (coverage, capacity, route_experts)
+        priority = route_experts is None and self.spec.prioritize_routed_backward
+        key = (coverage, capacity, route_experts, priority)
         if key not in self._plans:
             spec = replace(self._route_spec(route_experts), local_num_tokens=coverage, receive_capacity=capacity)
             home_experts = self.spec.local_experts if route_experts is not None else None

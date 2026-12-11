@@ -33,6 +33,7 @@ class OpType(Enum):
     AIV_PIPELINE = "aiv_pipeline"
     GMM         = "gmm"
     QUANTIZE    = "quantize"
+    BARRIER = "barrier"
     SWIGLU_QUANT = "swiglu_quant"
     SWIGLU_GRAD_QUANT = "swiglu_grad_quant"
     SWIGLU      = "swiglu"

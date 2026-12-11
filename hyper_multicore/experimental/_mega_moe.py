@@ -38,12 +38,15 @@ class MegaMoeSchedulerOptions:
         lowering: ``"auto"`` selects compact for eligible arch22 BF16 plans;
             ``"dense"`` uses fixed partitions and ``"compact"`` requires eligibility.
             On arch35, both precisions use dense lowering.
+        prioritize_routed_backward: On Ascend950 MXFP8 Push, complete expert
+            input gradients before scheduling weight gradients on the home-only path.
     """
     policy: str | None = None
     queue_ready_lookahead: int | None = None
     batch_experts: bool | None = None
     nominal_schedule: bool | None = None
     lowering: Literal["auto", "dense", "compact"] = "auto"
+    prioritize_routed_backward: bool = False
 
 
 @dataclass(frozen=True)
