@@ -3,6 +3,7 @@
 
 from dataclasses import dataclass
 from functools import partial
+import os
 from typing import Any
 
 import torch
@@ -12,7 +13,7 @@ from hyper_multicore.torch import ops as multicore_ops
 
 from .autograd import MXFP8ForwardState
 from .diagnostics import current_mx_profile_scope, mx_profile_capture_enabled, profile_mx_launch
-from .launch import launch_mxfp8_experts, prepare_mxfp8_launch
+from .launch import launch_mxfp8_experts, prepare_mxfp8_launch, require_mxfp8_row_quant_input
 from .weights import MXFP8PhysicalWeight
 from ...route import PreparedTopKRoute
 
@@ -26,10 +27,14 @@ class _ExecutionMetadata:
     all_experts_active: bool = False
 
 
-def _quantized_buffers(rows: int, columns: int, experts: int, device: Any) -> tuple[torch.Tensor, ...]:
+def _quantized_buffers(rows: int, columns: int, experts: int, device: Any,
+                       *, row_only: bool = False) -> tuple[torch.Tensor, ...]:
     """Allocate the row and column axes and their packed scales."""
     row = torch.empty((rows, columns), dtype=torch.float8_e4m3fn, device=device)
     row_scale = torch.empty((rows, columns // 64, 2), dtype=torch.uint8, device=device)
+    if row_only:
+        empty = torch.empty(0, dtype=torch.uint8, device=device)
+        return row, row_scale, empty, empty
     column = torch.empty_like(row)
     column_scale = torch.empty(((rows + 63) // 64 + experts, columns, 2), dtype=torch.uint8, device=device)
     return row, row_scale, column, column_scale
@@ -78,8 +83,11 @@ class MXFP8Execution:
         capacity = metadata.expert_capacity
         plan_capacity = capacity if pull else workspace.expert_capacity
         route_experts = None if self.placement is None else self.placement.counts_by_source.shape[1]
+        row_only_input = not retain_backward and os.environ.get("HYPER_MULTICORE_A5_MX_FORWARD_ROW_QUANT_X") == "1"
+        if row_only_input:
+            require_mxfp8_row_quant_input()
         plan = resources.plan_for_capacity(plan_capacity, device, tokens=metadata.plan_tokens,
-                                           route_experts=route_experts)
+                                           route_experts=route_experts, row_only_input=row_only_input)
         spec = plan.spec
         transport = metadata.for_kernel(spec.hidden_size)
         if pull:
@@ -89,7 +97,7 @@ class MXFP8Execution:
             source_buffer = route.routed_tokens
         forward = plan.forward
         x_row, x_scale, x_col, x_col_scale = _quantized_buffers(
-            capacity, spec.hidden_size, spec.local_experts, device)
+            capacity, spec.hidden_size, spec.local_experts, device, row_only=row_only_input)
         a_row, a_scale, a_col, a_col_scale = _quantized_buffers(
             capacity, spec.intermediate_size, spec.local_experts, device)
         up = torch.empty((capacity, 2 * spec.intermediate_size), dtype=torch.bfloat16, device=device)

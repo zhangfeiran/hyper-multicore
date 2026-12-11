@@ -162,7 +162,8 @@ class _JoinExpertDx:
 
 
 def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
-                       home_experts: int | None = None, gradient_helpers: bool = False) -> MXFP8Runtime:
+                       home_experts: int | None = None, gradient_helpers: bool = False,
+                       row_only_input: bool = False) -> MXFP8Runtime:
     """Wire per-expert dependencies; preserve adopted math, transport and task boundaries."""
     activation_parameters = spec.activation_parameters
     validate_mxfp8_activation(activation_parameters)
@@ -172,6 +173,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
     if gradient_helpers and (forward or home_experts is None or spec.partial_weight_grad_dtype != "float32"
                              or spec.dispatch_mode != 'push'):
         raise ValueError("MX gradient return requires guest slots and FP32 TN output")
+    if row_only_input and not forward:
+        raise ValueError("Row-only input quantization requires an MX forward graph")
     activation_first = gradient_helpers and spec.schedule_policy in ('auto', TWO_EXPERT_PIPELINE)
     values = _MXTaskValues(tp=1, ep=spec.ep_size, seq_size=spec.local_num_tokens,
                            all_expert_num=spec.num_experts, top_k=spec.top_k,
@@ -206,7 +209,7 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
                                         prezeroed_output=layout == 'TN'), cubes)
 
     if forward:
-        _quant('quant_x', MX_QUANT_TASK, h, [0], [16, 17, 18, 19], first=True)
+        _quant('quant_x', MX_QUANT_TASK, h, [0], [16, 17] if row_only_input else [16, 17, 18, 19], first=True)
         _gmm('up', 'NN', (capacity, 2 * width, h), [16, 5], 7, (17, 23), projection=0)
         _quant('swiglu_quant', MX_SWIGLU_TASK, width, [7], [8, 20, 21, 22])
         _gmm('down', 'NN', (capacity, h, width), [8, 9], 11, (20, 24), projection=1)

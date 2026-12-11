@@ -20,6 +20,15 @@ def _load_mxfp8_native() -> None:
         raise RuntimeError('MXFP8 MegaMoE adapter ABI mismatch; rebuild the local multicore component.')
 
 
+@lru_cache(maxsize=1)
+def require_mxfp8_row_quant_input() -> None:
+    """Bind the two-output forward task to a native provider that accepts it."""
+    _load_mxfp8_native()
+    capability = getattr(torch.ops.hyper_multicore, "mega_moe_mxfp8_row_quant_input", None)
+    if capability is None or not capability():
+        raise RuntimeError("The loaded MXFP8 provider lacks row-only input quantization")
+
+
 def _byte_aliases(buffers: Sequence[torch.Tensor]) -> list[torch.Tensor]:
     aliases = []
     for tensor in buffers:

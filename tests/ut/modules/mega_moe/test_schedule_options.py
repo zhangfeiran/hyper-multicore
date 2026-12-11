@@ -155,6 +155,28 @@ def test_explain_is_read_only_and_profile_uses_same_queues():
     assert ordinary['queues'] != explain_schedule(alternative.config)['queues']
 
 
+@pytest.mark.parametrize("home_experts", [None, 5])
+def test_mxfp8_row_only_input_preserves_the_rest_of_forward(home_experts):
+    """Keep both SwiGLU axes and forward dependencies, including guest weight readiness."""
+    spec = MegaMoeSpec(512, 512, 128, 24, 8, 1.25, 8192, 4, None, 0, 32,
+                       architecture=3510, transport_engine="udma", precision="mxfp8",
+                       dispatch_split=512, combine_split=512)
+    original = build_mxfp8_runtime(spec, forward=True, home_experts=home_experts)
+    row_only = build_mxfp8_runtime(spec, forward=True, home_experts=home_experts, row_only_input=True)
+    assert row_only.buffer_count == original.buffer_count
+    assert row_only.quant_descriptors == original.quant_descriptors
+    assert row_only.gmm_descriptors == original.gmm_descriptors
+    assert row_only.config.task_num == original.config.task_num
+    for index in range(original.config.task_num):
+        before, after = original.config.all_tasks[index], row_only.config.all_tasks[index]
+        if before.task_type == TaskType.TASK_MX_QUANT:
+            assert before.num_outputs == 4 and after.num_outputs == 2
+            assert [after.outputs[i].input_position for i in range(2)] == [16, 17]
+            assert after.dependent_event == before.dependent_event and after.trigger_event == before.trigger_event
+        else:
+            assert bytes(after) == bytes(before)
+
+
 @pytest.mark.parametrize('precision,mode', [('bf16', 'push'), ('bf16', 'pull'),
                                            ('mxfp8', 'push'), ('mxfp8', 'pull')])
 def test_builder_order_preserves_task_owners_events_and_transport(precision, mode):

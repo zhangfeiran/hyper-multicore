@@ -77,6 +77,11 @@
                 "path": "hyper_multicore/ops/patches/mx_quant_logical_workers.patch",
                 "sha256": "01389388e3b5d58cfee47f1325c70e93c1a9c5d58dcc5ee7019784b67d2f80a6",
                 "purpose": "bind task-local vector worker indices for dynamic MX quantization and SwiGLU GroupQuant"
+              },
+              {
+                "path": "hyper_multicore/ops/patches/mx_quant_tail_axis_logical_worker.patch",
+                "sha256": "bc16fdc3d3b3d97daefb168fc6c7324d912d57c72f67a9df2400c36c3f52f0f5",
+                "purpose": "bind the row-only MXFP8 quantization kernel to an expert-local worker"
               }
             ],
             "upgrade_policy": "compare row and column data and scales against the CANN operators before upgrading",

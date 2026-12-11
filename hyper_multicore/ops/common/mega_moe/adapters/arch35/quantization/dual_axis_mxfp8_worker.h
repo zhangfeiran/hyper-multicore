@@ -13,6 +13,7 @@
 #include "dynamic_mx_quant_with_dual_axis/arch35/dynamic_mx_quant_with_dual_axis_base.h"
 #include "swiglu_group_quant_with_dual_axis/arch35/swiglu_group_quant_mx_kernel.h"
 #include "swiglu_backward_group_quant_with_dual_axis/arch35/swiglu_backward_group_quant_with_dual_axis_regbase.h"
+#include "mxfp8_quant_x_row.h"
 
 
 namespace MulticoreMx {
@@ -136,6 +137,14 @@ __aicore__ inline void ExecuteMxQuant(const MxQuantDescriptor& r, GM_ADDR source
   groups.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
   const int64_t start = r.expert_index == 0 ? 0 : groups.GetValue(r.expert_index - 1);
   const int64_t count = groups.GetValue(r.expert_index) - start;
+  if (column == nullptr) {
+    if (column_scale != nullptr || r.task_type != MX_QUANT_TASK || count < 0 || start < 0) AscendC::Trap();
+    if (count > 0) {
+      QuantizeMxInputRows(source + start * r.columns * sizeof(bfloat16_t), row + start * r.columns,
+                          row_scale + start * (r.columns / 32), count, r.columns, r.worker_index, r.worker_count);
+    }
+    return;
+  }
   ExecuteMxQuantRange(r, source, gradient, row, row_scale, column, column_scale, start, 0, count);
 }
 
@@ -153,11 +162,16 @@ __aicore__ inline void ExecuteMxQuantTask(const MulticoreRuntime::TaskDesc& task
     AscendC::Trap();
     return;
   }
+  const bool row_only = task.num_outputs == 2 && record.task_type == MX_QUANT_TASK;
+  if (!row_only && task.num_outputs != 4) {
+    AscendC::Trap();
+    return;
+  }
   ExecuteMxQuant(record, input_list[task.inputs[0].input_position],
     backward ? input_list[task.inputs[1].input_position] : nullptr,
     input_list[task.inputs[group_slot].input_position], input_list[task.outputs[0].input_position],
-    input_list[task.outputs[1].input_position], input_list[task.outputs[2].input_position],
-    input_list[task.outputs[3].input_position]);
+    input_list[task.outputs[1].input_position], row_only ? nullptr : input_list[task.outputs[2].input_position],
+    row_only ? nullptr : input_list[task.outputs[3].input_position]);
 }
 }  // namespace MulticoreMx
 #endif
