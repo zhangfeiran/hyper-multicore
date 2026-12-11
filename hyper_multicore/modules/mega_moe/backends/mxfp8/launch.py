@@ -47,6 +47,15 @@ def require_mxfp8_packet_row_offsets() -> None:
         raise RuntimeError("The loaded MXFP8 provider lacks packed Dispatch row offsets")
 
 
+@lru_cache(maxsize=1)
+def require_mxfp8_packet_empty_credits() -> None:
+    """Verify that packed Dispatch can aggregate empty tail credits."""
+    _load_mxfp8_native()
+    capability = getattr(torch.ops.hyper_multicore, "mega_moe_mxfp8_packet_empty_credits", None)
+    if capability is None or not capability():
+        raise RuntimeError("The loaded MXFP8 provider lacks packed Dispatch credit folding")
+
+
 def _byte_aliases(buffers: Sequence[torch.Tensor]) -> list[torch.Tensor]:
     aliases = []
     for tensor in buffers:

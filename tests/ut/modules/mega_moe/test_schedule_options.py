@@ -203,25 +203,25 @@ def test_mxfp8_packed_input_changes_only_dispatch_and_input_quant_type():
     assert changed == {"decode", "dispatch"}
 
 
-def test_mxfp8_packet_row_offsets_mark_only_packed_dispatch():
-    """Keep the row-unit flag off Combine and non-packet forwards."""
+@pytest.mark.parametrize("option, bit", [("packet_row_offsets", 5), ("packet_fold_empty", 6)])
+def test_mxfp8_packet_options_mark_only_packed_dispatch(option, bit):
+    """Keep packed Dispatch options off Combine and non-packet forwards."""
     spec = MegaMoeSpec(512, 512, 128, 24, 8, 1.25, 8192, 4, None, 0, 32,
                        architecture=3510, transport_engine="udma", precision="mxfp8",
                        dispatch_split=512, combine_split=512)
     reference = build_mxfp8_runtime(spec, forward=True, row_only_input=True, packed_input=True)
-    selected = build_mxfp8_runtime(spec, forward=True, row_only_input=True, packed_input=True,
-                                   packet_row_offsets=True)
+    selected = build_mxfp8_runtime(spec, forward=True, row_only_input=True, packed_input=True, **{option: True})
     changed = 0
     for index in range(reference.config.task_num):
         before, after = reference.config.all_tasks[index], selected.config.all_tasks[index]
         if before.task_type == TaskType.TASK_SHMEM_PUT_MEM_SIGNAL and before.inputs[1].input_position == 2:
-            assert before.extra_value_1 ^ after.extra_value_1 == 1 << 5
+            assert before.extra_value_1 ^ after.extra_value_1 == 1 << bit
             after.extra_value_1 = before.extra_value_1
             changed += 1
         assert bytes(before) == bytes(after)
     assert changed == selected.graph.get_op("dispatch").task_num
-    with pytest.raises(ValueError, match="Row offsets require packed"):
-        build_mxfp8_runtime(spec, forward=True, packet_row_offsets=True)
+    with pytest.raises(ValueError, match="packed MXFP8 Dispatch"):
+        build_mxfp8_runtime(spec, forward=True, **{option: True})
 
 
 @pytest.mark.parametrize('precision,mode', [('bf16', 'push'), ('bf16', 'pull'),

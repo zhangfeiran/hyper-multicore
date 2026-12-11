@@ -35,7 +35,8 @@ __aicore__ inline void TransferProbability(const MulticoreRuntime::TaskDesc &tas
 /** Translate expert routing descriptors; transport mechanisms remain in SHMEM. */
 template <typename T, bool OffsetsInRows = false>
 __aicore__ inline void ExecuteTransfer(const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs,
-                                      GM_ADDR metadata, GM_ADDR events, int64_t row_width = 0) {
+                                      GM_ADDR metadata, GM_ADDR events, int64_t row_width = 0,
+                                      bool fold_empty_push = false) {
   using MulticoreRuntime::GetShmemTransferEngine;
   using MulticoreRuntime::TaskType;
   auto topology = reinterpret_cast<__gm__ int64_t *>(metadata);
@@ -78,9 +79,20 @@ __aicore__ inline void ExecuteTransfer(const MulticoreRuntime::TaskDesc &task, G
     // supplies complete semantics even when token and scalar engines differ.
     TransferProbability(task, inputs, first, count, source, destination, hidden, peer, engine, pull);
   }
-  // Empty Push fragments still satisfy the original multi-source ADD contract.
+  // Tile zero can add the credits of all empty fragments on the same peer and event.
   // Pull completion is published locally by the runtime after this function returns.
-  if (!pull) plane::signal(reinterpret_cast<__gm__ int32_t *>(events) + task.trigger_event,
-                           1, plane::SignalOp::Add, peer);
+  if (!pull) {
+    uint32_t credits = 1;
+    if (fold_empty_push) {
+      credits = tile < valid_tiles;
+      if (tile == 0 && valid_tiles < static_cast<uint64_t>(fragments)) {
+        credits += static_cast<uint32_t>(fragments - valid_tiles);
+      }
+    }
+    if (credits != 0) {
+      plane::signal(reinterpret_cast<__gm__ int32_t *>(events) + task.trigger_event,
+                    credits, plane::SignalOp::Add, peer);
+    }
+  }
 }
 }  // namespace MulticoreMoE

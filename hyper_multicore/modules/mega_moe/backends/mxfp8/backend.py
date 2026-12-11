@@ -64,7 +64,7 @@ class Resources(_MegaMoeExecutionResources):
             raise ValueError("MXFP8 experts require arch35")
 
     def plan_for_capacity(self, capacity, device, *, tokens=None, route_experts=None, row_only_input=False,
-                          packed_input=False, packet_row_offsets=False):
+                          packed_input=False, packet_row_offsets=False, packet_fold_empty=False):
         """Cache pointer-free plans by graph width and committed capacities."""
         coverage = self.spec.local_num_tokens if tokens is None else tokens
         if coverage > self._token_capacity:
@@ -75,13 +75,14 @@ class Resources(_MegaMoeExecutionResources):
                 raise ValueError(f"Pull receive capacity must be in [1, {limit}]")
             capacity = limit
         priority = route_experts is None and self.spec.prioritize_routed_backward
-        key = (coverage, capacity, route_experts, priority, row_only_input, packed_input, packet_row_offsets)
+        key = (coverage, capacity, route_experts, priority, row_only_input, packed_input,
+               packet_row_offsets, packet_fold_empty)
         if key not in self._plans:
             spec = replace(self._route_spec(route_experts), local_num_tokens=coverage, receive_capacity=capacity)
             home_experts = self.spec.local_experts if route_experts is not None else None
             forward = build_mxfp8_runtime(spec, forward=True, home_experts=home_experts,
                                           row_only_input=row_only_input, packed_input=packed_input,
-                                          packet_row_offsets=packet_row_offsets)
+                                          packet_row_offsets=packet_row_offsets, packet_fold_empty=packet_fold_empty)
             backward = build_mxfp8_runtime(spec, forward=False, home_experts=home_experts,
                                           gradient_helpers=home_experts is not None)
             self._plans[key] = _MXFP8Plan(spec, _device_runtime(forward, device, spec),
