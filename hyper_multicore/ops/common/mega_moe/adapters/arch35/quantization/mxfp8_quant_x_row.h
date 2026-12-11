@@ -3,6 +3,7 @@
 #pragma once
 
 #include "kernel_operator.h"
+#include "dynamic_mx_quant/inc/kernel_utils.h"
 #include "dynamic_mx_quant/arch35/dynamic_mx_quant_tail_axis_fp8.h"
 
 namespace MulticoreMx {
