@@ -241,8 +241,12 @@ class MXPlacementResources:
         )
         workspace.wait_for_reuse(stream=stream)
         gathered, work = route._start_dynamic_gather(payload, spec)
-        if work is not None:
-            work.wait()
+        try:
+            # The source packet depends on hidden rows; physical permutation also waits for the peer counts.
+            permutation_input = hidden if invalid else route._bounded_permutation_input(hidden, mask)
+        finally:
+            if work is not None:
+                work.wait()
         active_spec = parent._route_spec(spec.ep_size * planner.width)
         if invalid:
             # Preserve collective participation and reject the same wire on every device.
@@ -266,7 +270,7 @@ class MXPlacementResources:
         if self.pool is None:
             self._allocate_banks(hidden, spec.local_num_tokens, cap)
         parent.prepare_auto_workspace(spec.local_num_tokens, cap, hidden)
-        routed, mapping = route._permute_topk_input(route._bounded_permutation_input(hidden, mask), placement.virtual_ids)
+        routed, mapping = route._permute_topk_input(permutation_input, placement.virtual_ids)
         self.statistics["invocations"] += 1
         self.statistics["placements"] += 1
         return route.PreparedTopKRoute(
