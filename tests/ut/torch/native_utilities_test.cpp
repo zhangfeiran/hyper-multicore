@@ -42,6 +42,18 @@ extern "C" void HmcLaunchMxRouteSummary_arch3510(unsigned, void*, const int32_t*
   throw std::logic_error("unexpected standalone summary for route_offsets");
 }
 
+extern "C" void HmcLaunchBoundedReplicaPlan_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
+                                            uint8_t*, uint8_t*, uint8_t*,
+                                            int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) {
+  throw std::logic_error("unexpected bounded replica plan for route_offsets");
+}
+
+extern "C" void HmcLaunchBoundedReplicaPlan_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
+                                            uint8_t*, uint8_t*, uint8_t*,
+                                            int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) {
+  throw std::logic_error("unexpected bounded replica plan for route_offsets");
+}
+
 extern "C" void HmcLaunchZeroCold_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, int64_t, int64_t, int64_t) {
   launch_test::selected_arch = 2201;
   throw std::logic_error("unexpected cold-gradient launch");
