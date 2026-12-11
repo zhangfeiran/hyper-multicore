@@ -71,6 +71,7 @@ class MegaMoeSpec:
     compact_pull: bool = False
     prioritize_routed_backward: bool = False
     max_receive_rows: int | None = None
+    device_replica_planner: bool = False
 
     @property
     def dynamic_tokens(self) -> bool:
@@ -254,6 +255,7 @@ def bind_mega_moe_spec(
         combine_split=specification.get("combine_split", _COMMUNICATION_SPLIT),
         max_local_num_tokens=specification.get("max_local_num_tokens"),
         max_receive_rows=max_receive_rows,
+        device_replica_planner=specification.get("device_replica_planner", False),
         auto_tokens=specification.get("auto_tokens", False),
         batch_experts=specification.get("batch_experts", False),
         nominal_schedule=specification.get("nominal_schedule", False),

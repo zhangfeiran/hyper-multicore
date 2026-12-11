@@ -37,7 +37,7 @@ class _LoweredPlacement:
     receive_capacity: int
     local_receive_capacity: int
     published_slots: int
-    copies_by_rank: tuple[tuple[int, ...], ...]
+    copies_by_rank: tuple[tuple[int, ...], ...] | None
     owner_rows: tuple[int, ...] | None
     route_metadata: RouteMetadata | None
 

@@ -1,0 +1,27 @@
+// Copyright 2026 Huawei Technologies Co., Ltd. All rights reserved.
+// Licensed under the Apache License, Version 2.0.
+#pragma once
+
+#include <cstdint>
+
+namespace MulticoreMx {
+constexpr uint32_t kMxReplicaHelpers = 4;
+constexpr uint32_t kMxHostWeightWords = 5;
+constexpr uint32_t kMxDeviceWeightWords = 7;
+constexpr uint32_t kMxDeviceGradientRecord = 10;
+constexpr uint32_t kMxForwardWeightPort = 31;
+constexpr uint32_t kMxBackwardWeightPort = 37;
+constexpr uint32_t kMxBackwardReturnPort = 40;
+
+struct MxWeightReady {
+  uint64_t epoch, ready[2], home, slots;
+};
+
+struct MxDeviceWeightReady {
+  MxWeightReady base;
+  uint64_t copies, credit;
+};
+
+static_assert(sizeof(MxWeightReady) == kMxHostWeightWords * sizeof(uint64_t));
+static_assert(sizeof(MxDeviceWeightReady) == kMxDeviceWeightWords * sizeof(uint64_t));
+}  // namespace MulticoreMx

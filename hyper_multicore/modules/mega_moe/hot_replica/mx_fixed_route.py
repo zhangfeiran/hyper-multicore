@@ -62,3 +62,70 @@ class MXFixedReplicaRoute:
         guest = self.guest_slots.index_select(0, logical)
         virtual_ids = torch.where(occurrence < keep_local, home, guest).to(torch.int32)
         return torch.cat((gathered[:, :3], virtual_counts), dim=1), virtual_ids
+
+
+class MXDeviceReplicaRoute:
+    """Choose and render lossless, one-slot capacity relief within each MTE node."""
+
+    def __init__(self, spec, rank_nodes, device, *, mte_edges=()):
+        self.home = spec.local_experts
+        self.width = self.home + 1
+        self.peers = spec.ep_size
+        self.num_experts = spec.num_experts
+        self.cap = spec.max_receive_rows
+        self.mte_edges = _upload_route_tensor(torch.tensor(mte_edges, dtype=torch.bool), device) if mte_edges else None
+        nodes = dict.fromkeys(rank_nodes)
+        self.node_ranks = tuple(
+            _upload_route_tensor(torch.tensor([rank for rank, label in enumerate(rank_nodes) if label == node],
+                                              dtype=torch.int64), device)
+            for node in nodes
+        )
+        home_slots = [expert // self.home * self.width + expert % self.home for expert in range(spec.num_experts)]
+        guest_slots = [rank * self.width + self.home for rank in range(self.peers)]
+        unused = list(range(spec.num_experts, spec.num_experts + self.peers))
+        packed = _upload_route_tensor(torch.tensor(home_slots + guest_slots + unused, dtype=torch.int64), device)
+        self.home_slots, self.guest_slots, self.unused = packed.split((spec.num_experts, self.peers, self.peers))
+
+    def prepare(self, gathered, flat_ids, inverse, rank):
+        """Pair overflows with spare capacity and render exact source-rank suffixes."""
+        counts = gathered[:, 3:]
+        experts = counts.sum(dim=0, dtype=torch.int32).view(self.peers, self.home)
+        loads = experts.sum(dim=1, dtype=torch.int32)
+        hottest_rows, hottest_slots = experts.max(dim=1)
+        copies = counts.new_full((self.peers,), -1)
+        budgets = counts.new_zeros(self.peers)
+        for group in self.node_ranks:
+            node_loads = loads.index_select(0, group)
+            # The rank order breaks ties identically on every participant.
+            donors = group.index_select(0, node_loads.argsort(descending=True, stable=True))
+            guests = group.index_select(0, node_loads.argsort(stable=True))
+            overflow = (loads.index_select(0, donors) - self.cap).clamp_min(0)
+            spare = (self.cap - loads.index_select(0, guests)).clamp_min(0)
+            quota = torch.minimum(torch.minimum(overflow, spare), hottest_rows.index_select(0, donors))
+            if self.mte_edges is not None:
+                quota = quota.masked_fill(~self.mte_edges[donors, guests], 0)
+            selected = (donors * self.home + hottest_slots.index_select(0, donors)).to(torch.int32)
+            copies.index_copy_(0, guests, torch.where(quota > 0, selected, -1))
+            budgets.index_copy_(0, guests, quota)
+
+        logical_copies = copies.clamp_min(0).to(torch.int64)
+        source = counts.index_select(1, logical_copies)
+        keep = experts.flatten().index_select(0, logical_copies) - budgets
+        move = torch.minimum((source.cumsum(dim=0, dtype=torch.int32) - keep).clamp_min(0), source)
+        retained = counts.scatter_add(1, logical_copies.expand(self.peers, -1), -move)
+        layout = counts.new_empty((self.peers, self.peers, self.width))
+        layout[:, :, :self.home].copy_(retained.view(self.peers, self.peers, self.home))
+        layout[:, :, self.home].copy_(move)
+
+        departures = torch.where(copies >= 0, logical_copies, self.unused)
+        targets = torch.cat((self.home_slots, self.guest_slots))
+        targets.index_copy_(0, departures, self.guest_slots)
+        local_counts = counts[rank]
+        logical = flat_ids.to(torch.int64)
+        begins = local_counts.cumsum(dim=0, dtype=torch.int32) - local_counts
+        occurrence = inverse - begins.index_select(0, logical)
+        keep_local = retained[rank].index_select(0, logical)
+        virtual_ids = torch.where(occurrence < keep_local, self.home_slots.index_select(0, logical),
+                                  targets.index_select(0, logical)).to(torch.int32)
+        virtual_wire = torch.cat((gathered[:, :3], layout.view(self.peers, -1)), dim=1)
+        return virtual_wire, virtual_ids, copies.view(self.peers, 1)

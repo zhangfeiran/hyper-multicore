@@ -91,5 +91,5 @@ def test_first_mx_bank_prewarms_ep_group(monkeypatch, rank_nodes):
 
     assert owner.pool is pool
     allocate.assert_called_once_with(hidden, owner, tokens=4096, received=32768,
-                                     mx_guest_slots=owner.config.replica_slots_per_rank)
+                                     mx_guest_slots=owner.config.replica_slots_per_rank, mx_device_edges=False)
     pool.prefetch.prewarm_channels.assert_called_once_with()

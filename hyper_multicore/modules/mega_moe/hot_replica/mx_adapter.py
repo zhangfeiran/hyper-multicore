@@ -11,9 +11,9 @@ import torch
 from .. import route
 from ..heap_manager import _HeapCapacityError
 from .bf16.resources import _get_mega_bank, _release_mega_bank
-from .mx_fixed_route import MXFixedReplicaRoute
+from .mx_fixed_route import MXDeviceReplicaRoute, MXFixedReplicaRoute
 from .mx_gradient import MXGradientPool
-from .mx_prefetch import MXWeightPrefetch
+from .mx_prefetch import MXDeviceWeightPrefetch, MXWeightPrefetch
 from .placement import _LoweredPlacement
 from .planner.aligned import materialize_aligned_moves
 from .planner.plan import ExpertReplicaConfig
@@ -32,7 +32,7 @@ class MXBindings:
     """Bind the invocation's exact quotas to serial weight and FP32 return storage."""
 
     placement: _LoweredPlacement
-    prefetch: MXWeightPrefetch
+    prefetch: MXDeviceWeightPrefetch | MXWeightPrefetch
     gradients: MXGradientPool
 
 
@@ -122,7 +122,8 @@ class MXPlacementResources:
     """Select MXFP8 routes and own their lazy prefetch and FP32 return banks."""
 
     def __init__(self, parent, *, replica_slots_per_rank=None, dedicated_bank=False, cross_node_cost=None,
-                 receive_capacity_percent=None, rank_nodes=(), fixed_replica_experts=None):
+                 receive_capacity_percent=None, rank_nodes=(), fixed_replica_experts=None,
+                 device_replica_planner=False, mte_edges=()):
         self.parent = parent
         self.pool = None
         self.dedicated_bank = dedicated_bank
@@ -137,7 +138,9 @@ class MXPlacementResources:
         self.config = ExpertReplicaConfig(spec.num_experts, spec.ep_size, slots)
         self.nodes = rank_nodes or (0,) * spec.ep_size
         self.fixed_replica_experts = fixed_replica_experts
-        self._fixed_route = None
+        self.device_replica_planner = device_replica_planner
+        self.mte_edges = mte_edges
+        self._bounded_route = None
         self._geometry_cache = OrderedDict()
         self._geometry_cache_bytes = 0
         self._previous_active = False
@@ -173,8 +176,8 @@ class MXPlacementResources:
                     raise
                 mask |= route._INVALID_COUNTS_MASK
         stream = torch.npu.current_stream(hidden.device)
-        if self.fixed_replica_experts is not None:
-            return self._prepare_fixed_route(hidden, ids, flat_ids, supplied_counts, mask, stream)
+        if self.fixed_replica_experts is not None or self.device_replica_planner:
+            return self._prepare_bounded_replicas(hidden, ids, flat_ids, supplied_counts, mask, stream)
         inverse = None
         router_counts = supplied_counts is not None
         if not router_counts and hidden.shape[0] * max(spec.hidden_size, spec.top_k) <= 2**31 - 1:
@@ -215,13 +218,16 @@ class MXPlacementResources:
             permuted, counts, summary, raw, metadata, None, gathered, spec, workspace,
             hidden.device, hidden.shape[0])
 
-    def _prepare_fixed_route(self, hidden, ids, flat_ids, supplied_counts, mask, stream):
-        """Use the same fixed weight and gradient endpoints for each valid route."""
+    def _prepare_bounded_replicas(self, hidden, ids, flat_ids, supplied_counts, mask, stream):
+        """Prepare bounded physical slots and the invocation's weight and gradient edges."""
         parent, spec = self.parent, self.parent.spec
         workspace = parent.workspace
-        if self._fixed_route is None:
-            self._fixed_route = MXFixedReplicaRoute(self.fixed_replica_experts, spec, hidden.device)
-        fixed = self._fixed_route
+        if self._bounded_route is None:
+            if self.fixed_replica_experts is None:
+                self._bounded_route = MXDeviceReplicaRoute(spec, self.nodes, hidden.device, mte_edges=self.mte_edges)
+            else:
+                self._bounded_route = MXFixedReplicaRoute(self.fixed_replica_experts, spec, hidden.device)
+        planner = self._bounded_route
         tokens = hidden.shape[0]
         valid = tokens <= spec.max_local_num_tokens and not (mask & route._INVALID_ROUTE_INPUT_MASK)
         inverse = flat_ids.new_empty(0, dtype=torch.int32)
@@ -236,20 +242,25 @@ class MXPlacementResources:
         gathered, work = route._start_dynamic_gather(payload, spec)
         if work is not None:
             work.wait()
-        active_spec = parent._route_spec(spec.ep_size * fixed.width)
+        active_spec = parent._route_spec(spec.ep_size * planner.width)
         if invalid:
             # Preserve collective participation and reject the same wire on every device.
             flat_ids = flat_ids[:0]
-        virtual_wire, virtual_ids = fixed.prepare(gathered, flat_ids, inverse, spec.rank_id)
+        if self.fixed_replica_experts is None:
+            virtual_wire, virtual_ids, copies = planner.prepare(gathered, flat_ids, inverse, spec.rank_id)
+        else:
+            virtual_wire, virtual_ids = planner.prepare(gathered, flat_ids, inverse, spec.rank_id)
+            copies = planner.copies
         metadata = route._bounded_route_metadata(virtual_wire, active_spec, tokens)
         if invalid:
             stream.synchronize()
             raise RuntimeError("Input exceeds max_source_tokens or has invalid MegaMoe route participation")
         cap = spec.max_receive_rows
         placement = _LoweredPlacement(
-            virtual_ids=virtual_ids.view_as(ids), counts_by_source=virtual_wire[:, 3:], copies=fixed.copies,
+            virtual_ids=virtual_ids.view_as(ids), counts_by_source=virtual_wire[:, 3:], copies=copies,
             borrowed_capacity=1, receive_capacity=cap, local_receive_capacity=cap, published_slots=1,
-            copies_by_rank=fixed.copies_by_rank, owner_rows=None, route_metadata=metadata,
+            copies_by_rank=None if self.device_replica_planner else planner.copies_by_rank,
+            owner_rows=None, route_metadata=metadata,
         )
         if self.pool is None:
             self._allocate_banks(hidden, spec.local_num_tokens, cap)
@@ -258,7 +269,7 @@ class MXPlacementResources:
         self.statistics["invocations"] += 1
         self.statistics["placements"] += 1
         return route.PreparedTopKRoute(
-            routed, mapping, counts, metadata.combine_size.reshape(spec.ep_size, fixed.width), metadata,
+            routed, mapping, counts, metadata.combine_size.reshape(spec.ep_size, planner.width), metadata,
             maximum_received_slots=cap, weight_binding=MXBindings(placement, self.pool.prefetch, self.pool),
         )
 
@@ -354,9 +365,11 @@ class MXPlacementResources:
             if self.pool is not None:
                 return
             self.pool = _get_mega_bank(hidden, self, tokens=tokens, received=received,
-                                       mx_guest_slots=self.config.replica_slots_per_rank)
+                                       mx_guest_slots=self.config.replica_slots_per_rank,
+                                       mx_device_edges=self.device_replica_planner)
             try:
-                self.pool.prefetch.prewarm_channels()
+                if not self.device_replica_planner:
+                    self.pool.prefetch.prewarm_channels()
             except Exception:
                 _release_mega_bank(self)
                 raise

@@ -26,7 +26,7 @@ from hyper_multicore._loader import load_torch_npu, query_npu_arch, validate_nat
 from hyper_multicore._native_manifest import A5_BF16_KERNEL_PIPELINE_VERSION
 from . import transport as moe_transport
 from .heap_manager import _get_heap_manager, _workspace_layout
-from .hot_replica.bf16.native import load_replica_capabilities
+from .hot_replica.bf16.native import a5_mte_edges, load_replica_capabilities
 from .hot_replica.bf16.resources import PlacementResources
 from .hot_replica.mx_adapter import MXPlacementResources
 from .hot_replica.planner.receive import load_replica_planner
@@ -144,8 +144,10 @@ class _MegaMoeExecutionResources:
         # Agree on optional stages before any HotReplica-only collective.
         placement = specification.get("hot_replica", False)
         mx_placement = placement and self.spec.precision == "mxfp8"
+        device_replica_planner = specification.get("device_replica_planner", False)
         fused_support = False
         rank_nodes = ()
+        mte_edges = ()
         if placement:
             fused_support, rank_nodes = require_capability(
                 tensor, specification["ep_group"],
@@ -182,6 +184,10 @@ class _MegaMoeExecutionResources:
                         raise ValueError("MXFP8 HotReplica requires mte_udma and 8, 16 or 32 UDMA QPs")
                 if transport == "udma":
                     moe_transport.require_queue_backend()
+                if device_replica_planner:
+                    edges_op = getattr(torch.ops.hyper_multicore, "mega_moe_mxfp8_device_edges", None)
+                    if edges_op is None or not edges_op():
+                        raise RuntimeError("The loaded A5 MXFP8 artifact lacks device replica edge support")
                 self.plan = self._initial_plan(tensor)
                 self.workspace = MegaMoeWorkspace(
                     shared=shared, event_experts=_workspace_event_experts(specification) if placement else None,
@@ -195,6 +201,15 @@ class _MegaMoeExecutionResources:
             _collective.collective_call(
                 construct, stage="MegaMoe resource construction", group=self.heap_manager.root_group,
             )
+            if device_replica_planner:
+                mte_edges = a5_mte_edges(tensor, self.heap_manager)
+                fixed = specification.get("fixed_replica_experts")
+                home = self.spec.local_experts
+                for guest, expert in enumerate(fixed or ()):
+                    owner = expert // home
+                    if expert >= 0 and (rank_nodes[owner] != rank_nodes[guest] or
+                                        (mte_edges and not mte_edges[owner][guest])):
+                        raise ValueError("Fixed device replica edges require bidirectional same-node MTE")
         except Exception:
             self.heap_manager.rollback_reservations(added_specifications, self.workspace)
             if attached and not self.heap_manager.workspaces:
@@ -210,6 +225,8 @@ class _MegaMoeExecutionResources:
                 cross_node_cost=specification.get("cross_node_cost"),
                 receive_capacity_percent=specification.get("receive_capacity_percent"), rank_nodes=rank_nodes,
                 fixed_replica_experts=specification.get("fixed_replica_experts"),
+                device_replica_planner=device_replica_planner,
+                mte_edges=mte_edges,
             )
         elif placement:
             self.placement = PlacementResources(
@@ -257,6 +274,7 @@ class _MegaMoeExecutionResources:
             self.spec.initial_capacity_factor, self.spec.capacity_growth_factor,
             self.spec.dispatch_split, self.spec.combine_split, self.spec.max_local_num_tokens,
             self.spec.max_receive_rows, self.spec.auto_tokens,
+            self.spec.device_replica_planner,
         )
 
     def prepare_auto_workspace(self, tokens: int, received: int, tensor: torch.Tensor) -> None:
@@ -283,6 +301,7 @@ class _MegaMoeExecutionResources:
         if self.spec.ep_size == 1:
             return
         fields = ("local_num_tokens", "max_local_num_tokens", "max_receive_rows", "fixed_replica_experts",
+                  "device_replica_planner",
                   "hidden_size", "intermediate_size",
                   "num_experts", "top_k", "initial_capacity_factor", "capacity_growth_factor", "dispatch_mode",
                   "dispatch_split", "combine_split", "activation_parameters",

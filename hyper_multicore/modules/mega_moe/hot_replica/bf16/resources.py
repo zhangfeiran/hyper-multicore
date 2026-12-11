@@ -175,6 +175,7 @@ _SHARED_BANKS = weakref.WeakKeyDictionary()
 
 def _get_mega_bank(
     hidden, owner, *, tokens, received, preferred_receive=None, pipeline=False, mx_guest_slots=None,
+    mx_device_edges=False,
 ):
     """Register a HotReplica allocation in the existing MegaMoE heap transaction."""
     parent = owner.parent
@@ -188,13 +189,14 @@ def _get_mega_bank(
     key = (spec.local_experts, spec.hidden_size, spec.intermediate_size, hidden.dtype, owner_id, extent,
            cube_cores)
     if mx_guest_slots is not None:
-        key += (spec.ep_group, spec.expert_weight_layout, spec.transport_engine, mx_guest_slots)
+        key += (spec.ep_group, spec.expert_weight_layout, spec.transport_engine, mx_guest_slots, mx_device_edges)
     with manager.access():
         banks = _SHARED_BANKS.setdefault(manager, weakref.WeakValueDictionary())
         pool = banks.get(key)
         if pool is None or pool.closed:
             pool_type = SharedExpertPool if mx_guest_slots is None else MXGradientPool
-            pool_options = {} if mx_guest_slots is None else {"guest_slots": mx_guest_slots}
+            pool_options = ({} if mx_guest_slots is None else
+                            {"guest_slots": mx_guest_slots, "device_edges": mx_device_edges})
             pool = pool_type(
                 hidden, spec.ep_group, spec.local_experts, spec.intermediate_size,
                 spec.num_cube_cores, spec.expert_weight_layout, root=manager, access=manager.access, **pool_options,
@@ -212,6 +214,8 @@ def _get_mega_bank(
                 pool.bank_experts = extent
                 signature += (pool.bank_experts,)
             if mx_guest_slots is not None:
+                if mx_device_edges:
+                    signature += ("device_edges",)
                 signature += (mx_guest_slots,)
             layout = _WorkspaceLayout(pool.allocation_bytes, signature, spec.local_experts)
             added = manager.reserve(

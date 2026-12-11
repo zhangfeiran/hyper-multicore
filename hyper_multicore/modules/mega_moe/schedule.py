@@ -188,8 +188,9 @@ def configure_expert_queues(
     if mx_gradient_helpers:
         if forward or spec.precision != 'mxfp8' or spec.transport_engine != 'udma':
             raise ValueError("MX gradient helpers require the backward UDMA graph")
-    if mx_gradient_helpers or bf16_replica_helpers:
-        _reserve_replica_workers(math, mx_gradient_helpers=mx_gradient_helpers)
+    mx_helpers = mx_gradient_helpers or (forward and spec.precision == 'mxfp8' and spec.device_replica_planner)
+    if mx_helpers or bf16_replica_helpers:
+        _reserve_replica_workers(math, mx_gradient_helpers=mx_helpers)
     communication = [tid for tid in cfg.vector_task_indices[:cfg.task_index_num[1]]
                      if cfg.all_tasks[tid].task_type in (*TRANSPORT_TASKS, TaskType.TASK_TERMINATE)]
     for expert, tid in enumerate(dx_join_tasks):

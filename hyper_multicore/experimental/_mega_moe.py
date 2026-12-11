@@ -83,6 +83,9 @@ class MegaMoeTuningOptions:
             to borrow per EP rank (or -1 for an unused slot). Each owner may donate
             one expert and may not also borrow. The device chooses the number of
             rows sent over these fixed edges.
+        device_replica_planner: Use bounded A5 MXFP8 device placement and its
+            device-driven weight and FP32 gradient transfers. Each rank can borrow
+            one expert over a same-node MTE edge.
     """
 
     dispatch_mode: Literal["push", "pull"] = "push"
@@ -96,3 +99,4 @@ class MegaMoeTuningOptions:
     max_source_tokens: int | None = None
     max_receive_rows: int | None = None
     fixed_replica_experts: tuple[int, ...] | None = None
+    device_replica_planner: bool = False

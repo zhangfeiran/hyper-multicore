@@ -5,6 +5,7 @@
 #include "kernel_operator.h"
 #include "common/mega_moe/contracts/mx_gmm_descriptor.h"
 #include "common/mega_moe/contracts/mx_launch_descriptor.h"
+#include "common/mega_moe/contracts/mx_replica_edges.h"
 #include "mxfp8_resource_policy.h"
 #include "common/mega_moe/gmm_logical_workers.h"
 #include "blaze/gemm/block/block_mmad_qgmm_mx.h"
@@ -127,28 +128,33 @@ __aicore__ inline void WaitMxProjectionWeight(const Task& task, const MxGmmDescr
                                               const __gm__ MxLaunchDescriptor* launch) {
   if (task.extra_value_1 == 0 || r.m == 0 || r.k == 0) return;
   const uint32_t port = task.extra_value_1 - 1;
-  if ((port != 31 && port != 37) || port >= launch->buffer_count ||
-      launch->buffer_bytes[port] != 5 * sizeof(uint64_t) || r.layout == static_cast<uint32_t>(MxLayout::TN)) {
+  if ((port != kMxForwardWeightPort && port != kMxBackwardWeightPort) || port >= launch->buffer_count ||
+      r.layout == static_cast<uint32_t>(MxLayout::TN)) {
     AscendC::Trap();
   }
-  auto info = reinterpret_cast<__gm__ uint64_t*>(inputs[port]);
-  const uint64_t epoch = info[0], home = info[3], slots = info[4];
+  const uint64_t bytes = launch->buffer_bytes[port];
+  if (bytes != sizeof(MxWeightReady) && bytes != sizeof(MxDeviceWeightReady)) AscendC::Trap();
+  const auto info = reinterpret_cast<const __gm__ MxWeightReady *>(inputs[port]);
+  const uint64_t epoch = info->epoch, home = info->home, slots = info->slots;
   const uint64_t expert = r.group_list_offset / sizeof(int64_t);
   const uint32_t first = port - 4, weight = task.inputs[1].input_position;
   if (home == 0 || home + slots != launch->experts / launch->ep || expert < home ||
       expert - home >= slots || (weight != first && weight != first + 2) || epoch == 0 || epoch > INT32_MAX) {
     AscendC::Trap();
   }
-  const uint64_t base = info[1 + (weight - first) / 2];
+  const uint64_t base = info->ready[(weight - first) / 2];
   if (base == 0 || base % 64) AscendC::Trap();
-  const uint64_t address = base + (expert - home) * 64;
-  auto value = reinterpret_cast<__gm__ volatile int32_t*>(address);
-  AscendC::GlobalTensor<int32_t> flag;
-  flag.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(address), 1);
-  do {
-    AscendC::DataCacheCleanAndInvalid<int32_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
-                                      AscendC::DcciDst::CACHELINE_OUT>(flag);
-  } while (*value < static_cast<int32_t>(epoch));
+  const uint32_t parts = bytes == sizeof(MxDeviceWeightReady) ? kMxReplicaHelpers : 1;
+  for (uint32_t part = 0; part < parts; ++part) {
+    const uint64_t address = base + ((expert - home) * parts + part) * 64;
+    auto value = reinterpret_cast<__gm__ volatile int32_t*>(address);
+    AscendC::GlobalTensor<int32_t> flag;
+    flag.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(address), 1);
+    do {
+      AscendC::DataCacheCleanAndInvalid<int32_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
+                                        AscendC::DcciDst::CACHELINE_OUT>(flag);
+    } while (*value < static_cast<int32_t>(epoch));
+  }
 }
 
 template <class Task>

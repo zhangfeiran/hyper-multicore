@@ -212,11 +212,13 @@ class MegaMoeExperts(MulticoreModule):
         if planner is not None and not isinstance(planner, BasePlanner):
             raise TypeError("expert_placement must be a BasePlanner or None")
         fixed_replicas = tuning.fixed_replica_experts
-        if fixed_replicas is not None:
+        if not isinstance(tuning.device_replica_planner, bool):
+            raise TypeError("device_replica_planner must be a boolean")
+        if fixed_replicas is not None or tuning.device_replica_planner:
             if planner is not None:
-                raise ValueError("fixed_replica_experts supplies its own placement policy")
+                raise ValueError("Bounded device replicas supply their own placement policy")
             if tuning.max_receive_rows is None or tuning.max_source_tokens is None:
-                raise ValueError("Fixed replicas require both device route bounds")
+                raise ValueError("Device replicas require both device route bounds")
             planner = HotReplicaPlanner(replica_slots_per_rank=1)
         if tuning.replica_bank not in ("shared", "dedicated"):
             raise ValueError("replica_bank must be shared or dedicated")
@@ -229,8 +231,8 @@ class MegaMoeExperts(MulticoreModule):
                 if type(limit) is not int or not 0 < limit <= 2**31 - _COMMUNICATION_SPLIT:
                     raise ValueError(f"{name} must be a positive INT32 bound when using bounded device routing")
             if (precision != "mxfp8" or tuning.dispatch_mode != "push"
-                    or (planner is not None and fixed_replicas is None)):
-                raise ValueError("Bounded device routing requires MXFP8 Push with home or fixed replica experts")
+                    or (planner is not None and fixed_replicas is None and not tuning.device_replica_planner)):
+                raise ValueError("Bounded device routing requires MXFP8 Push with home or device replica experts")
         placement_options = _placement_options(
             planner, tuning.replica_bank, precision, ep_size, num_experts,
             tuning.dispatch_mode, numerics.partial_weight_grad_dtype,
@@ -240,6 +242,7 @@ class MegaMoeExperts(MulticoreModule):
             "max_local_num_tokens": tuning.max_source_tokens,
             "max_receive_rows": tuning.max_receive_rows,
             "fixed_replica_experts": fixed_replicas,
+            "device_replica_planner": tuning.device_replica_planner,
             "hidden_size": hidden_size,
             "intermediate_size": intermediate_size,
             "num_experts": num_experts,
