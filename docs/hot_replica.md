@@ -87,6 +87,25 @@ output = checkpoint(wrap_checkpoint(block, parameter_version), x, use_reentrant=
 
 `parameter_version` 返回原属参数逻辑版本（相同版本表示参数未更新，不可简单用 FSDP 临时地址代替）。原前向与重算须保持有序 Top-K IDs、执行流、诊断模式及 `tokens_per_expert` 传参方式一致。非重入重算无法在 EP 组确认原布局时报错；重入模式未命中时可重新规划。权重/激活复用需满足各自版本与预算条件。
 
+## ascend910_93 的实验开关
+
+以下开关默认关闭。请在创建模型前为整个 EP 组设置相同的环境变量，每次先单独验证一项。回到普通路径时取消相应设置并重建执行资源。Python 包、Host 库与算子包应来自同一次构建。
+
+### Host 制表
+
+在上面的 Push 示例中设置 `HMC_A3_PACKED_PLANNER=1`，内置 `HotReplicaPlanner` 可直接用交换后的计数矩阵选择前缀，生成逐源配额、排列映射和两种单位的偏移表。优先使用源 rank 的本地行，再分配同节点行和跨节点余量。此开关沿用原有代价和选点顺序，无需新增设备回读。
+
+- 适用于 BF16 Push 的自动选择，要求关闭 `batch_experts`，`ep_size × num_experts ≤ 16384`，每个源按 Top-K 展开后的行数不超过 262144。硬接收上限、自定义策略、超出制表范围或 Host 库缺少相应入口时保留原有规划流程。
+- `HMC_A3_PUSH_GEOMETRY_HISTORY=1` 为共享执行资源保留最近的 Push 布局，最多 16 项，按缓存计量上限 8 MiB 淘汰。匹配完整计数、价格、设备、流、推理模式、接收上限和索引方式。每次调用仍按当次有序 ID 构造映射。只在计数确实重复的负载上评估命中率和显存。
+
+### 索引发送与激活重算
+
+- `HMC_A3_INDEXED_PUSH=1` 在单机 BF16 MTE Push 上用源行号直接取数。需要动态 token、FC2 后加权、关闭 `batch_experts`、`tokens_per_expert=None` 和匹配的 v2 算子。每个源有 1 到 16384 个 token，专家数不超过 512，Top-K 不超过 8，隐藏维度不超过 8192 且为 16 的倍数。空源、超范围源或指定计数均走普通发送路径。内部 `a3_indexed.note_source_ready(ids)` 可在生产流记录最终 ID 就绪事件，修改 ID 会使该标记失效。
+- `HMC_A3_FUSED_RECOMPUTE=1` 为符合条件的 BF16 SwiGLU Push 准备重算与反向共用的工作区。非重入场景可在上述示例中使用 `ReplayCheckpoint(parameter_version, defer_forward_copies=True, defer_expert_recompute=True)`。保留原前向的物理路由，推迟专家重算到反向，需要 FC2 后加权和匹配的 v5 算子。核对实际融合启动次数与回传精度。
+- 在融合路径中，`HMC_A3_RECOMPUTE_GRADIENT_ROWS` 可取 `0`（默认两遍）、`1` 或 `3`（单遍批量行数）。三行超出片上缓冲区时使用一行。`HMC_A3_W13_REMOTE_FIRST=1` 只调整活跃 FP32 分带的远端 W13 任务顺序。`HMC_A3_RECOMPUTE_EARLY_DA=1` 用于非批量调度且每 rank 至多 32 个本地专家时的就绪信号实验，`HMC_A3_RECOMPUTE_RELAX_AIV_BARRIER=1` 仅在该信号生效时参与调度。
+
+内部 `shadow_push_quotas` 仅用于单机 EP16、E96/E128、Top-K 8 的 BF16 MTE 逐源对账。设备输出不会替换训练的 Host 计划。评估时分别报告设备搜索与制表、Host 准备时间和完整前反向耗时。
+
 ## 诊断、验证与旧接口迁移
 
 - 原属路径按普通 MegaMoE 采集 [Profiler](diagnostics.md#采集任务时间线) 与 [Tensor Dump](diagnostics.md#采集张量快照)；活跃副本支持 Profiler、暂不支持前向 Tensor Dump（已提交前向的 backward-only dump 会跳过并记录日志）。内部统计见 [HotReplica 设计](design/hot_replica_design.md#诊断与验证)。
