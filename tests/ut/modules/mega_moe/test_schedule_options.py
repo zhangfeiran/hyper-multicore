@@ -198,3 +198,22 @@ def test_builder_order_preserves_task_owners_events_and_transport(precision, mod
             changed |= first['tasks'] != second['tasks']
         assert serialize_runtime_config(right)
     assert changed
+
+
+@pytest.mark.parametrize("cubes,experts", [(20, 192), (24, 192), (24, 256)])
+def test_device_replica_vector_queues_follow_the_host_schedule(cubes, experts):
+    """The device can restore non-owner lanes by changing only begin and stride."""
+    spec = MegaMoeSpec(4096, 5120, 1792, experts, 8, 1.25, 40960, 16, None, 0, cubes, auto_tokens=True)
+    images = [
+        _build_runtime_artifacts(spec, torch.float32, replica_pipeline=True, reserve_merge_workers=reserve)[3]
+        for reserve in (False, True)
+    ]
+    expected, reserved = images
+    assert expected.queue_layout == reserved.queue_layout == 2
+    end = reserved.task_index_num[1]
+    for i, queue in enumerate(reserved.worker_queues[cubes:]):
+        assert queue.stride == cubes and queue.end == end
+        assert queue.begin == (min(i // 2, end) if i % 2 else end)
+        queue.begin = min(i, end)
+        queue.stride = 2 * cubes
+    assert serialize_runtime_config(reserved) == serialize_runtime_config(expected)

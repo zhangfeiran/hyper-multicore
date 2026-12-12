@@ -96,7 +96,8 @@ FIFO 队列直接选择队首，只有 task 级依赖等待；启用就绪扫描
 
 当一次调用实际启用融合副本时，前反向 trace 带有 `replica_mode`、`replica_ep_rank`、
 `replica_home_slots`、`replica_physical_slots` 和 `replica_guest_experts`。最后一个字段按本 rank
-的 guest 槽顺序记录逗号分隔的逻辑专家 ID，`-1` 表示空槽。用 `owner_id % replica_physical_slots`
+的 guest 槽顺序记录逗号分隔的逻辑专家 ID，`-1` 表示空槽。有界设备规划使用 `device` 标记，
+避免采集时为获取标签读回设备元数据。已有落位表时，用 `owner_id % replica_physical_slots`
 得到 rank 内物理槽，减去 `replica_home_slots` 后可索引 guest 表。跨 rank 的 token Dispatch
 使用目的端的落位表。
 

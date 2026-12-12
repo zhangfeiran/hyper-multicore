@@ -237,13 +237,18 @@ class KernelWorkerBase {
     }
   };
 
+  // A distributed operator can resolve the vector assignment from its
+  // invocation data without rewriting the shared schedule in GM.
+  __aicore__ inline WorkerQueue VectorQueue() const {
+    return getWorkerQueue(runtimeConfigPtr, core_num + worker_id_);
+  }
+
   __aicore__ inline void ProcessWorkerQueue(DeviceDiagnosticMode mode, CycleTraceRecorder &recorder) {
 #ifdef HMC_RUNTIME_CUBE
-    const uint32_t index = this->worker_id_;
+    const WorkerQueue view = getWorkerQueue(runtimeConfigPtr, worker_id_);
 #else
-    const uint32_t index = this->core_num + this->worker_id_;
+    const WorkerQueue view = static_cast<const Derived *>(this)->VectorQueue();
 #endif
-    const WorkerQueue view = getWorkerQueue(this->runtimeConfigPtr, index);
     ReadyExecution execution{*this, mode, recorder, view};
     RunWorkerQueue(execution, view.begin, view.end, view.stride, view.ready_depth);
   }

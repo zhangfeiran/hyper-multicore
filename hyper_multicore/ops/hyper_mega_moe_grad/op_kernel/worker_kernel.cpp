@@ -73,6 +73,22 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
   static constexpr int64_t GMM_MATMUL_K_FIELDS_BYTES =
     offsetof(TCubeTiling, singleCoreK) + sizeof(int32_t) - offsetof(TCubeTiling, Ka);
 
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201 && !defined(__DAV_C220_CUBE__) && !defined(__DAV_CUBE__)
+  __aicore__ inline WorkerQueue VectorQueue() const {
+    WorkerQueue view = KernelWorkerBase::VectorQueue();
+    // Only the compact replica schedule reserves even AIVs. A device plan
+    // knows whether this rank owns reductions by the time workers enter.
+    if (gradient_bands_[0] == nullptr || view.stride != core_num ||
+        gradient_bands_[0]->owned || gradient_bands_[1]->owned) return view;
+    const uint32_t lane = worker_id_ / VECTOR_WORKER_STRIDE;
+    const uint32_t expected = (worker_id_ % VECTOR_WORKER_STRIDE && lane < view.end) ? lane : view.end;
+    if (view.begin != expected || view.end != static_cast<uint32_t>(vector_task_num)) AscendC::Trap();
+    view.begin = worker_id_ < view.end ? worker_id_ : view.end;
+    view.stride = vector_num;
+    return view;
+  }
+#endif
+
   __aicore__ inline void RunBackward(bool input_already_dispatched = false, CycleTraceRecorder *trace = nullptr,
                                     const __gm__ MulticoreMoE::A3RecomputeCall *recompute = nullptr) {
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
