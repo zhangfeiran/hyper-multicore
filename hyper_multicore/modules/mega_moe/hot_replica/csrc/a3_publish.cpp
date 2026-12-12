@@ -63,6 +63,20 @@ __aicore__ inline void CopyStripe(LocalTensor<int> local, __gm__ int *src, __gm_
   PipeBarrier<PIPE_ALL>();
 }
 
+// Shards and worker stripes both end on a 32-byte DMA boundary.
+__aicore__ inline void CopyPair(LocalTensor<int> local, __gm__ uint64_t *bases, __gm__ int *first,
+                               __gm__ int *second, __gm__ int *edge, int area, int lane, int lanes,
+                               int part, int parts) {
+  for (int m = 0; m < 2; ++m) {
+    const int words = m ? area / 2 : area;
+    const int lo = (words / 8 * part / parts) * 8;
+    const int hi = (words / 8 * (part + 1) / parts) * 8;
+    auto src = (m ? second : first) + edge[2] * words;
+    auto dest = (__gm__ int *)bases[3 * edge[0] + 1 + m] + edge[1] * words;
+    CopyStripe(local, src + lo, dest + lo, hi - lo, lane, lanes);
+  }
+}
+
 // Credits are posted for every guest before any wait. Each rank is either
 // a sender, a receiver or idle, since the search never crosses its target.
 // Use the entire lane budget even when the owner has only one live edge.
@@ -85,29 +99,68 @@ __global__ __aicore__ void PublishReplicaStripes(__gm__ int *role, __gm__ uint64
     const int peer = edge[0], slot = edge[1], owner = edge[2];
     const int lanes = (blocks - 1 - (i % blocks)) / n + 1;
     WaitFor(flags + (peer * home + slot) * kLine, epoch);
-    for (int m = 0; m < 2; ++m) {
-      const int words = m ? area / 2 : area;
-      auto src = (m ? second : first) + owner * words;
-      auto dest = (__gm__ int *)bases[3 * peer + 1 + m] + slot * words;
-      CopyStripe(storage.Get<int>(), src, dest, words, b / n, lanes);
+    int part = 0, parts = 1;
+    if (role[kSplitExperts] & (1 << owner)) {
+      // Both band orderings preserve increasing peer order per expert.
+      parts = 0;
+      for (int j = 0; j < n; ++j) {
+        if (role[kRoleHeader + 4 * j + 2] == owner) {
+          part += j < i;
+          ++parts;
+        }
+      }
     }
+    CopyPair(storage.Get<int>(), bases, first, second, edge, area, b / n, lanes, part, parts);
   }
 }
 
-__global__ __aicore__ void CommitReplicaWeights(__gm__ int *role, __gm__ uint64_t *bases, int epoch) {
+// A sender commits only after every guest has posted its lease credit.
+// Thus the receiver's existing ready wait also covers all sibling leases.
+// Guest exchanges run on the same stream before any bank consumer.
+__global__ __aicore__ void CommitReplicaWeights(__gm__ int *role, __gm__ uint64_t *bases, int rank, int epoch, int area) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-  const int b = GetBlockIdx(), home = role[2];
-  if (b >= role[0]) return;
+  const int b = GetBlockIdx(), blocks = GetBlockNum(), home = role[2];
+  const int n = role[kExchangeCount];
+  if (b >= role[0] && !n) return;
   TPipe pipe;
   TBuf<TPosition::VECCALC> storage;
-  pipe.InitBuffer(storage, kLine * sizeof(int));
-  for (int i = b; i < role[0]; i += GetBlockNum()) {
+  pipe.InitBuffer(storage, (n ? 2 * kChunk : kLine) * sizeof(int));
+  if (n) {
+    auto first = (__gm__ int *)bases[3 * rank + 1];
+    auto second = (__gm__ int *)bases[3 * rank + 2];
+    for (int i = b % n; i < n; i += blocks) {
+      auto edge = role + kExchangeStart + 4 * i;
+      const int lanes = (blocks - 1 - (i % blocks)) / n + 1;
+      CopyPair(storage.Get<int>(), bases, first, second, edge, area, b / n, lanes,
+               edge[3] % kRanks, edge[3] / kRanks);
+    }
+    return;
+  }
+  for (int i = b; i < role[0]; i += blocks) {
     auto edge = role + kRoleHeader + 4 * i;
     auto ready = (__gm__ int *)bases[3 * edge[0]] + (3 * kRanks * home + edge[1]) * kLine;
-    // W13 readiness closes the lease handoff after both projection copies.
     Signal(storage.Get<int>(), ready + home * kLine, epoch);
     Signal(storage.Get<int>(), ready, epoch);
   }
+}
+
+// A monotone replica move is always remote. The self rows in the credit,
+// W13 ACK and W2 ACK planes provide 3 * home >= 16 disjoint signal lines.
+// Each peer has one writer. No later lease may consume a partial projection.
+__aicore__ inline int ExchangeOffset(int rank, int peer, int home) {
+  return ((peer / home * kRanks + rank) * home + peer % home) * kLine;
+}
+
+__global__ __aicore__ void FinishReplicaExchange(__gm__ int *role, __gm__ uint64_t *bases, int rank, int epoch) {
+  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+  const int peer = GetBlockIdx(), home = role[2];
+  if (!(role[kExchangePeers] & (1 << peer))) return;
+  TPipe pipe;
+  TBuf<TPosition::VECCALC> storage;
+  pipe.InitBuffer(storage, kLine * sizeof(int));
+  // Exactly one block per peer, always signal before waiting.
+  Signal(storage.Get<int>(), (__gm__ int *)bases[3 * peer] + ExchangeOffset(peer, rank, home), epoch);
+  WaitFor((__gm__ int *)bases[3 * rank] + ExchangeOffset(rank, peer, home), epoch);
 }
 }  // namespace
 
@@ -121,6 +174,9 @@ extern "C" int launch_a3_publish(void *stream, void *role, void *peers, void *fi
   PublishReplicaStripes<<<lanes, nullptr, stream>>>(layout, bases, (int *)first, (int *)second, rank, epoch, area);
   status = aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
   if (status != ACL_SUCCESS) return status;
-  CommitReplicaWeights<<<16, nullptr, stream>>>(layout, bases, epoch);
+  CommitReplicaWeights<<<lanes, nullptr, stream>>>(layout, bases, rank, epoch, area);
+  status = aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
+  if (status != ACL_SUCCESS) return status;
+  FinishReplicaExchange<<<A3Plan::kRanks, nullptr, stream>>>(layout, bases, rank, epoch);
   return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
 }

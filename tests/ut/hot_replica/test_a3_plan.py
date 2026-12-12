@@ -30,6 +30,11 @@ extern "C" void quotas(const int *wire, int *rows, int experts, int cores, int s
   }
 }
 
+extern "C" void publish(const int *rows, int *role, int rank, int home) {
+  Roles(rows, role, rank, home, home, false);
+  Publication(rows, role, rank);
+}
+
 extern "C" void render(const int *wire, const int *rows, int rank, int home, int slots,
                        bool bf16, int *role, int *order) {
   Roles(rows, role, rank, home, slots, bf16);
@@ -66,6 +71,9 @@ class TestA3Plan(unittest.TestCase):
             cls.render = library.render
             cls.render.restype = None
             vector = np.ctypeslib.ndpointer(dtype=np.int32, ndim=1, flags="C_CONTIGUOUS")
+            cls.publish = library.publish
+            cls.publish.restype = None
+            cls.publish.argtypes = [matrix, vector, ctypes.c_int, ctypes.c_int]
             cls.render.argtypes = [matrix, matrix, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                    ctypes.c_bool, vector, vector]
 
@@ -155,6 +163,44 @@ class TestA3Plan(unittest.TestCase):
                             words = [v for j, t in enumerate(edges) for v in (*t, int(last[t[2]] == j))]
                             expected = [len(owned), active, home, slots, empty, 0, 0, 0, *words, *mapping, *recv]
                             np.testing.assert_array_equal(role[:len(expected)], expected)
+
+    def test_publication_exchanges_only_repeated_experts_on_busy_senders(self):
+        """The band map stays intact, every slice goes to every other receiver exactly once."""
+        for home in (6, 8):
+            for copies in (1, 4, 5, 10, 14):
+                rows = np.zeros((16, 280), np.int32)
+                guests = rows[:, 8 + home:8 + 2 * home]
+                guests.fill(-1)
+                for peer in range(2, 2 + copies):
+                    guests[peer, :home] = np.arange(home)
+                    if peer % 2:
+                        guests[peer, -1] = home
+                rows[:, 2] = (guests >= 0).sum()
+                owners = np.bincount(guests[guests >= 0] // home, minlength=16)
+                for rank in range(16):
+                    with self.subTest(home=home, copies=copies, rank=rank):
+                        role = np.empty(536, np.int32)
+                        self.publish(rows, role, rank, home)
+                        self.assertEqual(role[0], owners[rank])
+                        expected = []
+                        mask = split = 0
+                        if owners[rank] >= 5:
+                            for i in range(home):
+                                if (guests == rank * home + i).sum() > 1:
+                                    split |= 1 << i
+                        for slot, e in enumerate(guests[rank]):
+                            if e < 0 or owners[e // home] < 5:
+                                continue
+                            matches = list(zip(*np.where(guests == e)))
+                            index = matches.index((rank, slot))
+                            for peer, other in matches:
+                                if peer != rank:
+                                    expected.append([peer, other, slot, 16 * len(matches) + index])
+                                    mask |= 1 << peer
+                        np.testing.assert_array_equal(role[5:8], [len(expected), mask, split])
+                        if expected:
+                            np.testing.assert_array_equal(role[24:].reshape(-1, 4)[:len(expected)], expected)
+                            np.testing.assert_array_equal(role[8 + home:8 + 2 * home], guests[rank] // home)
 
     def test_full_guest_keeps_equal_peak_prefixes(self):
         """Several donors share a peak. Only the last move reduces it."""

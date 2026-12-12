@@ -110,6 +110,7 @@ output = checkpoint(wrap_checkpoint(block, parameter_version), x, use_reentrant=
 
 - 适用于单机 EP16、96 或 128 个专家、Top-K 8 的内置 BF16 MTE Push 自动规划，20 或 24 个 Cube 核。启用自动 token、融合梯度分带和常规排列，关闭 `batch_experts`、FC2 前概率加权、Indexed Push 和 Tensor Dump。源端上界最多 16384。矩阵大小须满足 32 字节对齐，行数和元素偏移须满足现有 INT32 范围。自定义策略、硬接收上限及不匹配的静态几何仍走原路径。
 - 每次调用在设备上用 `shadow_push_quotas` 相同的十个候选生成逐源配额，并按配置的借槽上限预留物理宽度。即使无借槽也绑定该宽度，仍使用自适应 SHMEM。按活跃边分配 AIV 发布权重。原属卡在本次租约中复用空闲的客卡梯度区，FP32 保持对端与槽顺序，BF16 按原属专家稳定分组。保留每次调用的角色和映射，在 bank 重建后重新解析对端地址。
+- 当同一 rank 向外发送至少 5 份专家权重时，重复发送的专家按接收 rank 顺序切成 32 字节对齐的片段。每个接收方从原属 rank 取得自己的片段，再向持有同一专家的其他接收方补齐。两组投影完成交换后才允许读取权重。其他权重仍由原属 rank 直接发布。
 - 无权重快照预算的非重入重算在设备核验有序 ID、显式计数、流和参数版本。延迟重算还校验保存的输出和概率。重入或带快照预算时保留 Host 投票。传入的 `tokens_per_expert` 仍须准确匹配最终 Top-K。
 - 环境变量只在创建资源前读取。在同一进程对照请核对实际 `device_routes`、`device_publications` 和 `device_gradient_tables` 增量。设备制表耗时和整层、整步耗时分开统计。
 

@@ -69,6 +69,7 @@ __global__ __aicore__ void RenderReplicaRoute(GM_ADDR raw, GM_ADDR plan, GM_ADDR
       Trap();
       return;
     }
+    Publication(layout, tile, rank);
     Sync<HardEvent::S_MTE3>();
     DataCopy(result, local[kWork], kRoleWords);
     Sync<HardEvent::MTE3_S>();
