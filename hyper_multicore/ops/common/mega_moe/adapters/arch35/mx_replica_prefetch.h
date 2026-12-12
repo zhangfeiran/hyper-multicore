@@ -11,8 +11,8 @@ namespace MulticoreMx {
 __aicore__ inline void PrefetchMxReplicaWeights(GM_ADDR *inputs, const __gm__ MxLaunchDescriptor *launch,
                                                uint32_t worker) {
   if (worker % 2 != 0 || worker / 2 >= kMxReplicaHelpers) return;
-  const bool backward = launch->buffer_count == kMxBackwardReturnPort + 1;
-  if (!backward && launch->buffer_count != kMxForwardWeightPort + 1) return;
+  const bool backward = HasMxReplicaTail(launch->buffer_count, kMxBackwardReturnPort);
+  if (!backward && !HasMxReplicaTail(launch->buffer_count, kMxForwardWeightPort)) return;
   const uint32_t port = backward ? kMxBackwardWeightPort : kMxForwardWeightPort;
   if (launch->buffer_bytes[port] != sizeof(MxDeviceWeightReady)) return;
   auto launch_weights = reinterpret_cast<const __gm__ MxDeviceWeightReady *>(inputs[port]);

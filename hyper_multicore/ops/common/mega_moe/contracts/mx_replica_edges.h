@@ -13,6 +13,15 @@ constexpr uint32_t kMxForwardWeightPort = 31;
 constexpr uint32_t kMxBackwardWeightPort = 37;
 constexpr uint32_t kMxBackwardReturnPort = 40;
 
+// Weighted expert graphs append the probability workspace and origin after
+// the replica records. Ordinary B0 and local expert graphs have neither record.
+#ifdef __NPU_ARCH__
+__aicore__
+#endif
+inline bool HasMxReplicaTail(uint32_t count, uint32_t last_port) {
+  return count == last_port + 1 || count == last_port + 3;
+}
+
 struct MxWeightReady {
   uint64_t epoch, ready[2], home, slots;
 };

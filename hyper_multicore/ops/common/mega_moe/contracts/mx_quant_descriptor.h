@@ -18,8 +18,10 @@ struct MxQuantDescriptor {
   uint32_t columns, expert_index, worker_index, worker_count;
   uint32_t block_rows, block_columns, task_type, size;
   float clamp_limit;
-  uint32_t reserved;
-  uint64_t padding[2];
+  // V3 binds a probability buffer and a BF16 origin after the normal graph
+  // ports. A zero stride denotes local rows with a separate dP output port.
+  uint32_t probability_port;
+  uint64_t probability_stride, reserved;
 };
 static_assert(sizeof(MxQuantDescriptor) == 64, "MX quant descriptor size mismatch");
 static_assert(offsetof(MxQuantDescriptor, columns) == 8, "MX quant column offset mismatch");
@@ -45,7 +47,11 @@ inline bool IsMxQuantTaskShapeValid(const MxQuantDescriptor& r) {
 __aicore__
 #endif
 inline bool IsMxQuantDescriptorValid(const MxQuantDescriptor& r) {
-  return r.magic == MX_QUANT_MAGIC && r.version == 2 && r.size == sizeof(r) && r.input_bytes == 2
+  const bool plain = r.version == 2 && r.probability_port == 0 && r.probability_stride == 0;
+  const bool weighted = r.version == 3 && r.probability_port > 0 && r.probability_port < 63 &&
+                        r.probability_stride <= UINT32_MAX && r.task_type != MX_QUANT_TASK;
+  return r.magic == MX_QUANT_MAGIC && (plain || weighted) && r.reserved == 0
+    && r.size == sizeof(r) && r.input_bytes == 2
     && r.columns > 0 && r.worker_index < r.worker_count && r.block_rows == 64
     && r.clamp_limit >= 0.0f && r.clamp_limit <= FLT_MAX && IsMxQuantTaskShapeValid(r);
 }

@@ -38,7 +38,8 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
 #if !defined(__DAV_CUBE__)
     constexpr uint32_t return_position = MulticoreMx::kMxBackwardReturnPort;
     auto launch = reinterpret_cast<__gm__ MulticoreMx::MxLaunchDescriptor *>(input_list[TILING_IDX]);
-    if (launch->buffer_count != return_position + 1 || worker_id_ % 2 != 0 || worker_id_ >= 8) return;
+    if (!MulticoreMx::HasMxReplicaTail(launch->buffer_count, return_position) ||
+        worker_id_ % 2 != 0 || worker_id_ >= 8) return;
     const uint64_t words = launch->buffer_bytes[return_position] / sizeof(uint64_t);
     const auto table = reinterpret_cast<__gm__ const uint64_t *>(input_list[return_position]);
     if (words < 35 || (table[0] != 2 && table[0] != 3) ||
@@ -70,7 +71,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
       case 143:
       case 145:
       case 146:
-        MulticoreMx::ExecuteMxQuantTask(task, input_list); break;
+        MulticoreMx::ExecuteMxQuantTask(task, input_list, launch); break;
       case 105:
       case 141:
         if (task.inputs[1].data_type == 1) {
