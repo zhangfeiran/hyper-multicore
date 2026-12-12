@@ -17,22 +17,48 @@ struct ExactRouteValidation {
 // The owner blocks validate the gathered header and all rows before expert
 // execution on the same stream. No host size estimate can authorize an overflow.
 struct BoundedRouteValidation {
+    static constexpr int32_t prefer_whole = 1 << 12;
     static constexpr int32_t optional_edge = 1 << 13;
     static constexpr int32_t balanced_share = 1 << 14;
     static constexpr int32_t second_edge = 1 << 15;
+    static constexpr int32_t policy_shift = 20;
+    static constexpr int32_t policy_mask = 1023 << policy_shift;
+    static constexpr int32_t multi_owner = 1 << 30;
+    static constexpr int32_t mapped_peers = 1 << policy_shift;
+    static constexpr int32_t second_guest = 2 << policy_shift;
+    static constexpr int32_t soft_target = 4 << policy_shift;
+    static constexpr int32_t limit_training = 8 << policy_shift;
+    static constexpr int32_t one_expert = 16 << policy_shift;
+    static constexpr int32_t forward_only = 32 << policy_shift;
+    static constexpr int32_t logical_source = 64 << policy_shift;
+    static constexpr int32_t slot_window = 128 << policy_shift;
 
     int32_t max_source_tokens;
     int32_t max_receive_rows;
     int32_t top_k;
 
-    __aicore__ inline int32_t Source(AscendC::LocalTensor<int32_t> wire, int64_t base) const {
-        constexpr int32_t participation_mask = 0x1f | (1 << 8) | balanced_share | optional_edge | second_edge;
+    __aicore__ inline int32_t Source(AscendC::LocalTensor<int32_t> wire, int64_t base, bool logical = false) const {
+        constexpr int32_t participation_mask = 0x1f | (1 << 8) | balanced_share | optional_edge |
+                                                second_edge | policy_mask | multi_owner | prefer_whole;
         const int32_t flags = wire.GetValue(base + 2);
+        const bool multi = flags & multi_owner;
+        const bool ordered = multi && (flags & logical_source);
+        const int32_t argument = (flags & policy_mask) & ~(ordered ? logical_source : 0);
+        const int32_t cuts = mapped_peers | second_guest;
+        const int32_t elastic = cuts | soft_target;
+        const bool valid_multi = (flags & prefer_whole) ? argument == mapped_peers :
+            (argument == cuts || argument == elastic || argument == (elastic | limit_training) ||
+             argument == (elastic | one_expert) || argument == (elastic | one_expert | forward_only) ||
+             argument == (elastic | one_expert | slot_window));
         const int32_t tokens = wire.GetValue(base + 1);
         if (wire.GetValue(base) != 0 || tokens < 0 || tokens > max_source_tokens ||
             (flags & ~participation_mask) != 0 || flags != wire.GetValue(2) ||
+            ordered != logical || (ordered && !(argument & second_guest)) ||
             ((flags & optional_edge) && !(flags & balanced_share)) ||
-            ((flags & second_edge) && !(flags & optional_edge))) {
+            ((flags & second_edge) && !(flags & optional_edge)) ||
+            ((flags & prefer_whole) && !multi) ||
+            (argument && !(multi && valid_multi)) ||
+            (multi && !(flags & second_edge))) {
             AscendC::Trap();
         }
         return tokens;

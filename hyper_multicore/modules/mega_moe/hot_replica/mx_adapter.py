@@ -11,7 +11,7 @@ import torch
 from .. import route
 from ..heap_manager import _HeapCapacityError
 from .bf16.resources import _get_mega_bank, _release_mega_bank
-from .mx_fixed_route import MXDeviceReplicaRoute, MXFixedReplicaRoute, replica_share_mask
+from .mx_fixed_route import MXDeviceReplicaRoute, MXFixedReplicaRoute, logical_source, replica_share_mask
 from .mx_gradient import MXGradientPool
 from .mx_prefetch import MXDeviceWeightPrefetch, MXWeightPrefetch
 from .placement import _LoweredPlacement
@@ -233,19 +233,27 @@ class MXPlacementResources:
             mask |= replica_share_mask()
         tokens = hidden.shape[0]
         valid = tokens <= spec.max_local_num_tokens and not (mask & route._INVALID_ROUTE_INPUT_MASK)
-        inverse = flat_ids.new_empty(0, dtype=torch.int32)
-        if valid:
+        logical = logical_source(mask)
+        permuted = None
+        if valid and logical:
+            if not (mask & route._SOURCE_FP8_PACKET_MASK) and route._can_fuse_count(hidden, spec, supplied_counts):
+                permuted, supplied_counts = route._permute_and_count(hidden, ids, spec)
+        elif valid:
             inverse, computed = _source_indices(hidden, ids, spec)
             if supplied_counts is None:
                 supplied_counts = computed
+        else:
+            inverse = flat_ids.new_empty(0, dtype=torch.int32)
         counts, payload, invalid = route._dynamic_route_payload(
             hidden, flat_ids, spec, supplied_counts, mask, workspace, stream=stream,
         )
         workspace.wait_for_reuse(stream=stream)
         gathered, work = route._start_dynamic_gather(payload, spec)
         try:
-            # The source packet depends on hidden rows; physical permutation also waits for the peer counts.
+            # A logical source needs only local IDs, so its permutation can overlap the gather.
             permutation_input = hidden if invalid else route._bounded_permutation_input(hidden, mask)
+            if logical and not invalid and permuted is None:
+                permuted = route._permute_topk_input(permutation_input, ids)
         finally:
             if work is not None:
                 work.wait()
@@ -253,18 +261,25 @@ class MXPlacementResources:
         if invalid:
             # Preserve collective participation and reject the same wire on every device.
             flat_ids = flat_ids[:0]
-        if self.fixed_replica_experts is None:
-            virtual_wire, virtual_ids, copies = planner.prepare(gathered, flat_ids, inverse, spec.rank_id)
+        if logical:
+            virtual_wire, copies, offsets, sizes = planner.prepare_logical(gathered, spec.rank_id, spec.hidden_size)
+            metadata = route._unpack_route_offsets(offsets, sizes, active_spec, active_spec.receive_capacity)
+            metadata = metadata.with_active_experts(False, tokens, active_spec.local_num_tokens)
+            virtual_ids = None
         else:
-            virtual_wire, virtual_ids = planner.prepare(gathered, flat_ids, inverse, spec.rank_id)
-            copies = planner.copies
-        metadata = route._bounded_route_metadata(virtual_wire, active_spec, tokens)
+            if self.fixed_replica_experts is None:
+                virtual_wire, virtual_ids, copies = planner.prepare(gathered, flat_ids, inverse, spec.rank_id)
+            else:
+                virtual_wire, virtual_ids = planner.prepare(gathered, flat_ids, inverse, spec.rank_id)
+                copies = planner.copies
+            metadata = route._bounded_route_metadata(virtual_wire, active_spec, tokens)
         if invalid:
             stream.synchronize()
             raise RuntimeError("Input exceeds max_source_tokens or has invalid MegaMoe route participation")
         cap = spec.max_receive_rows
         placement = _LoweredPlacement(
-            virtual_ids=virtual_ids.view_as(ids), counts_by_source=virtual_wire[:, 3:], copies=copies,
+            virtual_ids=None if logical else virtual_ids.view_as(ids),
+            counts_by_source=virtual_wire[:, 3:], copies=copies,
             borrowed_capacity=1, receive_capacity=cap, local_receive_capacity=cap, published_slots=1,
             copies_by_rank=None if self.device_replica_planner else planner.copies_by_rank,
             owner_rows=None, route_metadata=metadata,
@@ -272,7 +287,7 @@ class MXPlacementResources:
         if self.pool is None:
             self._allocate_banks(hidden, spec.local_num_tokens, cap)
         parent.prepare_auto_workspace(spec.local_num_tokens, cap, hidden)
-        routed, mapping = route._permute_topk_input(permutation_input, placement.virtual_ids)
+        routed, mapping = permuted if logical else route._permute_topk_input(permutation_input, placement.virtual_ids)
         self.statistics["invocations"] += 1
         self.statistics["placements"] += 1
         return route.PreparedTopKRoute(

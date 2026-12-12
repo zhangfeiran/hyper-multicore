@@ -284,3 +284,283 @@ def test_two_pairs_does_not_limit_required_matching_or_cover_up_an_overflow():
     copies, rejected = _render(impossible, 512, flags=7 << 13, edges=inaccessible)
     assert sum(k >= 0 for k in copies) == 1
     assert rejected.sum((0, 2)).max() == 513
+
+
+@pytest.fixture
+def multi_owner(monkeypatch):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import replica_share_mask
+
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_REPLICA_SHARE", "multi_owner")
+    flags = replica_share_mask()
+    assert flags == (1 << 30) | (7 << 13)
+    return flags
+
+
+@pytest.mark.parametrize("cap", [192, 512])
+def test_joint_tied_owners_keep_complete_groups_on_multiple_nodes(multi_owner, cap):
+    counts = torch.zeros((8, 24), dtype=torch.int32)
+    counts[0, :3] = counts[0, 12:15] = torch.tensor([96, 65, 64])
+    counts[4, :2] = counts[4, 12:14] = torch.tensor([96, 127])
+    copies, wire = _render(counts, cap, flags=multi_owner, nodes=(0,) * 4 + (1,) * 4)
+    assert copies == [-1, 0, 1, -1, -1, 12, 13, -1]
+    assert wire.sum((0, 2)).max() == 192
+    for owner in (0, 4):
+        assert wire[:, owner, :3].sum(0).tolist() == [0, 64, 64]
+        assert wire[[0, 4], owner + 2, -1].tolist() == [1, 127]
+
+
+@pytest.mark.parametrize("spare,expected", [(0, 0), (1, 64)])
+@pytest.mark.parametrize("cap", [192, 512])
+def test_whole_tiebreak_preserves_optimal_peak_across_disjoint_owners(monkeypatch, multi_owner, spare, expected, cap):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import replica_share_mask
+
+    counts = torch.zeros((8, 24), dtype=torch.int32)
+    counts[0, :3] = counts[0, 12:15] = torch.tensor([192, 65, 64])
+    counts[4, 1] = counts[4, 13] = 127
+    counts[1, [6, 9, 18, 21]] = spare
+    nodes = (0,) * 4 + (1,) * 4
+    old, before = _render(counts, cap, flags=multi_owner, nodes=nodes)
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_REPLICA_SHARE", "multi_owner_whole")
+    assert replica_share_mask() == multi_owner | (1 << 12)
+    copies, after = _render(counts, cap, flags=replica_share_mask(), nodes=nodes)
+    assert copies == old == [-1, 0, 1, -1, -1, 12, 13, -1]
+    assert before.sum((0, 2)).max() == after.sum((0, 2)).max() == 192
+    for owner in (0, 4):
+        assert before[:, owner, 1].sum() == 64
+        assert after[:, owner, 1].sum() == expected
+        assert after[[0, 4], owner + 2, -1].tolist() == [65 - expected, 127]
+
+
+def test_optional_budget_cannot_block_mandatory_capacity_repair(multi_owner):
+    counts = torch.zeros((6, 36), dtype=torch.int32)
+    counts[0, :6] = 64
+    copies, wire = _render(counts, 64, flags=multi_owner)
+    assert copies == [-1, 0, 1, 2, 3, 4]
+    assert wire.sum((0, 2)).tolist() == [64] * 6
+
+
+def test_retry_sparse_assignment_after_consuming_constrained_guest(multi_owner):
+    counts = torch.diag(torch.tensor([192, 160, 0, 0]))
+    edges = [[False, False, True, True], [False, False, True, False],
+             [True, True, False, False], [True, False, False, False]]
+    copies, wire = _render(counts, 128, flags=multi_owner, edges=edges)
+    assert copies == [-1, -1, 1, 0]
+    assert wire.sum((0, 2)).max() <= 128
+    edges[0][3] = edges[3][0] = False
+    _, rejected = _render(counts, 128, flags=multi_owner, edges=edges)
+    assert rejected.sum((0, 2)).max() > 128
+
+
+def test_optional_incomplete_tied_prefix_is_discarded(multi_owner):
+    counts = torch.diag(torch.tensor([256, 256, 0, 0]))
+    copies, wire = _render(counts, 256, nodes=(0, 1, 0, 0), flags=multi_owner)
+    assert copies == [-1] * 4
+    assert wire[:, :, 0].tolist() == counts.tolist()
+
+
+def test_mapped_policy_extends_only_verified_edges_and_preserves_local_ties(monkeypatch, multi_owner):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import replica_share_mask
+
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_REPLICA_SHARE", "multi_owner_mapped")
+    mapped = replica_share_mask()
+    assert mapped == multi_owner | (1 << 12) | (1 << 20)
+    nodes = (0, 0, 1, 1)
+    counts = torch.diag(torch.tensor([0, 0, 256, 128]))
+    _, local = _render(counts, 128, flags=multi_owner, nodes=nodes)
+    assert local.sum((0, 2)).max() > 128
+    access = [[i == j for j in range(4)] for i in range(4)]
+    _, isolated = _render(counts, 128, flags=mapped, nodes=nodes, edges=access)
+    assert isolated.sum((0, 2)).max() > 128
+    access[1][2] = access[2][1] = True
+    copies, valid = _render(counts, 128, flags=mapped, nodes=nodes, edges=access)
+    assert copies == [-1, 2, -1, -1]
+    assert valid.sum((0, 2)).tolist() == [0, 128, 128, 128]
+    counts[3, 3] = 0
+    copies, _ = _render(counts, 128, flags=mapped, nodes=nodes)
+    assert copies == [-1, -1, -1, 2]
+
+
+def test_mapped_retry_rematches_constrained_guest_across_hosts(monkeypatch):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import replica_share_mask
+
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_REPLICA_SHARE", "multi_owner_mapped")
+    counts = torch.diag(torch.tensor([192, 160, 0, 0]))
+    access = [[False, False, True, True], [False, False, True, False],
+              [True, True, False, False], [True, False, False, False]]
+    copies, physical = _render(counts, 128, nodes=(0, 0, 1, 1), flags=replica_share_mask(), edges=access)
+    assert copies == [-1, -1, 1, 0]
+    assert physical.sum((0, 2)).max() <= 128
+
+
+@pytest.mark.parametrize("last", [1, 2])
+def test_two_guest_cuts_within_one_source_are_ordered_by_row_not_rank(monkeypatch, last):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import replica_share_mask
+
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_REPLICA_SHARE", "multi_owner_split")
+    nodes = tuple(0 if i in (0, last) else 1 for i in range(4))
+    counts = torch.zeros((4, 4), dtype=torch.int32)
+    counts[:, 0] = torch.tensor([0, 115, 146, 116])
+    counts[3, 3] = 128
+    flags = replica_share_mask()
+    copies, layout = _render(counts, 128, nodes=nodes, flags=flags)
+    assert copies == [-1, 0, 0, -1]
+    assert layout[:, 0, 0].tolist() == [0, 115, 13, 0]
+    assert layout[:, 3 - last, 1].tolist() == [0, 0, 128, 0]
+    assert layout[:, last, 1].tolist() == [0, 0, 5, 116]
+    spec = SimpleNamespace(local_experts=1, ep_size=4, num_experts=4, max_receive_rows=128)
+    plan = MXDeviceReplicaRoute(spec, nodes, "cpu")
+    header = torch.stack((torch.zeros(4, dtype=torch.int32), counts.sum(1).int(), torch.full((4,), flags)), dim=1)
+    inverse = torch.arange(145, -1, -1, dtype=torch.int32)
+    _, slots, _ = plan.prepare(torch.cat((header, counts), 1), torch.zeros_like(inverse), inverse, 2)
+    assert slots.tolist() == [2 * last + 1] * 5 + [2 * (3 - last) + 1] * 128 + [0] * 13
+
+
+def test_split_guests_honor_access_and_cannot_create_a_third_cut(monkeypatch):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import replica_share_mask
+
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_REPLICA_SHARE", "multi_owner_split")
+    counts = torch.diag(torch.tensor([384, 0, 0, 0], dtype=torch.int32))
+    flags = replica_share_mask()
+    copies, slots = _render(counts, 128, flags=flags)
+    assert copies == [-1, 0, 0, -1] and slots.sum((0, 2)).tolist() == [128, 128, 128, 0]
+    edges = [[{i, j} == {0, 1} for j in range(4)] for i in range(4)]
+    _, blocked = _render(counts, 128, flags=flags, edges=edges)
+    assert blocked.sum((0, 2)).max() > 128
+    counts[0, 0] += 1
+    _, impossible = _render(counts, 128, flags=flags)
+    assert impossible.sum((0, 2)).max() > 128
+
+
+@pytest.mark.parametrize("policy,grad,edges", [
+    ("multi_owner_elastic", 0, 2), ("multi_owner_elastic", 1, 2),
+    ("multi_owner_phase", 0, 2), ("multi_owner_phase", 1, 1),
+])
+def test_live_target_decouples_storage_from_training_transfers(monkeypatch, policy, grad, edges):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import replica_share_mask
+
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_REPLICA_SHARE", policy)
+    counts = torch.diag(torch.tensor([350, 250, 150, 50], dtype=torch.int32))
+    flags = replica_share_mask() | grad
+    copies, layout = _render(counts, 512, flags=flags)
+    assert sum(e >= 0 for e in copies) == edges
+    assert int(layout.sum((0, 2)).max()) == (250 if edges == 1 else 208)
+    other, large = _render(counts, 2048, flags=flags)
+    assert other == copies and torch.equal(layout, large)
+
+
+@pytest.mark.parametrize("policy", ["multi_owner_elastic", "multi_owner_phase"])
+def test_live_target_undoes_both_cuts_and_never_relaxes_storage(monkeypatch, policy):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import replica_share_mask
+
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_REPLICA_SHARE", policy)
+    counts = torch.zeros((8, 8), dtype=torch.int32)
+    flags = replica_share_mask() | 1
+    empty, slots = _render(counts, 192, flags=flags)
+    assert empty == [-1] * 8 and not slots.any()
+    # A target of 128 allows 384 rows across the owner and both guests.
+    # Retry with the physical bound only after undoing both transfers.
+    counts[:, 0] = 64
+    copies, layout = _render(counts, 192, flags=flags)
+    assert copies == [-1, 0, 0, -1, -1, -1, -1, -1]
+    assert layout.sum((0, 2)).tolist() == [192, 192, 128, 0, 0, 0, 0, 0]
+    _, overflow = _render(counts, 128, flags=flags)
+    assert int(overflow.sum((0, 2)).max()) > 128
+
+
+@pytest.mark.parametrize("grad", [0, 1])
+def test_one_expert_headroom_distinguishes_forward_from_training(monkeypatch, grad):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import replica_share_mask
+
+    # Four home experts per rank, 2x mean storage. One expert of headroom
+    # gives a target of 21 groups, below the usual 26-group elastic bound.
+    counts = torch.zeros((4, 16), dtype=torch.int32)
+    counts[0] = torch.tensor([2, 3, 2, 1, 6, 3, 2, 3, 4, 0, 1, 3, 23, 6, 1, 7]) * 64
+    for policy in ("multi_owner_fill", "multi_owner_forward"):
+        monkeypatch.setenv("HYPER_MULTICORE_A5_MX_REPLICA_SHARE", policy)
+        _, layout = _render(counts, 2112, flags=replica_share_mask() | grad)
+        relax = grad and policy == "multi_owner_forward"
+        expected = [1408, 896, 960, 1024] if relax else [1344, 896, 1024, 1024]
+        assert layout.sum((0, 2)).tolist() == expected
+
+
+def test_tight_placement_retries_at_elastic_bound_before_physical_capacity(monkeypatch):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import replica_share_mask
+
+    counts = torch.zeros((4, 16), dtype=torch.int32)
+    counts[0] = torch.tensor([19, 12, 19, 23, 1, 2, 7, 2, 19, 12, 12, 19, 1, 1, 0, 2]) * 64
+    for policy in ("multi_owner_fill", "multi_owner_forward", "multi_owner_elastic"):
+        monkeypatch.setenv("HYPER_MULTICORE_A5_MX_REPLICA_SHARE", policy)
+        _, layout = _render(counts, 8192, flags=replica_share_mask())
+        assert layout.sum((0, 2)).tolist() == [3200, 1984, 2752, 1728]
+
+
+@pytest.mark.parametrize("grad", [0, 1])
+def test_guest_window_keeps_two_ordered_cuts_and_a_short_final_slot(monkeypatch, grad):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import replica_share_mask
+
+    counts = torch.zeros((4, 16), dtype=torch.int32)
+    counts[0] = torch.tensor([4995, 64, 64, 128, 64, 64, 0, 0, 64, 64, 64, 0, 1024, 256, 576, 256])
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_REPLICA_SHARE", "multi_owner_window")
+    cp, layout = _render(counts, 4096, flags=replica_share_mask() | grad)
+    assert cp == [-1, 0, 0, 3]
+    assert layout.sum(0)[:, -1].tolist() == [0, 1411, 1472, 128]
+    assert layout.sum((0, 2)).max() <= 2432
+
+
+def test_guest_window_retries_at_same_rank_limit(monkeypatch):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import replica_share_mask
+
+    counts = torch.zeros((4, 16), dtype=torch.int32)
+    counts[0] = torch.tensor([3139, 64, 64, 128, 64, 64, 0, 0, 64, 64, 64, 0, 640, 1024, 960, 192])
+    # Two small suffixes taken by the first owner leave no guest for the
+    # second. Undo both, then recover the one-cut placement at the same limit.
+    for policy in ("multi_owner_window", "multi_owner_fill"):
+        monkeypatch.setenv("HYPER_MULTICORE_A5_MX_REPLICA_SHARE", policy)
+        cp, layout = _render(counts, 4096, flags=replica_share_mask())
+        assert cp == [-1, 0, 13, -1]
+        assert layout.sum(0)[:, -1].tolist() == [0, 1603, 1024, 0]
+        assert layout.sum((0, 2)).max() <= 2048
+
+
+def test_guest_window_relaxes_for_one_extreme_expert():
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import _multi_owner_plan
+
+    rows = 101 * 64 + 3
+    edges = _multi_owner_plan([rows, 0, 0], (0, 0, 0), (), [rows, 0, 0], 1, 38 * 64,
+                              split=True, mapped=True, slot_target=20 * 64)
+    assert len(edges) == 2
+    first, second = (e[2] for e in edges)
+    assert first % 64 == second % 64 == 0
+    assert max(rows - first, first - second, second) <= 38 * 64
+
+
+@pytest.mark.parametrize("share", ["multi_owner_split", "multi_owner_elastic", "multi_owner_phase",
+                                   "multi_owner_fill", "multi_owner_forward", "multi_owner_window"])
+def test_logical_order_wire_bit_keeps_both_guest_cuts(monkeypatch, share):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import logical_source, replica_share_mask
+
+    key = "HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE"
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_REPLICA_SHARE", share)
+    monkeypatch.delenv(key, raising=False)
+    physical = replica_share_mask()
+    monkeypatch.setenv(key, "1")
+    logical = replica_share_mask()
+    assert logical == physical | (64 << 20)
+    assert not logical_source(physical) and logical_source(logical | 1)
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_REPLICA_SHARE", "two_pairs")
+    assert replica_share_mask() == 7 << 13
+    assert not logical_source(replica_share_mask() | (64 << 20))
+
+
+def test_logical_device_route_keeps_map_private(monkeypatch):
+    from hyper_multicore.torch import ops
+    planner = MXDeviceReplicaRoute.__new__(MXDeviceReplicaRoute)
+    planner.native_inputs = ("nodes", "edges", 253952, 4096, 8)
+    planner.cap = 65536
+
+    def render(*args):
+        assert args == ("payload", "nodes", "edges", 31, 253952, 65536, 4096, 8, 5120)
+        return "wire", "copies", "offsets", "sizes"
+
+    monkeypatch.setattr(ops, "logical_replica_route", render)
+    assert planner.prepare_logical("payload", 31, 5120) == ("wire", "copies", "offsets", "sizes")

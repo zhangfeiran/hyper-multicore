@@ -28,16 +28,56 @@ static void RecordLaunch(int arch) {
 
 extern "C" void HmcLaunchRouteMetadata_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
                                        int32_t, int32_t, int32_t,
-                                       int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool attach_summary) {
-  if (attach_summary) throw std::logic_error("unexpected attached summary for route_offsets");
+                                       int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
+                                       int32_t source, int32_t bound, int32_t top_k) {
+  if (source || bound || top_k) throw std::logic_error("unexpected bounds for route_offsets");
   RecordLaunch(2201);
 }
 
 extern "C" void HmcLaunchRouteMetadata_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
                                        int32_t, int32_t, int32_t,
-                                       int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool attach_summary) {
-  if (attach_summary) throw std::logic_error("unexpected attached summary for route_offsets");
+                                       int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
+                                       int32_t source, int32_t bound, int32_t top_k) {
+  if (source || bound || top_k) throw std::logic_error("unexpected bounds for route_offsets");
   RecordLaunch(3510);
+}
+
+static void CheckStripes(int arch, uint8_t* rows, int32_t ep, int32_t e, int32_t bytes,
+                         int32_t row_stride, int32_t source, int32_t bound, int32_t top_k) {
+  // EP64 x 13 needs over 200 KiB if every block loads the entire table.
+  if (!rows || ep != 64 || e != 832 || row_stride != 848 || bytes != (1024 + 3 * 832 + 4 * 16) * 4 ||
+      source != 4096 || bound != 65536 || top_k != 8) throw std::logic_error("wrong stripe geometry");
+  RecordLaunch(arch);
+}
+
+extern "C" void HmcLaunchParallelRouteMetadata_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t* rows,
+    int32_t ep, int32_t e, int32_t, int32_t, int32_t, int32_t, int32_t bytes, int32_t stride,
+    int32_t, int32_t source, int32_t bound, int32_t top_k) {
+  CheckStripes(2201, rows, ep, e, bytes, stride, source, bound, top_k);
+}
+
+extern "C" void HmcLaunchParallelRouteMetadata_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t* rows,
+    int32_t ep, int32_t e, int32_t, int32_t, int32_t, int32_t, int32_t bytes, int32_t stride,
+    int32_t, int32_t source, int32_t bound, int32_t top_k) {
+  CheckStripes(3510, rows, ep, e, bytes, stride, source, bound, top_k);
+}
+
+static void CheckLogical(int arch, uint8_t* rows, int ep, int e, int bytes, int stride, uint8_t* map) {
+  if (!map || !rows || ep != 64 || e != 448 || stride != 464 ||
+      bytes != (8 + 456 + 2 * 384 + 3 * 448 + 4 * 8) * 4) throw std::logic_error("wrong logical stripes");
+  RecordLaunch(arch);
+}
+
+extern "C" void HmcLaunchLogicalRouteMetadata_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t* rows,
+    int32_t ep, int32_t e, int32_t, int32_t, int32_t, int32_t, int32_t bytes, int32_t stride,
+    int32_t, int32_t, int32_t, int32_t, uint8_t* map) {
+  CheckLogical(2201, rows, ep, e, bytes, stride, map);
+}
+
+extern "C" void HmcLaunchLogicalRouteMetadata_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t* rows,
+    int32_t ep, int32_t e, int32_t, int32_t, int32_t, int32_t, int32_t bytes, int32_t stride,
+    int32_t, int32_t, int32_t, int32_t, uint8_t* map) {
+  CheckLogical(3510, rows, ep, e, bytes, stride, map);
 }
 
 extern "C" void HmcLaunchMxRouteSummary_arch3510(unsigned, void*, const int32_t*, int64_t*, uint32_t, uint32_t, bool) {
@@ -57,6 +97,46 @@ extern "C" void HmcLaunchBoundedReplicaPlan_arch3510(unsigned, void*, uint8_t*, 
                                                   int32_t, int32_t home, int32_t, int32_t,
                                                   int32_t, int32_t, int32_t) {
   if (home != 1) throw std::logic_error("expected one home expert per rank");
+  RecordLaunch(3510);
+}
+
+extern "C" void HmcLaunchParallelReplicaPlan_arch2201(unsigned blocks, void*, uint8_t*, uint8_t*, uint8_t*,
+    uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) {
+  if (blocks != 24) throw std::logic_error("expected 24 expert stripes");
+  RecordLaunch(2201);
+}
+
+extern "C" void HmcLaunchParallelReplicaPlan_arch3510(unsigned blocks, void*, uint8_t*, uint8_t*, uint8_t*,
+    uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) {
+  if (blocks != 24) throw std::logic_error("expected 24 expert stripes");
+  RecordLaunch(3510);
+}
+
+extern "C" void HmcLaunchSplitReplicaPlan_arch2201(unsigned blocks, void*, uint8_t*, uint8_t*, uint8_t*,
+    uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) {
+  if (blocks != 24) throw std::logic_error("expected split expert stripes");
+  RecordLaunch(2201);
+}
+
+extern "C" void HmcLaunchSplitReplicaPlan_arch3510(unsigned blocks, void*, uint8_t*, uint8_t*, uint8_t*,
+    uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) {
+  if (blocks != 24) throw std::logic_error("expected split expert stripes");
+  RecordLaunch(3510);
+}
+
+extern "C" void HmcLaunchReplicaSlotIds_arch2201(unsigned blocks, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
+    int32_t experts, int32_t home, int32_t entries, int32_t tile, int32_t fields, bool wide) {
+  if (fields != 3) throw std::logic_error("expected one cut");
+  if (blocks != 64 || experts != 384 || home != 6 || entries != 32769 || tile != 512 || !wide)
+    throw std::logic_error("unexpected replica slot geometry");
+  RecordLaunch(2201);
+}
+
+extern "C" void HmcLaunchReplicaSlotIds_arch3510(unsigned blocks, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
+    int32_t experts, int32_t home, int32_t entries, int32_t tile, int32_t fields, bool wide) {
+  if (fields != 5) throw std::logic_error("expected two cuts");
+  if (blocks != 64 || experts != 384 || home != 6 || entries != 32769 || tile != 512 || !wide)
+    throw std::logic_error("unexpected replica slot geometry");
   RecordLaunch(3510);
 }
 
@@ -93,14 +173,46 @@ int main(int argc, char** argv) {
   try {
     const auto options = at::TensorOptions().dtype(at::kInt);
     const auto key = c10::DispatchKeySet(c10::DispatchKey::PrivateUse1);
-    if (std::string(argv[3]) == "replica") {
+    const bool split = std::string(argv[3]) == "split";
+    const bool parallel = std::string(argv[3]) == "parallel" || split;
+    if (std::string(argv[3]) == "logical") {
+      using Ordered = std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>(
+          const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+      auto op = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::logical_replica_route_k64", "")
+                    .typed<Ordered>();
+      auto [wire, copies, off, sz] = op.redispatch(key, at::zeros({64, 387}, options), at::zeros({64}, options),
+          at::ones({64, 64}, options), 0, 253952, 65536, 4096, 8, 5120);
+      if (wire.size(1) != 451 || copies.numel() != 64 || off.numel() != 2 * (4 * 448 + 7) ||
+          sz.numel() != 4 * 448) return 11;
+    } else if (std::string(argv[3]) == "ids") {
+      using Slots = at::Tensor(const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t, int64_t);
+      auto slots = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::replica_slot_ids", "").typed<Slots>();
+      const auto map = at::zeros({launch_test::npu_arch == 3510 ? 5 : 3, 384}, options);
+      const auto empty = at::empty({0}, options);
+      if (slots.redispatch(key, empty, empty, map, 6, 253952).numel() != 0) return 12;
+      const auto input = at::zeros({32769}, options);
+      auto out = slots.redispatch(key, input.to(at::kLong), input, map, 6, 253952);
+      if (out.numel() != 32769 || out.scalar_type() != at::kInt) return 13;
+    } else if (std::string(argv[3]) == "offsets") {
+      using Route = std::tuple<at::Tensor, at::Tensor>(const at::Tensor&, int64_t, int64_t, int64_t,
+                                                       int64_t, int64_t, int64_t);
+      auto route = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::parallel_bounded_route_offsets", "")
+                       .typed<Route>();
+      auto wire = at::zeros({64, 848}, options).narrow(1, 0, 835);
+      auto [offsets, sizes] = route.redispatch(key, wire, 63, 32768, 5120, 4096, 65536, 8);
+      if (offsets.numel() != 2 * (4 * 832 + 13) || sizes.numel() != 4 * 832) return 11;
+    } else if (std::string(argv[3]) == "replica" || parallel) {
       using Output = std::tuple<c10::optional<at::Tensor>, c10::optional<at::Tensor>, c10::optional<at::Tensor>>;
       using Plan = Output(const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t,
                           int64_t, int64_t, int64_t, int64_t);
-      auto plan = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::bounded_replica_plan_k64", "")
-                      .typed<Plan>();
-      plan.redispatch(key, at::zeros({2, 5}, options), at::zeros({2}, options), at::ones({2, 2}, options),
-                      0, 262144, 32, 16, 1);
+      auto name = parallel ? "hyper_multicore::parallel_replica_plan_k64" : "hyper_multicore::bounded_replica_plan_k64";
+      if (split) name = "hyper_multicore::split_replica_plan_k64";
+      auto plan = c10::Dispatcher::singleton().findSchemaOrThrow(name, "").typed<Plan>();
+      const auto peers = parallel ? 64 : 2;
+      auto [wire, copies, map] = plan.redispatch(key, at::zeros({peers, parallel ? 387 : 5}, options),
+          at::zeros({peers}, options), at::ones({peers, peers}, options), 0, 253952, 32, 16, 1);
+      if (parallel && (!wire || wire->size(1) != 451 || wire->stride(0) != 464 ||
+                       !copies || copies->numel() != 64 || !map || map->numel() != (split ? 5 : 3) * 384)) return 10;
     } else {
       using Route = std::tuple<at::Tensor, at::Tensor>(const at::Tensor&, int64_t, int64_t, int64_t);
       auto route = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::route_offsets", "")
@@ -121,7 +233,8 @@ int main(int argc, char** argv) {
       return 1;
     }
   }
-  if (launch_test::launch_calls != 1 || launch_test::status_reads != 1 ||
+  const auto expected = std::string(argv[3]) == "logical" && !raised ? 2 : 1;
+  if (launch_test::launch_calls != expected || launch_test::status_reads != expected ||
       launch_test::callback_status != launch_test::injected_status || raised != (launch_test::injected_status != 0)) {
     std::cerr << "launch status was not propagated to RunOpApi\n";
     return 1;

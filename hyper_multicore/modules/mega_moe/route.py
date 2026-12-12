@@ -349,7 +349,9 @@ def _permute_topk_input_out(
     return output, mapping
 
 
-def _packed_route_ub(wire: torch.Tensor, spec: MegaMoeSpec, *, header: int = 0) -> int | None:
+def _packed_route_ub(
+    wire: torch.Tensor, spec: MegaMoeSpec, *, header: int = 0, parallel: bool = False,
+) -> int | None:
     """Return the available UB when this count table fits the native descriptor kernel."""
     if wire.device.type != "npu" or wire.dtype != torch.int32 or wire.stride(1) != 1:
         return None
@@ -359,7 +361,12 @@ def _packed_route_ub(wire: torch.Tensor, spec: MegaMoeSpec, *, header: int = 0) 
     experts, peers, local = spec.num_experts, spec.ep_size, spec.local_experts
     stride = (experts + 31) // 32 * 32
     span = (peers - 1) * wire.stride(0) + experts + header
-    scratch = ((span + 7) // 8 * 8 + 3 * stride + 2 * ((local + 7) // 8 * 8)) * 4
+    pitch = (local + 7) // 8 * 8
+    if parallel:
+        stripe = max(8 + (experts + header + 7) // 8 * 8, peers * pitch)
+        scratch = max(stripe + 3 * stride + 4 * pitch, 2 * peers * pitch) * 4
+    else:
+        scratch = ((span + 7) // 8 * 8 + 3 * stride + 2 * pitch) * 4
     return ub if wire.stride(0) >= experts + header and scratch <= ub // 4 * 3 else None
 
 
@@ -1135,11 +1142,14 @@ def _prepare_bounded_route(
 
 def _bounded_route_metadata(gathered: torch.Tensor, spec: MegaMoeSpec, tokens: int) -> RouteMetadata:
     """Compute exact descriptors while checking every source and destination on the device."""
-    ub = _packed_route_ub(gathered, spec, header=3)
+    parallel = spec.architecture == 3510 and os.getenv("HYPER_MULTICORE_A5_MX_PARALLEL_OFFSETS", "0") == "1"
+    options = {"parallel": True} if parallel else {}
+    ub = _packed_route_ub(gathered, spec, header=3, **options)
     if ub is None:
         raise RuntimeError("Bounded device route metadata does not fit this NPU's UB")
     offsets, sizes = multicore_ops.bounded_route_offsets(
         gathered, spec.rank_id, ub, spec.hidden_size, spec.max_local_num_tokens, spec.max_receive_rows, spec.top_k,
+        **options,
     )
     metadata = _unpack_route_offsets(offsets, sizes, spec, spec.receive_capacity)
     return metadata.with_active_experts(False, tokens, spec.local_num_tokens)

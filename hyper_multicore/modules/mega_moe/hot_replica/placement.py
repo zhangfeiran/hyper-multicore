@@ -30,7 +30,7 @@ from .planner.plan import ExpertExecutionPlan, ExpertReplicaConfig, physical_rep
 class _LoweredPlacement:
     """Per-invocation route and weight-copy metadata owned by MegaMoE."""
 
-    virtual_ids: torch.Tensor
+    virtual_ids: torch.Tensor | None
     counts_by_source: torch.Tensor
     copies: torch.Tensor
     borrowed_capacity: int

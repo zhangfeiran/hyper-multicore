@@ -95,6 +95,19 @@ class TestMegaMoeRoute(unittest.TestCase):
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
+    def test_parallel_offset_scratch_uses_one_stripe_and_padded_peer_rows(self) -> None:
+        """A bounded EP64 route fits an individual AIV even when the full wire exceeds its UB."""
+        spec = replace(self._spec(ep_size=64), num_experts=832)
+        wire = SimpleNamespace(device=SimpleNamespace(type="npu", index=0), dtype=torch.int32,
+                               stride=lambda axis: (848, 1)[axis])
+        with patch.object(route_module, "device_ub_bytes", return_value=192 * 1024):
+            self.assertIsNone(route_module._packed_route_ub(wire, spec, header=3))
+            self.assertEqual(route_module._packed_route_ub(wire, spec, header=3, parallel=True), 192 * 1024)
+        with patch.object(route_module, "device_ub_bytes", return_value=16 * 1024):
+            self.assertIsNone(route_module._packed_route_ub(wire, spec, header=3, parallel=True))
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
     def test_packed_route_requires_a_known_capacity_and_scratch_fit(self) -> None:
         """Keep the generic route available for unknown devices and preserve the scratch limit."""
         spec = replace(self._spec(ep_size=2), num_experts=16, hidden_size=1)

@@ -31,6 +31,13 @@ extern "C" void HmcLaunchBoundedReplicaPlan_arch2201(unsigned, void *, uint8_t *
     uint8_t *, uint8_t *, uint8_t *, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
 extern "C" void HmcLaunchBoundedReplicaPlan_arch3510(unsigned, void *, uint8_t *, uint8_t *, uint8_t *,
     uint8_t *, uint8_t *, uint8_t *, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
+extern "C" decltype(HmcLaunchBoundedReplicaPlan_arch2201) HmcLaunchParallelReplicaPlan_arch2201;
+extern "C" decltype(HmcLaunchBoundedReplicaPlan_arch3510) HmcLaunchParallelReplicaPlan_arch3510;
+extern "C" decltype(HmcLaunchBoundedReplicaPlan_arch2201) HmcLaunchSplitReplicaPlan_arch2201;
+extern "C" decltype(HmcLaunchBoundedReplicaPlan_arch3510) HmcLaunchSplitReplicaPlan_arch3510;
+extern "C" void HmcLaunchReplicaSlotIds_arch2201(unsigned, void *, uint8_t *, uint8_t *, uint8_t *, uint8_t *,
+                                                 int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+extern "C" decltype(HmcLaunchReplicaSlotIds_arch2201) HmcLaunchReplicaSlotIds_arch3510;
 
 namespace {
 int64_t UtilityArchitecture(int32_t device) {
@@ -124,6 +131,12 @@ extern "C" void HmcLaunchRouteMetadata_arch3510(unsigned blocks, void* stream, u
                                        int32_t rank, int32_t stride, int32_t group,
                                        int32_t programs, int32_t bytes, int32_t row_stride, int32_t hidden_size,
                                        int32_t max_source_tokens, int32_t max_receive_rows, int32_t top_k);
+extern "C" decltype(HmcLaunchRouteMetadata_arch2201) HmcLaunchParallelRouteMetadata_arch2201;
+extern "C" decltype(HmcLaunchRouteMetadata_arch3510) HmcLaunchParallelRouteMetadata_arch3510;
+extern "C" void HmcLaunchLogicalRouteMetadata_arch2201(
+    unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t,
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint8_t*);
+extern "C" decltype(HmcLaunchLogicalRouteMetadata_arch2201) HmcLaunchLogicalRouteMetadata_arch3510;
 namespace {
 struct RouteBounds {
   int64_t max_source_tokens = 0;
@@ -133,7 +146,8 @@ struct RouteBounds {
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> RouteMetadata(const at::Tensor& counts, int64_t rank, int64_t ub,
                                                           int64_t hidden_size, bool include_summary,
-                                                          RouteBounds bounds = {}) {
+                                                          RouteBounds bounds = {}, bool parallel = false,
+                                                          const at::Tensor& logical_map = {}) {
   TORCH_CHECK(counts.dim() == 2 && counts.scalar_type() == at::kInt && counts.stride(1) == 1,
               "expected row-contiguous int32 [source,expert]");
   const bool bounded = bounds.max_receive_rows != 0;
@@ -146,8 +160,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> RouteMetadata(const at::Tensor& c
   TORCH_CHECK(span <= INT32_MAX, "count matrix span exceeds the native bound");
   const auto local = e / p, stride = (e + 31) / 32 * 32;
   auto aligned = [](int64_t x) { return (x + 7) / 8 * 8; };
-  const auto bytes = (aligned(span) + 3 * stride + 2 * aligned(local)) * 4;
+  const auto pitch = aligned(local);
+  const auto extra = logical_map.defined() ? 2 * aligned(e - p) : 0;
+  const auto stripe = std::max(8 + aligned(e + 3) + extra, p * pitch) + 3 * stride + 4 * pitch;
+  const auto bytes = (parallel ? std::max(stripe, 2 * p * pitch) : aligned(span) + 3 * stride + 2 * pitch) * 4;
   TORCH_CHECK(ub > 0 && bytes <= ub / 4 * 3 && bytes <= INT32_MAX, "route offset scratch exceeds device UB");
+  TORCH_CHECK(!parallel || (bounded && !include_summary && p <= 4095 && row_stride <= INT32_MAX / 4 &&
+                            bytes <= INT32_MAX / 8), "unsupported parallel route transfer geometry");
   TORCH_CHECK(hidden_size > 0 && hidden_size <= INT32_MAX, "invalid hidden size");
   if (bounded) {
     TORCH_CHECK(bounds.top_k > 0 && bounds.top_k <= e && bounds.max_source_tokens > 0 &&
@@ -181,19 +200,35 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> RouteMetadata(const at::Tensor& c
   }
   auto offsets = at::empty({copies * (4 * stride + local)}, counts.options().dtype(at::kLong));
   auto sizes = at::empty({copies * 2 * stride}, counts.options());
-  auto summary = include_summary ? at::empty({p, 8}, counts.options().dtype(at::kLong)) : at::Tensor();
+  // The callback owns the aligned peer rows until both launches have been enqueued.
+  // Do not retain scratch in the route saved for backward.
+  auto aux = parallel ? at::empty({2 * p, pitch}, offsets.options()) :
+             include_summary ? at::empty({p, 8}, offsets.options()) : at::Tensor();
   const auto stream = c10_npu::getCurrentNPUStream().stream(false);
   auto run = [=]() -> int {
-    auto launch = SelectUtility(counts.get_device(), HMC_UTILITY_ARCH22(HmcLaunchRouteMetadata),
-                                HMC_UTILITY_ARCH35(HmcLaunchRouteMetadata));
+    if (logical_map.defined()) {
+      auto ordered = SelectUtility(counts.get_device(), HMC_UTILITY_ARCH22(HmcLaunchLogicalRouteMetadata),
+                                   HMC_UTILITY_ARCH35(HmcLaunchLogicalRouteMetadata));
+      ordered(blocks, stream, static_cast<uint8_t*>(counts.data_ptr()), static_cast<uint8_t*>(offsets.data_ptr()),
+              static_cast<uint8_t*>(sizes.data_ptr()), static_cast<uint8_t*>(aux.data_ptr()),
+              p, e, rank, stride, group, programs, bytes, row_stride, hidden_size,
+              bounds.max_source_tokens, bounds.max_receive_rows, bounds.top_k,
+              static_cast<uint8_t*>(logical_map.data_ptr()));
+      return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
+    }
+    auto launch = parallel ?
+        SelectUtility(counts.get_device(), HMC_UTILITY_ARCH22(HmcLaunchParallelRouteMetadata),
+                      HMC_UTILITY_ARCH35(HmcLaunchParallelRouteMetadata)) :
+        SelectUtility(counts.get_device(), HMC_UTILITY_ARCH22(HmcLaunchRouteMetadata),
+                      HMC_UTILITY_ARCH35(HmcLaunchRouteMetadata));
     launch(blocks, stream, static_cast<uint8_t*>(counts.data_ptr()), static_cast<uint8_t*>(offsets.data_ptr()),
-           static_cast<uint8_t*>(sizes.data_ptr()), summary.defined() ? static_cast<uint8_t*>(summary.data_ptr()) : nullptr,
+           static_cast<uint8_t*>(sizes.data_ptr()), aux.defined() ? static_cast<uint8_t*>(aux.data_ptr()) : nullptr,
            p, e, rank, stride, group, programs, bytes, row_stride, hidden_size,
            bounds.max_source_tokens, bounds.max_receive_rows, bounds.top_k);
     return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
   };
-  at_npu::native::OpCommand::RunOpApi("HmcRouteOffsets", run);
-  return {offsets, sizes, summary};
+  at_npu::native::OpCommand::RunOpApi(parallel ? "HmcParallelRouteOffsets" : "HmcRouteOffsets", run);
+  return {offsets, sizes, include_summary ? aux : at::Tensor()};
 }
 
 std::tuple<at::Tensor, at::Tensor> RouteOffsets(const at::Tensor& counts, int64_t rank, int64_t ub,
@@ -213,15 +248,17 @@ std::tuple<OptionalTensor, OptionalTensor, OptionalTensor> RouteOffsetsAndSummar
   return {offsets, sizes, summary};
 }
 
+template <bool Parallel>
 std::tuple<at::Tensor, at::Tensor> BoundedRouteOffsets(
     const at::Tensor& payload, int64_t rank, int64_t ub, int64_t hidden_size,
     int64_t max_source_tokens, int64_t max_receive_rows, int64_t top_k) {
   TORCH_CHECK(max_receive_rows > 0, "bounded route requires a positive receive limit");
   auto [offsets, sizes, unused] = RouteMetadata(payload, rank, ub, hidden_size, false,
-                                                {max_source_tokens, max_receive_rows, top_k});
+                                                {max_source_tokens, max_receive_rows, top_k}, Parallel);
   return {offsets, sizes};
 }
 
+template <bool Parallel, bool Split = false>
 std::tuple<OptionalTensor, OptionalTensor, OptionalTensor> BoundedReplicaPlan(
     const at::Tensor& payload, const at::Tensor& nodes, const at::Tensor& edges,
     int64_t rank, int64_t ub, int64_t cap, int64_t source_cap, int64_t top_k) {
@@ -244,44 +281,122 @@ std::tuple<OptionalTensor, OptionalTensor, OptionalTensor> BoundedReplicaPlan(
   const auto full = shared + aligned(payload.numel()) + aligned(peers * width) + aligned(3 * experts);
   // A compact launch streams one source at a time and returns the retained
   // prefix per guest. The device tensor renderer expands these into the wire.
-  const bool compact = full * 4 > ub / 4 * 3;
-  const auto words = compact ? shared + aligned(experts + 3) + aligned(3 * peers) : full;
+  const bool compact = !Parallel && full * 4 > ub / 4 * 3;
+  const auto decision = shared + aligned(experts + 3) + aligned(3 * peers);
+  constexpr int64_t fields = Split ? 5 : 3;
+  const auto render = aligned(experts + 3) + aligned(experts) + 2 * aligned(peers) +
+                      aligned(width) + aligned(fields * experts);
+  const auto words = Parallel ? std::max({decision, render, (peers + 1) * 16}) : (compact ? decision : full);
   TORCH_CHECK(ub > 0 && words * 4 <= ub / 4 * 3 && words * 4 <= INT32_MAX &&
                   source_cap <= INT32_MAX / top_k / peers,
               "bounded replica planner exceeds device UB or INT32 row capacity");
   const c10::DeviceGuard guard(payload.device());
-  auto wire = compact ? at::Tensor() : at::empty({peers, width}, payload.options());
+  // Prefix stripes, source rows and the temporary keep table begin on
+  // independent cache lines. Return only the logical columns to the caller.
+  const auto pitch = Parallel ? (width + 15) / 16 * 16 : width;
+  auto wire = compact ? at::Tensor() : at::empty({peers, pitch}, payload.options());
   auto copies = at::empty({peers, 1}, payload.options());
-  auto mapping = compact ? at::empty({peers}, payload.options()) : at::empty({3, experts}, payload.options());
+  at::Tensor mapping;
+  if constexpr (Parallel) {
+    const auto map_words = (fields * experts + 15) / 16 * 16 + peers;
+    wire = wire.narrow(1, 0, width);
+    mapping = at::empty({map_words}, payload.options()).narrow(0, 0, fields * experts).view({fields, experts});
+  } else {
+    mapping = compact ? at::empty({peers}, payload.options()) : at::empty({3, experts}, payload.options());
+  }
   const auto stream = c10_npu::getCurrentNPUStream().stream(false);
   auto run = [=]() -> int {
-    auto launch = SelectUtility(payload.get_device(), HMC_UTILITY_ARCH22(HmcLaunchBoundedReplicaPlan),
-                                HMC_UTILITY_ARCH35(HmcLaunchBoundedReplicaPlan));
-    launch(1, stream, static_cast<uint8_t*>(payload.data_ptr()), static_cast<uint8_t*>(nodes.data_ptr()),
+    auto launch = Split ?
+        SelectUtility(payload.get_device(), HMC_UTILITY_ARCH22(HmcLaunchSplitReplicaPlan),
+                      HMC_UTILITY_ARCH35(HmcLaunchSplitReplicaPlan)) : Parallel ?
+        SelectUtility(payload.get_device(), HMC_UTILITY_ARCH22(HmcLaunchParallelReplicaPlan),
+                      HMC_UTILITY_ARCH35(HmcLaunchParallelReplicaPlan)) :
+        SelectUtility(payload.get_device(), HMC_UTILITY_ARCH22(HmcLaunchBoundedReplicaPlan),
+                      HMC_UTILITY_ARCH35(HmcLaunchBoundedReplicaPlan));
+    const unsigned blocks = Parallel ? (experts + 15) / 16 : 1;
+    launch(blocks, stream, static_cast<uint8_t*>(payload.data_ptr()), static_cast<uint8_t*>(nodes.data_ptr()),
            static_cast<uint8_t*>(edges.data_ptr()), compact ? nullptr : static_cast<uint8_t*>(wire.data_ptr()),
            static_cast<uint8_t*>(copies.data_ptr()), static_cast<uint8_t*>(mapping.data_ptr()),
            peers, experts / peers, rank, cap, source_cap, top_k, words * 4);
     return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
   };
-  at_npu::native::OpCommand::RunOpApi("HmcBoundedReplicaPlan", run);
+  const char* name = Split ? "HmcSplitReplicaPlan" : (Parallel ? "HmcParallelReplicaPlan" : "HmcBoundedReplicaPlan");
+  at_npu::native::OpCommand::RunOpApi(name, run);
   if (compact) return {std::nullopt, copies, mapping};
   return {wire, copies, mapping};
 }
+
+// Keep the source order private to this invocation. The offset kernel can
+// only consume the validated plan which generated its own physical wire.
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> LogicalReplicaRoute(
+    const at::Tensor& payload, const at::Tensor& nodes, const at::Tensor& edges,
+    int64_t rank, int64_t ub, int64_t cap, int64_t source_cap, int64_t top_k, int64_t hidden_size) {
+  auto [wire, copies, map] = BoundedReplicaPlan<true, true>(payload, nodes, edges, rank, ub, cap, source_cap, top_k);
+  auto [offsets, sizes, unused] = RouteMetadata(*wire, rank, ub, hidden_size, false,
+                                                {source_cap, cap, top_k}, true, *map);
+  return {*wire, *copies, offsets, sizes};
+}
+
+at::Tensor ReplicaSlotIds(const at::Tensor& ids, const at::Tensor& inverse, const at::Tensor& mapping,
+                          int64_t home, int64_t ub) {
+  TORCH_CHECK(ids.dim() == 1 && ids.is_contiguous() && (ids.scalar_type() == at::kInt || ids.scalar_type() == at::kLong) &&
+                  inverse.dim() == 1 && inverse.is_contiguous() && inverse.scalar_type() == at::kInt &&
+                  mapping.dim() == 2 && mapping.is_contiguous() && mapping.scalar_type() == at::kInt &&
+                  (mapping.size(0) == 3 || mapping.size(0) == 5) &&
+                  inverse.numel() == ids.numel() && ids.numel() <= INT32_MAX &&
+                  ids.device() == mapping.device() && inverse.device() == ids.device(),
+              "invalid replica slot indices or local map");
+  const int64_t experts = mapping.size(1);
+  constexpr int64_t tile = 512;
+  TORCH_CHECK(home > 0 && experts >= home && experts % home == 0 && experts <= INT32_MAX / 16 && ub > 0 &&
+                  ((mapping.numel() + 7) / 8 * 8 + 2 * tile) * 4 + tile * ids.element_size() <= ub / 4 * 3,
+              "invalid replica slot geometry or insufficient device UB");
+  const c10::DeviceGuard guard(ids.device());
+  auto out = at::empty_like(inverse);
+  if (ids.numel() == 0) return out;
+  const unsigned blocks = std::min<int64_t>((ids.numel() + tile - 1) / tile, 64);
+  const auto stream = c10_npu::getCurrentNPUStream().stream(false);
+  auto run = [=]() -> int {
+    auto launch = SelectUtility(ids.get_device(), HMC_UTILITY_ARCH22(HmcLaunchReplicaSlotIds),
+                                HMC_UTILITY_ARCH35(HmcLaunchReplicaSlotIds));
+    launch(blocks, stream, static_cast<uint8_t*>(ids.data_ptr()),
+           static_cast<uint8_t*>(inverse.data_ptr()), static_cast<uint8_t*>(mapping.data_ptr()),
+           static_cast<uint8_t*>(out.data_ptr()), experts, home, ids.numel(), tile, mapping.size(0),
+           ids.scalar_type() == at::kLong);
+    return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
+  };
+  at_npu::native::OpCommand::RunOpApi("HmcReplicaSlotIds", run);
+  return out;
+}
 }  // namespace
 TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
+  m.def("replica_slot_ids(Tensor ids, Tensor inverse, Tensor mapping, int home, int ub) -> Tensor");
   m.def("route_offsets(Tensor counts, int rank, int ub, int hidden_size=1) -> (Tensor, Tensor)");
   m.def("route_offsets_and_summary(Tensor payload, int rank, int ub, int hidden_size) -> "
         "(Tensor?, Tensor?, Tensor?)");
   m.def("bounded_route_offsets(Tensor payload, int rank, int ub, int hidden_size, "
         "int max_source_tokens, int max_receive_rows, int top_k) -> (Tensor, Tensor)");
+  m.def("parallel_bounded_route_offsets(Tensor payload, int rank, int ub, int hidden_size, "
+        "int max_source_tokens, int max_receive_rows, int top_k) -> (Tensor, Tensor)");
   m.def("bounded_replica_plan_k64(Tensor payload, Tensor nodes, Tensor edges, int rank, int ub, int cap, "
         "int max_source_tokens, int top_k) -> (Tensor?, Tensor?, Tensor?)");
+  m.def("parallel_replica_plan_k64(Tensor payload, Tensor nodes, Tensor edges, int rank, int ub, int cap, "
+        "int max_source_tokens, int top_k) -> (Tensor?, Tensor?, Tensor?)");
+  m.def("split_replica_plan_k64(Tensor payload, Tensor nodes, Tensor edges, int rank, int ub, int cap, "
+        "int max_source_tokens, int top_k) -> (Tensor?, Tensor?, Tensor?)");
+  m.def("logical_replica_route_k64(Tensor payload, Tensor nodes, Tensor edges, int rank, int ub, int cap, "
+        "int max_source_tokens, int top_k, int hidden_size) -> (Tensor, Tensor, Tensor, Tensor)");
 }
 TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) {
   m.impl("route_offsets", RouteOffsets);
   m.impl("route_offsets_and_summary", RouteOffsetsAndSummary);
-  m.impl("bounded_route_offsets", BoundedRouteOffsets);
-  m.impl("bounded_replica_plan_k64", BoundedReplicaPlan);
+  m.impl("bounded_route_offsets", BoundedRouteOffsets<false>);
+  m.impl("parallel_bounded_route_offsets", BoundedRouteOffsets<true>);
+  m.impl("bounded_replica_plan_k64", BoundedReplicaPlan<false>);
+  m.impl("parallel_replica_plan_k64", BoundedReplicaPlan<true>);
+  m.impl("split_replica_plan_k64", (BoundedReplicaPlan<true, true>));
+  m.impl("logical_replica_route_k64", LogicalReplicaRoute);
+  m.impl("replica_slot_ids", ReplicaSlotIds);
 }
 
 #if HMC_UTILITY_ARCH3510

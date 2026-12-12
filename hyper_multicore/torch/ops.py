@@ -1075,20 +1075,55 @@ def route_offsets_and_summary(
 def bounded_route_offsets(
     payload: torch.Tensor, rank: int, ub_bytes: int, hidden_size: int,
     max_source_tokens: int, max_receive_rows: int, top_k: int,
+    *, parallel: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Validate the route and produce row and element descriptors on the device."""
     _load_native()
+    if parallel:
+        return torch.ops.hyper_multicore.parallel_bounded_route_offsets(
+            payload, rank, ub_bytes, hidden_size, max_source_tokens, max_receive_rows, top_k,
+        )
     return torch.ops.hyper_multicore.bounded_route_offsets(
         payload, rank, ub_bytes, hidden_size, max_source_tokens, max_receive_rows, top_k,
     )
 
 
+def logical_replica_route(
+    payload: torch.Tensor, nodes: torch.Tensor, edges: torch.Tensor, rank: int, ub_bytes: int,
+    max_receive_rows: int, max_source_tokens: int, top_k: int, hidden_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Render a split plan and its offsets for a buffer sorted by logical expert."""
+    _load_native()
+    return torch.ops.hyper_multicore.logical_replica_route_k64(
+        payload, nodes, edges, rank, ub_bytes, max_receive_rows, max_source_tokens, top_k, hidden_size,
+    )
+
+
+def replica_slot_ids(
+    ids: torch.Tensor, inverse: torch.Tensor, mapping: torch.Tensor, home: int, ub_bytes: int,
+) -> torch.Tensor:
+    """Apply the local K64 prefix map in a single device pass."""
+    _load_native()
+    return torch.ops.hyper_multicore.replica_slot_ids(ids, inverse, mapping, home, ub_bytes)
+
+
 def bounded_replica_plan(
     payload: torch.Tensor, nodes: torch.Tensor, edges: torch.Tensor, rank: int, ub_bytes: int,
     max_receive_rows: int, max_source_tokens: int, top_k: int,
+    *, parallel: bool = False, split: bool = False,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """Return wire, copies and local map, or None, copies and per-guest prefixes in compact mode."""
     _load_native()
+    if split:
+        if not parallel:
+            raise ValueError("Two guest cuts require the parallel source renderer")
+        return torch.ops.hyper_multicore.split_replica_plan_k64(
+            payload, nodes, edges, rank, ub_bytes, max_receive_rows, max_source_tokens, top_k,
+        )
+    if parallel:
+        return torch.ops.hyper_multicore.parallel_replica_plan_k64(
+            payload, nodes, edges, rank, ub_bytes, max_receive_rows, max_source_tokens, top_k,
+        )
     return torch.ops.hyper_multicore.bounded_replica_plan_k64(
         payload, nodes, edges, rank, ub_bytes, max_receive_rows, max_source_tokens, top_k,
     )
