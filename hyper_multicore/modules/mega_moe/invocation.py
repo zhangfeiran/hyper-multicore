@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 import torch
 from hyper_multicore.diagnostics.api import is_tensor_dump_active
 from .heap_manager import _HeapCapacityError
+from .hot_replica.bf16.device_route import prepare_device_route
 from .hot_replica.checkpoint import agree_replay, route_record
 from .route import (
     _CHECKPOINT_MASK, _INVALID_WEIGHT_MASK, _TENSOR_DUMP_MASK, PreparedTopKRoute,
@@ -84,14 +85,20 @@ def prepare_expert_invocation(
             record, replay = route_record(resources, defer_reentrant=defer_reentrant)
             if record is not None or replay:
                 mask |= _CHECKPOINT_MASK
+            device_route = planner is not None and placement.device_bounds is not None
             if replay:
                 if agree_replay(record, hidden, ids, probs, counts, resources.spec, mask,
-                                defer_reentrant=defer_reentrant):
+                                defer_reentrant=defer_reentrant, device_route=device_route):
                     placement.statistics["route_replays"] += 1
                     yield _restore_checkpoint_route(record, hidden, ids, resources, prepare_workspace, tensor_dump)
                     return
                 placement.statistics["route_replay_misses"] += 1
                 record = None
+            if device_route:
+                with torch.inference_mode(False), torch.no_grad():
+                    route = prepare_device_route(hidden, ids, probs, counts, resources, mask, prepare_workspace)
+                yield _record_checkpoint_route(route, record, counts, ids, mask)
+                return
 
         options = {"autograd_mask": mask}
         if planner is not None:

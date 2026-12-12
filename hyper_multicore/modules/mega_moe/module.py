@@ -20,6 +20,7 @@ __all__ = ["MegaMoeExperts"]
 
 from collections.abc import Mapping
 from contextlib import contextmanager
+import os
 from typing import Any
 
 import torch
@@ -114,6 +115,7 @@ def _placement_options(planner, replica_bank, precision, ep_size, num_experts):
     options = {
         "hot_replica": planner is not None,
         "indexed_push": type(planner) is HotReplicaPlanner and a3_indexed.requested(),
+        "device_bounds": os.getenv("HMC_A3_DEVICE_PLANNER") if type(planner) is HotReplicaPlanner else None,
         "planner_key": None,
         "replica_bank": replica_bank,
         "replica_slots_per_rank": None,

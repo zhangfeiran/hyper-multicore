@@ -21,3 +21,17 @@ extern "C" ASCEND_HOT_REPLICA_EXPORT int launch_a3_ordered_replica_route_v2(
 extern "C" ASCEND_HOT_REPLICA_EXPORT int launch_a3_replica_plan(
     void* stream, void* wire, void* plans, void* rows, int experts,
     int cores, int setup, bool training, int budget, int limit, bool serial);
+
+extern "C" ASCEND_HOT_REPLICA_EXPORT int launch_a3_route_layout(
+    void* stream, void* wire, void* rows, void* table, void* sorted, void* role,
+    int rank, int experts, int tokens, int source_limit, int receive_limit, int slots, bool bf16);
+
+extern "C" ASCEND_HOT_REPLICA_EXPORT int launch_a3_projection_bands(
+    void* stream, void* role, void* headers, void* table, bool bf16);
+
+extern "C" ASCEND_HOT_REPLICA_EXPORT int launch_a3_publish(
+    void* stream, void* role, void* peers, void* first, void* second,
+    int rank, int epoch, int area, int lanes);
+
+extern "C" ASCEND_HOT_REPLICA_EXPORT int launch_a3_require_replay(
+    void* stream, void* votes, int required);

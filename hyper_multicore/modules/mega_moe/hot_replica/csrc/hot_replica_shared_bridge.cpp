@@ -88,8 +88,8 @@ static std::tuple<at::Tensor, at::Tensor, at::Tensor> ordered_route(
     return {payload, inverse, order};
 }
 
-// Private shadow operator. The output contains no Host pointers or allocations
-// for execution. All status checks and comparisons may stay on the device.
+// A destination-major allocation belongs to one invocation. Its status and
+// quota rows may be inspected by tests or consumed on the device.
 static at::Tensor plan_quotas(const at::Tensor& wire, int cores, int setup, bool training,
                               int budget, int limit, bool serial) {
     constexpr int ranks = A3Plan::kRanks;
@@ -113,7 +113,14 @@ static at::Tensor plan_quotas(const at::Tensor& wire, int cores, int setup, bool
     return rows;
 }
 
+#include "csrc/a3_execution_bridge.h"
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
+    module.def("replica_route", &A3Execution::Render);
+    module.def("replica_bands", &A3Execution::Bands);
+    module.def("replica_bases", &A3Execution::PeerBases);
+    module.def("publish_weights", &A3Execution::Publish);
+    module.def("require_replay", &A3Execution::RequireReplay);
     module.def("plan_quotas", &plan_quotas);
     module.def("ordered_route", &ordered_route);
     module.def("prefetch", &prefetch, pybind11::arg("home"), pybind11::arg("slots"),

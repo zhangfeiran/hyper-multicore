@@ -231,6 +231,7 @@ def route_record(owner: Any, *, defer_reentrant: bool = False) -> tuple[ReplayRe
 def agree_replay(
     record: ReplayRecord | None, hidden: torch.Tensor, ids: torch.Tensor, probs: torch.Tensor,
     counts: torch.Tensor | None, spec: Any, mask: int, *, defer_reentrant: bool = False,
+    device_route: bool = False,
 ) -> bool:
     """Agree across EP on exact routing and activation validity."""
     scope = _ACTIVE.get()
@@ -272,6 +273,17 @@ def agree_replay(
                     flag += (saved_probs == probs).all().to(torch.int32).reshape(1) * _DEFERRED_REPLAY_VALID
         gathered = flag.new_empty(spec.ep_size)
         dist.all_gather_into_tensor(gathered, flag.contiguous(), group=spec.ep_group)
+        if device_route and scope.non_reentrant and not scope.guest_snapshot_bytes:
+            # This bounded Push route has no optional activation, snapshot
+            # or indexed fence. Only an exact all-rank vote may reuse it.
+            from .bf16.native import load_bridge
+            required = _REPLAY_MATCH_MASK | (_DEFERRED_REPLAY_VALID if deferred else 0)
+            load_bridge().require_replay(gathered, required)
+            if record is None:
+                raise RuntimeError("A3 device replay has no matching HotReplica invocation")
+            stats = record.owner.placement.statistics
+            stats["device_replay_votes"] = stats.get("device_replay_votes", 0) + 1
+            return True
         flags = gathered.tolist()
     route_mask = ~(_REPLAY_ACTIVATION_MASK | _REPLAY_GUEST_MASK | a3_indexed.REPLAY_FENCE_BIT)
     first = flags[0] & route_mask

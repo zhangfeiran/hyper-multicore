@@ -69,6 +69,8 @@ def build_kernels(output: Path, sdk: Path, npu_arch: int) -> None:
         str(source / "hot_replica_expert_prefetch.cpp"),
         str(source / "ordered_route.cpp"),
         str(source / "a3_plan.cpp"),
+        str(source / "a3_execution.cpp"),
+        str(source / "a3_publish.cpp"),
         "-o",
         str(output / "libhmc_hot_replica_kernels.so"),
         "-Wl,-soname,libhmc_hot_replica_kernels.so",

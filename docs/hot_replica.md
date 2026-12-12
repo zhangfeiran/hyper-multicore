@@ -104,7 +104,14 @@ output = checkpoint(wrap_checkpoint(block, parameter_version), x, use_reentrant=
 - `HMC_A3_FUSED_RECOMPUTE=1` 为符合条件的 BF16 SwiGLU Push 准备重算与反向共用的工作区。非重入场景可在上述示例中使用 `ReplayCheckpoint(parameter_version, defer_forward_copies=True, defer_expert_recompute=True)`。保留原前向的物理路由，推迟专家重算到反向，需要 FC2 后加权和匹配的 v5 算子。核对实际融合启动次数与回传精度。
 - 在融合路径中，`HMC_A3_RECOMPUTE_GRADIENT_ROWS` 可取 `0`（默认两遍）、`1` 或 `3`（单遍批量行数）。三行超出片上缓冲区时使用一行。`HMC_A3_W13_REMOTE_FIRST=1` 只调整活跃 FP32 分带的远端 W13 任务顺序。`HMC_A3_RECOMPUTE_EARLY_DA=1` 用于非批量调度且每 rank 至多 32 个本地专家时的就绪信号实验，`HMC_A3_RECOMPUTE_RELAX_AIV_BARRIER=1` 仅在该信号生效时参与调度。
 
-内部 `shadow_push_quotas` 仅用于单机 EP16、E96/E128、Top-K 8 的 BF16 MTE 逐源对账。设备输出不会替换训练的 Host 计划。评估时分别报告设备搜索与制表、Host 准备时间和完整前反向耗时。
+### 有界设备规划
+
+`HMC_A3_DEVICE_PLANNER=4096,49152` 表示每个源至多输入 4096 个 token，每个目的 rank 至多接收 49152 行。两个值是调用方保证的执行容量。只在已查明输入上界的独立进程中试用。**超出任一容量、全组输入检查失败或非重入重算投票失配时，设备异步报错并终止该次运行**。请重启进程，取消这个开关或修正输入。需要在容量约束内重新求解时，使用 `receive_capacity_percent`。
+
+- 适用于单机 EP16、96 或 128 个专家、Top-K 8 的内置 BF16 MTE Push 自动规划，20 或 24 个 Cube 核。启用自动 token、融合梯度分带和常规排列，关闭 `batch_experts`、FC2 前概率加权、Indexed Push 和 Tensor Dump。源端上界最多 16384。矩阵大小须满足 32 字节对齐，行数和元素偏移须满足现有 INT32 范围。自定义策略、硬接收上限及不匹配的静态几何仍走原路径。
+- 每次调用在设备上用 `shadow_push_quotas` 相同的十个候选生成逐源配额，并按配置的借槽上限预留物理宽度。即使无借槽也绑定该宽度，仍使用自适应 SHMEM。按活跃边分配 AIV 发布权重。原属卡在本次租约中复用空闲的客卡梯度区，FP32 保持对端与槽顺序，BF16 按原属专家稳定分组。保留每次调用的角色和映射，在 bank 重建后重新解析对端地址。
+- 无权重快照预算的非重入重算在设备核验有序 ID、显式计数、流和参数版本。延迟重算还校验保存的输出和概率。重入或带快照预算时保留 Host 投票。传入的 `tokens_per_expert` 仍须准确匹配最终 Top-K。
+- 环境变量只在创建资源前读取。在同一进程对照请核对实际 `device_routes`、`device_publications` 和 `device_gradient_tables` 增量。设备制表耗时和整层、整步耗时分开统计。
 
 ## 诊断、验证与旧接口迁移
 

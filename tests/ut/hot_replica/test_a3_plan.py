@@ -17,7 +17,7 @@ from hyper_multicore.modules.mega_moe.hot_replica.planner import receive
 from hyper_multicore.modules.mega_moe.hot_replica.planner.plan import ExpertReplicaConfig
 
 _SOURCE = """
-#include "a3_plan.h"
+#include "a3_roles.h"
 using namespace A3Plan;
 extern "C" void quotas(const int *wire, int *rows, int experts, int cores, int setup,
                        bool training, int budget, int limit) {
@@ -27,6 +27,16 @@ extern "C" void quotas(const int *wire, int *rows, int experts, int cores, int s
   }
   for (int i = 0; i < kRanks; ++i) {
     Lower(wire, plans, rows + i * kRowWords, scratch, experts, i);
+  }
+}
+
+extern "C" void render(const int *wire, const int *rows, int rank, int home, int slots,
+                       bool bf16, int *role, int *order) {
+  Roles(rows, role, rank, home, slots, bf16);
+  auto source = wire + rank * (kRanks * home + 3);
+  for (int i = 0; i < source[1] * 8; i += 2048) {
+    SortedTile(rows, source + 3, order + i, rank, kRanks * home,
+               home + slots, i, Min(i + 2048, source[1] * 8));
   }
 }
 """
@@ -46,11 +56,18 @@ class TestA3Plan(unittest.TestCase):
             subprocess.run([compiler, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC",
                             "-I", str(source), "-x", "c++", "-", "-shared", "-o", str(path)],
                            input=_SOURCE, check=True, text=True)
-            cls.quotas = ctypes.CDLL(str(path)).quotas
+            library = ctypes.CDLL(str(path))
+            cls.quotas = library.quotas
             cls.quotas.restype = None
             matrix = np.ctypeslib.ndpointer(dtype=np.int32, ndim=2, flags="C_CONTIGUOUS")
             cls.quotas.argtypes = [matrix, matrix, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                   ctypes.c_bool, ctypes.c_int, ctypes.c_int]
+
+            cls.render = library.render
+            cls.render.restype = None
+            vector = np.ctypeslib.ndpointer(dtype=np.int32, ndim=1, flags="C_CONTIGUOUS")
+            cls.render.argtypes = [matrix, matrix, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                   ctypes.c_bool, vector, vector]
 
     def plan_quotas(self, wire, cores, setup, training, budget, limit, serial):
         rows = np.empty((16, 280), np.int32)
@@ -102,6 +119,42 @@ class TestA3Plan(unittest.TestCase):
         used = int((slots[:, cfg.home_experts:] >= 0).sum())
         header = [1, width, used, int(quotas.sum((0, 2)).max()), 0, 0, 0, 0]
         np.testing.assert_array_equal(rows[:, :8], np.tile(header, (16, 1)))
+
+    def test_physical_occurrences_and_band_order(self):
+        """Exercise padding, empty slots and fully remote owners in both band protocols."""
+        for home in (6, 8):
+            for slots in (1, home):
+                wire = np.zeros((16, 16 * home + 3), np.int32)
+                wire[:, 1] = wire[:, 3:11] = 4097
+                wire[-1] = 0
+                rows = self._plan(wire, budget=slots)
+                self.assertGreater(rows[0, 2], 1)
+                width = home + slots
+                logical = rows[:, 8:8 + width].ravel()
+                physical = np.argsort(logical, kind="stable")
+                for rank in range(16):
+                    with self.subTest(home=home, slots=slots, rank=rank):
+                        count = rows[:, 24 + 16 * rank:24 + 16 * rank + width].ravel()
+                        ordered = np.repeat(physical, count[physical])
+                        ids = np.full(8 * wire[rank, 1], -1, np.int32)
+                        guests = rows[:, 8 + home:8 + width]
+                        owned = [(r, s, e % home) for r, row in enumerate(guests)
+                                 for s, e in enumerate(row) if e >= 0 and e // home == rank]
+                        recv = [e // home for e in guests[rank]]
+                        touched = sorted({e for _, _, e in owned})
+                        mapping = [touched.index(e) + 1 if e in touched else 0 for e in range(home)]
+                        empty = sum(1 << j for j, e in enumerate(touched) if not rows[rank, 24 + e::16].any())
+                        active = sum(x >= 0 for x in recv)
+                        self.assertFalse(owned and active)
+                        for bf16 in (False, True):
+                            role = np.empty(536, np.int32)
+                            self.render(wire, rows, rank, home, slots, bf16, role, ids)
+                            np.testing.assert_array_equal(ids, ordered)
+                            edges = sorted(owned, key=lambda t: t[2]) if bf16 else owned
+                            last = {t[2]: j for j, t in enumerate(edges)}
+                            words = [v for j, t in enumerate(edges) for v in (*t, int(last[t[2]] == j))]
+                            expected = [len(owned), active, home, slots, empty, 0, 0, 0, *words, *mapping, *recv]
+                            np.testing.assert_array_equal(role[:len(expected)], expected)
 
     def test_full_guest_keeps_equal_peak_prefixes(self):
         """Several donors share a peak. Only the last move reduces it."""

@@ -357,10 +357,14 @@ class ExpertWeightBinding:
     gradient_storage: tuple = ()
     execution_mode: InitVar[ReplicaExecutionMode] = ReplicaExecutionMode.STAGED
     fused_slots: InitVar[int | None] = None
+    device_role: torch.Tensor | None = None
 
     def __post_init__(self, execution_mode, fused_slots):
         self._mode = execution_mode
-        self.edges = self.pool.pipeline.plan(self.placement, fused_slots) if self.fused else None
+        if self.device_role is not None:
+            self.edges = (fused_slots, (), ())
+        else:
+            self.edges = self.pool.pipeline.plan(self.placement, fused_slots) if self.fused else None
 
     @property
     def mode(self) -> ReplicaExecutionMode:
@@ -379,8 +383,8 @@ class ExpertWeightBinding:
 
     @property
     def owns_returns(self) -> bool:
-        """Report whether this rank merges remote partial gradients."""
-        return self.fused and bool(self.edges[2])
+        """Reserve merge workers for possible owners until the device resolves their role."""
+        return self.fused and (self.device_role is not None or bool(self.edges[2]))
 
     def acquire(
         self, weights: tuple[torch.Tensor, ...], *, backward: bool = False, replay_snapshot=None,
