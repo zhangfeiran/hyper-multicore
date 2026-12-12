@@ -181,3 +181,62 @@ def test_share_matches_exhaustive_legal_cuts():
                         assert copies.tolist() == [-1, 0] and int(keep[1]) == expected
                     else:
                         assert copies.tolist() == [-1, -1]
+
+
+def test_selective_reduces_only_a_unique_feasible_peak(monkeypatch):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import replica_share_mask
+
+    name = "HYPER_MULTICORE_A5_MX_REPLICA_SHARE"
+    monkeypatch.delenv(name, raising=False)
+    assert replica_share_mask() == 0
+    monkeypatch.setenv(name, "selective")
+    flags = replica_share_mask()
+    assert flags == 3 << 13
+    # The coldest peer is remote. The next one has no MTE link to the owner.
+    counts = torch.diag(torch.tensor([512, 0, 32, 64]))
+    links = [[{i, j} != {0, 2} for j in range(4)] for i in range(4)]
+    topology = dict(nodes=(0, 1, 0, 0), edges=links)
+    for mode in (0, 1 << 14):
+        assert _render(counts, 512, flags=mode, **topology)[0] == [-1] * 4
+    copies, physical = _render(counts, 512, flags=flags, **topology)
+    assert copies == [-1, -1, -1, 0]
+    assert physical.sum((0, 2)).tolist() == [320, 0, 32, 256]
+    assert _render(counts, 512, flags=flags, nodes=(0, 1, 1, 1))[0] == [-1] * 4
+
+
+@pytest.mark.parametrize("loads", [(0, 0), (256, 256), (256, 192), (64, 0), (1, 0), (320, 320, 0)])
+def test_selective_declines_ties_and_non_improving_moves(loads):
+    copies, physical = _render(torch.diag(torch.tensor(loads)), 512, flags=3 << 13)
+    assert copies == [-1] * len(loads)
+    assert physical.sum((0, 2)).tolist() == list(loads)
+
+
+def test_selective_preserves_required_edges_even_when_peak_cannot_be_reduced():
+    counts = torch.diag(torch.tensor([576, 576, 192, 64, 128, 0]))
+    for cap in (256, 512):
+        expected, original = _render(counts, cap, flags=1 << 14)
+        actual, physical = _render(counts, cap, flags=3 << 13)
+        assert actual == expected
+        assert (physical.sum((0, 2)).max().item() <= cap) == (cap == 512)
+        torch.testing.assert_close(physical, original)
+
+
+def test_selective_agrees_with_exhaustive_peak_feasibility():
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import _cpu_replica_plan
+
+    for rows in (0, 1, 63, 64, 65, 127, 128, 129, 320, 511):
+        for other in (0, 32, 64, 127):
+            peak = rows + other
+            for cold in (0, 1, 64, 127, peak - 1):
+                if not 0 <= cold < peak:
+                    continue
+                counts = torch.tensor([[rows, other, cold, 0], [0] * 4], dtype=torch.int32)
+                copies, keep = _cpu_replica_plan(counts, (0, 0), (), 2, 640, 3 << 13)
+                legal = {i: [k for k in range(0, size, 64) if cold + size - k < peak]
+                         for i, size in enumerate((rows, other))}
+                expert = max((i for i in legal if legal[i]), key=lambda i: (rows, other)[i], default=-1)
+                assert copies.tolist() == [-1, expert]
+                if expert >= 0:
+                    size = (rows, other)[expert]
+                    assert int(keep[1]) == min(legal[expert],
+                                               key=lambda k: (abs(peak - cold - 2 * (size - k)), -k))

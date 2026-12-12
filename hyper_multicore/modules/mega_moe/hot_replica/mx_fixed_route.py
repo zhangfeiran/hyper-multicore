@@ -11,12 +11,15 @@ from hyper_multicore.torch import ops as multicore_ops
 from ..route import _upload_route_tensor
 
 
+_OPTIONAL_EDGE = 1 << 13
 _BALANCED = 1 << 14
 
 
 def replica_share_mask():
     """Include the quota policy in the all-rank agreement on the count wire."""
     policy = os.environ.get("HYPER_MULTICORE_A5_MX_REPLICA_SHARE")
+    if policy == "selective":
+        return _BALANCED | _OPTIONAL_EDGE
     return _BALANCED if policy == "balanced" else 0
 
 
@@ -85,6 +88,10 @@ def _cpu_replica_plan(counts, nodes, access, home, cap, flags=0):
     loads = [sum(totals[i:i + home]) for i in range(0, len(totals), home)]
     copies = [-1] * len(nodes)
     prefixes = [torch.iinfo(torch.int32).max] * len(nodes)
+    if flags & _OPTIONAL_EDGE:
+        peak = max(loads)
+        if 0 < peak <= cap and loads.count(peak) == 1:
+            cap = peak - 1
 
     def candidate(owner, guest):
         if access and not access[owner][guest]:
