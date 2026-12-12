@@ -58,7 +58,7 @@ class TestA3Plan(unittest.TestCase):
         return rows
 
     def _plan(self, wire, *, cores=24, training=True, budget=6, limit=None):
-        with patch.object(native, "load_native_extension", return_value=self):
+        with patch.object(native, "load_bridge", return_value=self):
             return native.shadow_push_quotas(wire, hidden=5120, intermediate=1792, cores=cores,
                                              training=training, budget=budget, limit=limit)
 

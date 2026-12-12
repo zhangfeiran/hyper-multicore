@@ -14,18 +14,9 @@
 # ============================================================================
 """Publish owner weights and fill borrowed expert slots."""
 
-from functools import lru_cache
-from types import ModuleType
-
 import torch
 
-from .native import load_native_extension
-
-
-@lru_cache(maxsize=1)
-def load_bridge() -> ModuleType:
-    """Load the selected Torch/PTA adapter's expert-transfer bridge."""
-    return load_native_extension("_hot_replica_shared_bridge")
+from .native import load_bridge
 
 
 def prefetch_banks(

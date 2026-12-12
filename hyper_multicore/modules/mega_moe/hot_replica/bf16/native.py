@@ -95,6 +95,12 @@ def load_native_extension(name: str) -> ModuleType:
     return module
 
 
+@lru_cache(maxsize=1)
+def load_bridge() -> ModuleType:
+    """Load the selected Torch/PTA adapter's private HotReplica bridge."""
+    return load_native_extension("_hot_replica_shared_bridge")
+
+
 def shadow_push_quotas(wire, *, hidden: int, intermediate: int, cores: int, training: bool, budget: int,
                        limit: int | None = None, serial: bool = False):
     """Compare a single-node EP16 K8 BF16 MTE plan without changing execution.
@@ -111,5 +117,4 @@ def shadow_push_quotas(wire, *, hidden: int, intermediate: int, cores: int, trai
     # The kernel compares integral savings in 1/177-row units strictly against
     # the setup charge. Every possible saving is below INT32_MAX.
     threshold = min(int(177 * costs.setup), 2**31 - 1)
-    bridge = load_native_extension("_hot_replica_shared_bridge")
-    return bridge.plan_quotas(wire, cores, threshold, training, budget, -1 if limit is None else limit, serial)
+    return load_bridge().plan_quotas(wire, cores, threshold, training, budget, -1 if limit is None else limit, serial)
