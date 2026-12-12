@@ -208,24 +208,10 @@ PyObject *BuildLayoutResult(const PushLayout &layout, int rank) {
 }
 
 PyObject *MakeLayout(const SelectInputs &inputs, const PrefixSelection &selection, const LayoutRequest &request,
-                     int budget, const PrefixScore &score) {
-  // None delegates to the full reference (including mandatory capacity repair).
-  // An empty tuple denotes an admitted, zero-replica home plan.
-  if (selection.moves.empty()) {
-    if (!selection.has_best) Py_RETURN_NONE;
-    return PyTuple_New(0);
-  }
+                     int budget) {
+  if (selection.moves.empty()) return PyTuple_New(0);
   const int ranks = inputs.nodes.size();
   const int home = inputs.weights.size() / ranks;
-  if (request.rank < 0 || request.rank >= ranks || request.hidden < 1 || request.alignment != 512 ||
-      ranks * inputs.weights.size() > 16384 || budget > home) Py_RETURN_NONE;
-  Rows totals(inputs.weights.size());
-  for (const auto &source : inputs.counts) {
-    // Bound the two temporary maps to 2 MiB per rank even for direct calls.
-    if (std::accumulate(source.begin(), source.end(), int64_t{0}) > (1 << 18)) Py_RETURN_NONE;
-    for (size_t e = 0; e < totals.size(); ++e) totals[e] += source[e];
-  }
-  if (totals != inputs.weights) Py_RETURN_NONE;
   std::vector<int> occupied(ranks);
   int guest = 1;
   for (const auto &move : selection.moves) {
@@ -233,15 +219,103 @@ PyObject *MakeLayout(const SelectInputs &inputs, const PrefixSelection &selectio
   }
   PushLayout layout(ranks, home, guest);
   layout.Distribute(inputs.counts, inputs.nodes, inputs.weights, selection.moves);
-  if (score.capacity >= 0 && *std::max_element(layout.loads.begin(), layout.loads.end()) > score.capacity) {
-    Py_RETURN_NONE;
-  }
   if (!layout.Pack(request.rank, request.hidden, request.alignment)) Py_RETURN_NONE;
   layout.MakeMapping(inputs.counts[request.rank], request.rank, request.indexed);
   return BuildLayoutResult(layout, request.rank);
 }
 
-PyObject *Select(PyObject *args, const LayoutRequest *layout) {
+// Match receive._search_levels for the automatic policy. Keep the first
+// heaviest donor, order peers by link cost followed by load, and retain the
+// earliest minimum. A change of policy can still use select_prefix unchanged.
+Rows AutomaticTargets(const Rows &loads, const Rows &nodes, const PhasePrices &phases,
+                      double multiplier, const PrefixScore &score) {
+  const int ranks = loads.size();
+  const int64_t total = std::accumulate(loads.begin(), loads.end(), int64_t{0});
+  const auto peak = std::max_element(loads.begin(), loads.end());
+  const auto mean = (total + ranks - 1) / ranks;
+  if ((*peak - mean) * score.compute <= score.setup) return {};
+  const int donor = peak - loads.begin();
+  std::vector<std::pair<double, int64_t>> peers;
+  for (int r = 0; r < ranks; ++r) {
+    if (r != donor) peers.emplace_back(nodes[r] == nodes[donor] ? 1. : multiplier, loads[r]);
+  }
+  std::sort(peers.begin(), peers.end());
+  int best = 0;
+  int64_t sum = *peak;
+  double sent = 0., delta = 0.;
+  Rows levels(ranks), targets{mean};
+  for (int k = 1; k < ranks; ++k) {
+    const auto [charge, load] = peers[k - 1];
+    sent += charge;
+    sum += load;
+    levels[k] = std::max(mean, (sum + k) / (k + 1));
+    const double cost = (levels[k] - *peak) * score.compute + score.setup + TransferCost(sent, charge, phases);
+    if (cost < delta) {
+      delta = cost;
+      best = k;
+    }
+  }
+  auto append = [&](int64_t value) {
+    if (std::find(targets.begin(), targets.end(), value) == targets.end()) targets.push_back(value);
+  };
+  if (best != 0) {
+    for (int k : {best, best - 1, best + 1}) {
+      if (k > 0 && k < ranks) append(levels[k]);
+    }
+  }
+  append((*peak + mean) / 2);
+  return targets;
+}
+
+bool ReadPushCounts(PyObject *wire, int ranks, int experts, SelectInputs *inputs) {
+  const Py_ssize_t length = ranks * experts * sizeof(int32_t);
+  if (!PyBytes_CheckExact(wire) || PyBytes_GET_SIZE(wire) != length) return false;
+  const char *data = PyBytes_AS_STRING(wire);
+  inputs->counts.resize(ranks);
+  inputs->weights.resize(experts);
+  for (auto &source : inputs->counts) {
+    source.resize(experts);
+    int remaining = 1 << 18;  // Bound the large row maps to 2 MiB on each rank.
+    for (int e = 0; e < experts; ++e) {
+      int32_t n;
+      std::memcpy(&n, data, sizeof(n));
+      data += sizeof(n);
+      if (n < 0 || n > remaining) return false;
+      source[e] = n;
+      inputs->weights[e] += n;
+      remaining -= n;
+    }
+  }
+  return true;
+}
+
+PyObject *Choose(SelectInputs &inputs, int ranks, int slots, double multiplier, const PrefixScore &score,
+                 bool search_single_slot, const LayoutRequest *layout) {
+  const auto loads = HomeLoads(inputs.weights, inputs.weights.size() / ranks, ranks);
+  if (layout) {
+    inputs.targets = AutomaticTargets(loads, inputs.nodes, inputs.phases, multiplier, score);
+    if (inputs.targets.empty()) return PyTuple_New(0);
+  }
+  const auto peak = *std::max_element(loads.begin(), loads.end());
+  PrefixSelection selection{peak, peak, score.capacity < 0, {0., 0, 0., 0, peak}, {}};
+  const int compare_ranks = search_single_slot && slots > 1 ? ranks : 0;
+  for (const auto target : inputs.targets) {
+    for (const int budget : {slots, 1}) {
+      auto moves = SearchPrefixes(inputs.weights, loads, inputs.nodes, inputs.counts,
+                                  budget, target, multiplier, inputs.phases);
+      int width = 0;
+      if (!ConsiderPrefixes(std::move(moves), compare_ranks, slots, score, inputs.phases, &selection, &width)) {
+        Py_RETURN_NONE;
+      }
+      if (width <= 1) break;
+    }
+  }
+  if (layout) return MakeLayout(inputs, selection, *layout, slots);
+  return BuildPrefixResult(selection);
+}
+}  // namespace
+
+PyObject *SelectPrefix(PyObject *, PyObject *args) {
   PyObject *totals, *matrix, *levels, *topology, *phase_tuple;
   int ranks, slots, quantum, search_single_slot;
   PrefixScore score;
@@ -256,44 +330,44 @@ PyObject *Select(PyObject *args, const LayoutRequest *layout) {
       if (PyErr_Occurred()) return nullptr;
       Py_RETURN_NONE;
     }
-    const auto loads = HomeLoads(inputs.weights, inputs.weights.size() / ranks, ranks);
-    const auto peak = *std::max_element(loads.begin(), loads.end());
-    PrefixSelection selection{peak, peak, score.capacity < 0, {0., 0, 0., 0, peak}, {}};
-    const int compare_ranks = search_single_slot && slots > 1 ? ranks : 0;
-    for (const auto target : inputs.targets) {
-      for (const int budget : {slots, 1}) {
-        auto moves = SearchPrefixes(inputs.weights, loads, inputs.nodes, inputs.counts,
-                                    budget, target, multiplier, inputs.phases);
-        int width = 0;
-        if (!ConsiderPrefixes(std::move(moves), compare_ranks, slots, score, inputs.phases, &selection, &width)) {
-          Py_RETURN_NONE;
-        }
-        if (width <= 1) break;
-      }
-    }
-    if (layout) return MakeLayout(inputs, selection, *layout, slots, score);
-    return BuildPrefixResult(selection);
+    return Choose(inputs, ranks, slots, multiplier, score, search_single_slot, nullptr);
   } catch (const std::bad_alloc &) {
     return PyErr_NoMemory();
   }
 }
 
-}  // namespace
-
-PyObject *SelectPrefix(PyObject *, PyObject *args) { return Select(args, nullptr); }
-
-PyObject *SelectPushLayout(PyObject *, PyObject *args) {
-  PyObject *query;
+PyObject *SelectPushWire(PyObject *, PyObject *args) {
+  PyObject *wire, *topology, *phases;
+  int ranks, experts, slots, search_single_slot;
+  double multiplier;
   LayoutRequest request{};
-  if (!PyArg_ParseTuple(args, "O!iiip", &PyTuple_Type, &query, &request.rank, &request.hidden,
-                        &request.alignment, &request.indexed)) return nullptr;
-  return Select(query, &request);
+  PrefixScore score{};
+  score.capacity = -1;
+  if (!PyArg_ParseTuple(args, "OiiiOOdddpiiip", &wire, &ranks, &experts, &slots, &topology, &phases,
+                        &multiplier, &score.compute, &score.setup, &search_single_slot, &request.rank,
+                        &request.hidden, &request.alignment, &request.indexed)) return nullptr;
+  if (ranks < 1 || ranks > 128 || experts < ranks || experts > 4096 || experts % ranks ||
+      ranks * experts > 16384 || slots <= 0 || slots > experts / ranks ||
+      request.rank < 0 || request.rank >= ranks || request.hidden < 1 || request.alignment != 512 ||
+      !std::isfinite(multiplier) || !std::isfinite(score.compute) || !std::isfinite(score.setup)) Py_RETURN_NONE;
+  try {
+    SelectInputs inputs;
+    if (!ReadBoundedTuple(topology, ranks, INT64_MAX, &inputs.nodes) ||
+        inputs.nodes.size() != static_cast<size_t>(ranks) || !ReadPhases(phases, &inputs.phases) ||
+        !ReadPushCounts(wire, ranks, experts, &inputs)) {
+      if (PyErr_Occurred()) return nullptr;
+      Py_RETURN_NONE;
+    }
+    return Choose(inputs, ranks, slots, multiplier, score, search_single_slot, &request);
+  } catch (const std::bad_alloc &) {
+    return PyErr_NoMemory();
+  }
 }
 }  // namespace ReplicaHost
 
 namespace {
 PyMethodDef methods[] = {
-  {"select_push_layout", ReplicaHost::SelectPushLayout, METH_VARARGS, "Render the selected A3 Push prefix."},
+  {"select_push_wire", ReplicaHost::SelectPushWire, METH_VARARGS, "Render the selected A3 Push prefix."},
   {"select_prefix", ReplicaHost::SelectPrefix, METH_VARARGS, "Choose a capacity-legal prefix across target loads."},
   {nullptr, nullptr, 0, nullptr},
 };

@@ -105,6 +105,7 @@ class TestHotReplicaPlacement(unittest.TestCase):
                 receive.load_replica_planner(library)
             receive.load_replica_planner(library)
             self._check_native_push_layout()
+            self._check_automatic_wire()
             for case in range(80):
                 counts = tuple(tuple(rng.randrange(12) for _ in range(12)) for _ in range(4))
                 totals = tuple(map(sum, zip(*counts)))
@@ -160,12 +161,51 @@ class TestHotReplicaPlacement(unittest.TestCase):
         fallback.assert_called_once()
         self.assertEqual(bounded.packed_calls, 3)
 
+    def _check_automatic_wire(self):
+        """Keep the Host water levels, topology order, byte bounds and fallback exact."""
+        rng = np.random.default_rng(234)
+        for i in range(40):
+            ranks, home = (4, 5) if i % 2 else (8, 4)
+            nodes = tuple(r // 2 for r in range(ranks))
+            rank = i % ranks
+            mult = (1., .5, 2., 1.25)[i % 4]
+            planner = HotReplicaPlanner(cross_node_cost=mult)
+            budget = (1, 3, home)[i % 3]
+            prices = receive.ReplicaCost(float(i), ((2.5, 3.), (1., .5)), search_single_slot=True)
+            wire = rng.integers(0, 21, (ranks, ranks * home + 3), dtype=np.int32)
+            wire[:, 3:3 + home] += i % 6 * 5
+            counts = wire[:, 3:]
+            spec = MegaMoeSpec(4096, 128, 32, ranks * home, 1, 1., 4096, ranks, None, rank, 24)
+            bp = BoundedPlacement(spec, nodes=nodes, replica_slots_per_rank=budget)
+            args = planner, counts, prices, None, torch.device("cpu"), int(counts.sum(1).max()), i % 3 == 0
+            with self.subTest(i=i), patch.object(receive, "_backend", None):
+                expected = bp._render(*args)
+            bp.packed_push = True
+            actual = bp._render(*args)
+            self.assertEqual(bp.packed_calls, 1)
+            if expected is None:
+                self.assertIsNone(actual)
+            else:
+                self._assert_same_geometry(actual, expected)
+        for invalid in (-1, 2**18 + 1):
+            counts[-1, -1] = invalid
+            self.assertIsNone(receive.select_push_layout(
+                counts, bp.config, nodes, prices, limit=None, cross_node_cost=mult,
+                rank=rank, hidden=128, alignment=512, indexed=False,
+            ))
+        with patch.object(receive, "_backend", SimpleNamespace(PLANNER_ABI=3)):
+            self.assertIsNone(receive.select_push_layout(
+                np.zeros_like(counts), bp.config, nodes, prices, limit=None, cross_node_cost=mult,
+                rank=rank, hidden=128, alignment=512, indexed=False,
+            ))
+
     def _assert_same_geometry(self, actual, expected):
         for field in ("owners", "owner_rows", "width", "local", "peak", "published_slots"):
             self.assertEqual(getattr(actual, field), getattr(expected, field))
         for field in ("copies", "sorted_ids", "counts"):
             torch.testing.assert_close(getattr(actual, field), getattr(expected, field), atol=0, rtol=0)
-        for h in (1, 5120):
+        self.assertEqual(actual.metadata._elements[0], expected.metadata._elements[0])
+        for h in (1, expected.metadata._elements[0]):
             route = actual.metadata.for_kernel(h)
             ref = expected.metadata.for_kernel(h)
             for field, value in vars(ref).items():
