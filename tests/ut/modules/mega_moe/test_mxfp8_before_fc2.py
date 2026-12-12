@@ -5,6 +5,7 @@ import struct
 
 import pytest
 
+from hyper_multicore.diagnostics.common.graph import validate_mega_kernel_diagnostic_contract
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.schedule import explain_schedule
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
@@ -37,6 +38,8 @@ def test_auxiliary_ports_do_not_replace_replica_records(forward, guests):
                    packed_input=forward, packet_row_offsets=forward, packet_fold_empty=forward)
     plain = build_mxfp8_runtime(replace(spec, apply_probs_before_fc2=False), **options)
     weighted = build_mxfp8_runtime(spec, **options)
+    for runtime in (plain, weighted):
+        validate_mega_kernel_diagnostic_contract(runtime.graph, runtime.config, 68)
     assert plain.buffer_count == ((32 if guests else 27) if forward else (41 if guests else 33))
     assert weighted.buffer_count == plain.buffer_count + 2
     assert plain.gmm_descriptors == weighted.gmm_descriptors

@@ -13,7 +13,7 @@
 # limitations under the License.
 # ============================================================================
 """Compose forward/backward expert DAGs from standard MX mathematical tasks."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from hyper_multicore.modules.mega_moe.numerics import validate_mxfp8_activation
 from hyper_multicore.scheduler.config import (EVENT_INVALID_ID, TaskAiCoreType, TaskDescC, TaskSplitValue, TaskType,
@@ -293,7 +293,13 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
         if stride and (op.name == 'dispatch' or (op.name == 'combine' and not forward)):
             payload = (MegaMoeTransportPayload.TOKENS_WITH_PROBABILITIES if op.name == 'dispatch'
                        else MegaMoeTransportPayload.TOKENS_WITH_PROBABILITY_GRADIENTS)
-            descriptor = ProbabilityLayout(stride, probability_port).descriptor()
+            # The auxiliary output shares the token task's completion credit.
+            # Declare the same physical operand on the profiler graph after tiling.
+            layout = ProbabilityLayout(stride, probability_port)
+            op.outputs.append(layout.tensor_spec())
+            op.param_positions.append(probability_port)
+            op.split_spec = replace(op.split_spec, split_output_dims=[*op.split_spec.split_output_dims, -1])
+            descriptor = layout.descriptor()
             for index in range(start, values.pre_task_num):
                 task = cfg.all_tasks[index]
                 task.outputs[1] = descriptor
