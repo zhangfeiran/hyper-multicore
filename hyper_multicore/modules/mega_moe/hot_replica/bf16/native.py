@@ -25,7 +25,7 @@ from types import ModuleType
 from hyper_multicore._loader import query_npu_arch, validate_native_compatibility
 from hyper_multicore._native_manifest import HOT_REPLICA_BF16_TARGETS, SHMEM_DEPENDENCIES, select_shmem_backend
 
-from ..planner.receive import load_replica_planner
+from ..planner.receive import bf16_cost, load_replica_planner
 
 
 @lru_cache(maxsize=None)
@@ -93,3 +93,23 @@ def load_native_extension(name: str) -> ModuleType:
     spec.loader.exec_module(module)
     sys.modules[module_name] = module
     return module
+
+
+def shadow_push_quotas(wire, *, hidden: int, intermediate: int, cores: int, training: bool, budget: int,
+                       limit: int | None = None, serial: bool = False):
+    """Compare a single-node EP16 K8 BF16 MTE plan without changing execution.
+
+    Rows are destination-major. Words 0..3 are status, compact width, number
+    of edges and peak. Words 8..23 hold expert IDs, then 16 source quota rows
+    of 16 slots each. Only status 1 is a valid plan. Status -1 rejects an
+    invalid/unsupported wire, -2 proves capacity below mean and -3 defers the
+    hard limit to the unrestricted Host search. No device readback here.
+    """
+    if limit is not None and (type(limit) is not int or not 0 <= limit < 2**31):
+        raise ValueError("limit must be a nonnegative int32 row count")
+    costs = bf16_cost(hidden, intermediate, cores, training, search_single_slot=True)
+    # The kernel compares integral savings in 1/177-row units strictly against
+    # the setup charge. Every possible saving is below INT32_MAX.
+    threshold = min(int(177 * costs.setup), 2**31 - 1)
+    bridge = load_native_extension("_hot_replica_shared_bridge")
+    return bridge.plan_quotas(wire, cores, threshold, training, budget, -1 if limit is None else limit, serial)

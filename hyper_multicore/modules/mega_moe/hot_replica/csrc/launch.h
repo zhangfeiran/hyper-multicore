@@ -17,3 +17,7 @@ extern "C" ASCEND_HOT_REPLICA_EXPORT int hmc_hot_replica_prefetch_weight_kernel_
 extern "C" ASCEND_HOT_REPLICA_EXPORT int launch_a3_ordered_replica_route_v2(
     void* stream, void* ids, void* hist, void* payload, void* inverse, void* sorted,
     int rows, int flags, int input_bytes, int experts, int top_k);
+
+extern "C" ASCEND_HOT_REPLICA_EXPORT int launch_a3_replica_plan(
+    void* stream, void* wire, void* plans, void* rows, int experts,
+    int cores, int setup, bool training, int budget, int limit, bool serial);

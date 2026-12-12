@@ -7,6 +7,7 @@
 #include <torch_npu/csrc/core/npu/NPUCachingAllocator.h>
 #include <torch_npu/csrc/framework/OpCommand.h>
 #include "shmem.h"   // NOLINT(build/include_subdir)
+#include "csrc/a3_plan.h"
 #include "csrc/launch.h"
 
 static void check_runtime(int64_t rank, int64_t ranks) {
@@ -87,7 +88,33 @@ static std::tuple<at::Tensor, at::Tensor, at::Tensor> ordered_route(
     return {payload, inverse, order};
 }
 
+// Private shadow operator. The output contains no Host pointers or allocations
+// for execution. All status checks and comparisons may stay on the device.
+static at::Tensor plan_quotas(const at::Tensor& wire, int cores, int setup, bool training,
+                              int budget, int limit, bool serial) {
+    constexpr int ranks = A3Plan::kRanks;
+    TORCH_CHECK(wire.device().type() == c10::DeviceType::PrivateUse1 && wire.dim() == 2 &&
+                wire.scalar_type() == at::kInt && wire.is_contiguous() && wire.size(0) == ranks &&
+                (wire.size(1) == 99 || wire.size(1) == 131), "Expected an EP16 E96/E128 NPU int32 count wire");
+    const int experts = wire.size(1) - 3;
+    TORCH_CHECK((cores == 20 || cores == 24) && setup >= 0 && budget >= 0 && budget <= experts / ranks &&
+                limit >= -1, "Invalid A3 planner geometry or budget");
+    c10::DeviceGuard guard(wire.device());
+    auto candidates = at::empty({A3Plan::kCandidates, A3Plan::kCandidateWords}, wire.options());
+    auto rows = at::empty({ranks, A3Plan::kRowWords}, wire.options());
+    const auto stream = c10_npu::getCurrentNPUStream();
+    const auto handle = stream.stream(false);
+    c10_npu::NPUCachingAllocator::recordStream(wire.storage().data_ptr(), stream);
+    auto run = [=]() -> int {
+        return launch_a3_replica_plan(handle, wire.data_ptr(), candidates.data_ptr(), rows.data_ptr(),
+                                      experts, cores, setup, training, budget, limit, serial);
+    };
+    at_npu::native::OpCommand::RunOpApi("HmcA3ReplicaQuotas", run);
+    return rows;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
+    module.def("plan_quotas", &plan_quotas);
     module.def("ordered_route", &ordered_route);
     module.def("prefetch", &prefetch, pybind11::arg("home"), pybind11::arg("slots"),
                pybind11::arg("copies"), pybind11::arg("rank"), pybind11::arg("ranks"),
