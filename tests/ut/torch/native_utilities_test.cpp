@@ -124,6 +124,18 @@ extern "C" void HmcLaunchSplitReplicaPlan_arch3510(unsigned blocks, void*, uint8
   RecordLaunch(3510);
 }
 
+extern "C" void HmcLaunchSearchReplicaPlan_arch2201(unsigned blocks, void*, uint8_t*, uint8_t*, uint8_t*,
+    uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) {
+  if (blocks != 32) throw std::logic_error("expected 32 independent replica trials");
+  RecordLaunch(2201);
+}
+
+extern "C" void HmcLaunchSearchReplicaPlan_arch3510(unsigned blocks, void*, uint8_t*, uint8_t*, uint8_t*,
+    uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) {
+  if (blocks != 32) throw std::logic_error("expected 32 independent replica trials");
+  RecordLaunch(3510);
+}
+
 extern "C" void HmcLaunchReplicaSlotIds_arch2201(unsigned blocks, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
     int32_t experts, int32_t home, int32_t entries, int32_t tile, int32_t fields, bool wide) {
   if (fields != 3) throw std::logic_error("expected one cut");
@@ -175,11 +187,12 @@ int main(int argc, char** argv) {
     const auto key = c10::DispatchKeySet(c10::DispatchKey::PrivateUse1);
     const bool split = std::string(argv[3]) == "split";
     const bool parallel = std::string(argv[3]) == "parallel" || split;
-    if (std::string(argv[3]) == "logical") {
+    const bool search = std::string(argv[3]) == "search";
+    if (std::string(argv[3]) == "logical" || search) {
       using Ordered = std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>(
           const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
-      auto op = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::logical_replica_route_k64", "")
-                    .typed<Ordered>();
+      auto name = search ? "hyper_multicore::searched_replica_route_k64" : "hyper_multicore::logical_replica_route_k64";
+      auto op = c10::Dispatcher::singleton().findSchemaOrThrow(name, "").typed<Ordered>();
       auto [wire, copies, off, sz] = op.redispatch(key, at::zeros({64, 387}, options), at::zeros({64}, options),
           at::ones({64, 64}, options), 0, 253952, 65536, 4096, 8, 5120);
       if (wire.size(1) != 451 || copies.numel() != 64 || off.numel() != 2 * (4 * 448 + 7) ||
@@ -233,7 +246,7 @@ int main(int argc, char** argv) {
       return 1;
     }
   }
-  const auto expected = std::string(argv[3]) == "logical" && !raised ? 2 : 1;
+  const auto expected = (std::string(argv[3]) == "logical" || std::string(argv[3]) == "search") && !raised ? 2 : 1;
   if (launch_test::launch_calls != expected || launch_test::status_reads != expected ||
       launch_test::callback_status != launch_test::injected_status || raised != (launch_test::injected_status != 0)) {
     std::cerr << "launch status was not propagated to RunOpApi\n";
