@@ -158,8 +158,16 @@ class _MegaMoeExecutionResources:
                 self.spec = replace(self.spec, compact_pull=True)
         reservations = tuple((item, _workspace_layout(item, tensor.dtype)) for item in active_specifications)
         self.heap_manager = _get_heap_manager(self.spec.ep_group, tensor)
+        bank_bytes = 0
+        if mx_placement and device_replica_planner and self.spec.max_receive_rows is not None:
+            # Even an empty device plan publishes the guest slot, so the very
+            # first valid invocation always binds a symmetric MX gradient bank.
+            bank_bytes = MXPlacementResources.initial_bank_bytes(
+                self, tensor, specification.get("replica_slots_per_rank"),
+            )
         added_specifications = self.heap_manager.reserve(
             reservations,
+            initial_bank_bytes=bank_bytes,
             allow_resize=any(item.get("dispatch_mode", "push") == "push" or item.get("auto_tokens", False)
                              for item in active_specifications),
         )

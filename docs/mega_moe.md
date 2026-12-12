@@ -478,7 +478,9 @@ A5 MXFP8 设备副本反向通过 `HYPER_MULTICORE_A5_MX_GRAD_RETURN` 选择 FP3
 其他情况按单组顺序执行。该模式优先使用 UDMA 的 QP1 到 QP4，仅有 MTE 时保持同样的 FP32
 分块次序和读完确认。
 
-后续按 `capacity_growth_factor` 扩容。两种倍率均须为至少 1.0 的有限数。
+有界 MXFP8 设备规划在自动建堆时将首次必用的副本区计入初始容量。运行时仍在使用时
+才注册并绑定副本区，显式 heap 预算保持原有准入检查。后续按 `capacity_growth_factor`
+扩容。两种倍率均须为至少 1.0 的有限数。
 显式 heap 预算不足时，运行时尝试满足本次最小需求，仍不足则报错。
 
 ```python

@@ -121,6 +121,18 @@ def _render_geometry(plan, spec, tokens, plan_tokens, device):
 class MXPlacementResources:
     """Select MXFP8 routes and own their lazy prefetch and FP32 return banks."""
 
+    @staticmethod
+    def initial_bank_bytes(parent, tensor, requested):
+        """Size the mandatory first bank without allocating or binding it."""
+        spec = parent.spec
+        manager = parent.heap_manager
+        pool = MXGradientPool(
+            tensor, spec.ep_group, spec.local_experts, spec.intermediate_size,
+            spec.num_cube_cores, spec.expert_weight_layout, root=manager, access=manager.access,
+            guest_slots=replica_slot_budget(spec.local_experts, requested), device_edges=True,
+        )
+        return pool.allocation_bytes
+
     def __init__(self, parent, *, replica_slots_per_rank=None, dedicated_bank=False, cross_node_cost=None,
                  receive_capacity_percent=None, rank_nodes=(), fixed_replica_experts=None,
                  device_replica_planner=False, mte_edges=()):
