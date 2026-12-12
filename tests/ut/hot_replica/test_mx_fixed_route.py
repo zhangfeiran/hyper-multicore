@@ -240,3 +240,47 @@ def test_selective_agrees_with_exhaustive_peak_feasibility():
                     size = (rows, other)[expert]
                     assert int(keep[1]) == min(legal[expert],
                                                key=lambda k: (abs(peak - cold - 2 * (size - k)), -k))
+
+
+@pytest.mark.parametrize("cap", [448, 512, 640])
+def test_two_pairs_preserves_first_edge_and_its_k64_prefix(monkeypatch, cap):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import replica_share_mask
+
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_REPLICA_SHARE", "two_pairs")
+    flags = replica_share_mask()
+    assert flags == 7 << 13
+    counts = torch.diag(torch.tensor([512, 448, 48, 0]))
+    one, previous = _render(counts, cap, flags=3 << 13)
+    two, actual = _render(counts, cap, flags=flags)
+    assert one == [-1, -1, -1, 0]
+    assert two == [-1, -1, 1, 0]
+    torch.testing.assert_close(actual[:, [0, 3]], previous[:, [0, 3]])
+    assert actual.sum((0, 2)).tolist() == [256, 256, 240, 256]
+
+
+@pytest.mark.parametrize("loads", [(512, 320, 320, 0), (512, 324, 320, 0), (512, 256, 64, 0)])
+def test_second_pair_needs_a_strict_improvement(loads):
+    counts = torch.diag(torch.tensor(loads))
+    copies, actual = _render(counts, 512, flags=7 << 13)
+    assert copies == [-1, -1, -1, 0]
+    assert actual.sum((0, 2)).tolist() == [256, loads[1], loads[2], 256]
+
+
+def test_second_pair_observes_sparse_access_and_node_membership():
+    counts = torch.diag(torch.tensor([512, 448, 32, 64, 128, 0]))
+    links = [[{i, j} != {1, 3} for j in range(6)] for i in range(6)]
+    copies, actual = _render(counts, 512, flags=7 << 13, edges=links, nodes=(0, 1, 0, 1, 1, 0))
+    assert copies == [-1, -1, -1, -1, 1, 0]
+    assert actual.sum((0, 2)).tolist() == [256, 320, 32, 64, 256, 256]
+
+
+def test_two_pairs_does_not_limit_required_matching_or_cover_up_an_overflow():
+    counts = torch.diag(torch.tensor([192, 160, 144, 0, 16, 32]))
+    copies, actual = _render(counts, 128, flags=7 << 13)
+    assert copies == [-1, -1, -1, 0, 1, 2]
+    assert actual.sum((0, 2)).max() <= 128
+    impossible = torch.diag(torch.tensor([576, 513, 448, 256, 64, 0]))
+    inaccessible = [[i != 1 and j != 1 for j in range(6)] for i in range(6)]
+    copies, rejected = _render(impossible, 512, flags=7 << 13, edges=inaccessible)
+    assert sum(k >= 0 for k in copies) == 1
+    assert rejected.sum((0, 2)).max() == 513

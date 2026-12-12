@@ -13,11 +13,14 @@ from ..route import _upload_route_tensor
 
 _OPTIONAL_EDGE = 1 << 13
 _BALANCED = 1 << 14
+_SECOND_EDGE = 1 << 15
 
 
 def replica_share_mask():
     """Include the quota policy in the all-rank agreement on the count wire."""
     policy = os.environ.get("HYPER_MULTICORE_A5_MX_REPLICA_SHARE")
+    if policy == "two_pairs":
+        return _BALANCED | _OPTIONAL_EDGE | _SECOND_EDGE
     if policy == "selective":
         return _BALANCED | _OPTIONAL_EDGE
     return _BALANCED if policy == "balanced" else 0
@@ -93,17 +96,17 @@ def _cpu_replica_plan(counts, nodes, access, home, cap, flags=0):
         if 0 < peak <= cap and loads.count(peak) == 1:
             cap = peak - 1
 
-    def candidate(owner, guest):
+    def candidate(owner, guest, limit=cap):
         if access and not access[owner][guest]:
             return None
-        excess = loads[owner] - cap
+        excess = loads[owner] - limit
         experts = range(owner * home, (owner + 1) * home)
         for expert in sorted(experts, key=totals.__getitem__, reverse=True):
             rows = totals[expert]
             keep = (rows - excess) // 64 * 64
-            if keep >= 0 and rows - keep <= cap - loads[guest]:
+            if keep >= 0 and rows - keep <= limit - loads[guest]:
                 if flags & _BALANCED:
-                    minimum = max(0, (rows + loads[guest] - cap + 63) // 64 * 64)
+                    minimum = max(0, (rows + loads[guest] - limit + 63) // 64 * 64)
                     target = (2 * rows - loads[owner] + loads[guest] + 64) // 128 * 64
                     keep = max(minimum, min(target, keep))
                 return expert, keep
@@ -140,6 +143,22 @@ def _cpu_replica_plan(counts, nodes, access, home, cap, flags=0):
                 else:
                     continue
                 break
+    if flags & _SECOND_EDGE:
+        active = [i for i, expert in enumerate(copies) if expert >= 0]
+        if len(active) == 1:
+            guest = active[0]
+            owner = copies[guest] // home
+            moved = totals[copies[guest]] - prefixes[guest]
+            remaining = [i for i in range(len(nodes)) if i not in (owner, guest)]
+            peak = max((loads[i] for i in remaining), default=0)
+            if max(loads[owner] - moved, loads[guest] + moved) < peak <= cap and loads.count(peak) == 1:
+                donor = loads.index(peak)
+                for dest in sorted(remaining, key=loads.__getitem__):
+                    if nodes[dest] == nodes[donor] and loads[dest] < peak - 1:
+                        edge = candidate(donor, dest, peak - 1)
+                        if edge is not None:
+                            copies[dest], prefixes[dest] = edge
+                            break
     return counts.new_tensor(copies), counts.new_tensor(prefixes)
 
 
