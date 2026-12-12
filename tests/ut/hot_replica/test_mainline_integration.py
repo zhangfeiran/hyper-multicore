@@ -363,3 +363,93 @@ def test_push_geometry_history_reuses_exact_counts_across_layers(monkeypatch):
     assert placement._history_bytes == 128
     placement.clear()
     assert not placement._push_history and placement._history_bytes == 0
+
+
+def _bounded_a3(**overrides):
+    options = dict(local_num_tokens=4096, hidden_size=5120, intermediate_size=1792, num_experts=96,
+                   top_k=8, initial_capacity_factor=1.25, receive_capacity=40960, ep_size=16,
+                   ep_group=object(), rank_id=0, num_cube_cores=24, auto_tokens=True)
+    return MegaMoeSpec(**{**options, **overrides})
+
+
+def test_device_route_admission(monkeypatch):
+    """Only an eligible built-in Auto Push placement may bypass the Host."""
+    monkeypatch.setenv("HMC_A3_DEVICE_PLANNER", "4096,36864")
+    monkeypatch.delenv("HMC_A3_INDEXED_PUSH", raising=False)
+
+    def options(planner):
+        return module._placement_options(planner, "shared", "bf16", 16, 96)
+
+    class Derived(HotReplicaPlanner):
+        pass
+
+    assert options(None)["device_bounds"] is None
+    assert options(Derived())["device_bounds"] is None
+    assert options(HotReplicaPlanner(receive_capacity_percent=110))["device_bounds"] is None
+    policy = options(HotReplicaPlanner())
+    assert policy["device_bounds"] == "4096,36864"
+
+    def selected(nodes=(0,) * 16, bf16=True, **changes):
+        parent = SimpleNamespace(spec=_bounded_a3(**changes))
+        return PlacementResources(parent, policy, True, bf16_partials=bf16, rank_nodes=nodes).device_bounds
+
+    assert selected() == (4096, 36864)
+    assert selected(bf16=False, partial_weight_grad_dtype="float32") == (4096, 36864)
+    assert selected(num_experts=128, num_cube_cores=20) == (4096, 36864)
+    assert selected(nodes=(0,) * 8 + (1,) * 8) is None
+    assert selected(bf16=False) is None
+    for delta in (dict(top_k=4), dict(auto_tokens=False), dict(dispatch_mode="pull"), dict(num_experts=64),
+                  dict(apply_probs_before_fc2=True), dict(batch_experts=True), dict(num_cube_cores=16),
+                  dict(hidden_size=5151, intermediate_size=1791), dict(transport_engine="udma")):
+        assert selected(**delta) is None
+    with patch.object(placement_module.a3_indexed, "qualify", return_value=True):
+        assert selected() is None
+    for value in ("0,4096", "4096", "4096,0", "16385,131072", "1024,131073", "4096,524288"):
+        policy["device_bounds"] = value
+        with pytest.raises(ValueError):
+            selected()
+    monkeypatch.setenv("HMC_A3_DEVICE_PLANNER", "0")
+    assert options(HotReplicaPlanner())["device_bounds"] is None
+
+
+def test_different_device_prices_must_be_rejected():
+    """Unequal Cube counts can choose different guest edges for the same wire."""
+    owner = resource_module._MegaMoeExecutionResources.__new__(resource_module._MegaMoeExecutionResources)
+    owner.spec = _bounded_a3()
+    request = ({"device_bounds": "4096,36864"},)
+    with patch.object(resource_module.dist, "all_gather_object") as gather:
+        owner._validate_distributed_configuration(request)
+    peer = gather.call_args.args[1]
+
+    def different(out, current, **_kwargs):
+        out[:] = [current] * 15 + [peer]
+
+    owner.spec = _bounded_a3(num_cube_cores=20)
+    with patch.object(resource_module.dist, "all_gather_object", side_effect=different):
+        with pytest.raises(ValueError, match="configurations differ"):
+            owner._validate_distributed_configuration(request)
+
+
+def test_invalid_device_bounds_release_the_workspace(monkeypatch):
+    """A failed route admission must release the new symmetric heap reservation."""
+    monkeypatch.setenv("HMC_A3_DEVICE_PLANNER", "4096,0")
+    monkeypatch.delenv("HMC_A3_INDEXED_PUSH", raising=False)
+    spec = _bounded_a3()
+    policy = module._placement_options(HotReplicaPlanner(), "shared", "bf16", 16, 96)
+    manager = Mock(workspaces=[])
+    manager.workspace_spec.return_value = spec
+    cls = resource_module._MegaMoeExecutionResources
+    with (
+        patch.object(resource_module, "bind_mega_moe_spec", return_value=spec),
+        patch.object(resource_module.dist, "is_initialized", return_value=False),
+        patch.object(resource_module, "require_capability", return_value=(True, (0,) * 16)),
+        patch.object(resource_module, "_get_heap_manager", return_value=manager),
+        patch.object(cls, "_initial_plan"),
+        patch.object(resource_module, "MegaMoeWorkspace") as workspace,
+        patch.object(resource_module._collective, "collective_call", side_effect=lambda fn, **_: fn()),
+        pytest.raises(ValueError, match="route bounds"),
+    ):
+        cls(dict(policy, num_experts=96, ep_group=spec.ep_group), torch.empty(1, dtype=torch.bfloat16),
+            expert_weight_layout="EIO", shared=True, active_specifications=())
+    manager.rollback_reservations.assert_called_once_with(manager.reserve.return_value, workspace.return_value)
+    manager.detach_runtime.assert_called_once_with()

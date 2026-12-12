@@ -112,6 +112,7 @@ class _MegaMoeExecutionResources:
         attached = False
         self.plan = None
         self.workspace = None
+        self.placement = None
         try:
             attached = self.heap_manager.attach_runtime()
 
@@ -147,6 +148,12 @@ class _MegaMoeExecutionResources:
             _collective.collective_call(
                 construct, stage="MegaMoe resource construction", group=self.heap_manager.root_group,
             )
+            # Indexed admission may exchange capabilities. Enter it only after
+            # workspace construction has succeeded on every rank.
+            if placement:
+                self.placement = PlacementResources(
+                    self, specification, shared, bf16_partials=replica_bf16_partials, rank_nodes=rank_nodes,
+                )
         except Exception:
             self.heap_manager.rollback_reservations(added_specifications, self.workspace)
             if attached and not self.heap_manager.workspaces:
@@ -154,11 +161,6 @@ class _MegaMoeExecutionResources:
             raise
         self._closed = False
         self._workspace_closed = False
-        self.placement = None
-        if placement:
-            self.placement = PlacementResources(
-                self, specification, shared, bf16_partials=replica_bf16_partials, rank_nodes=rank_nodes,
-            )
 
     def _route_spec(self, experts: int | None) -> MegaMoeSpec:
         """Change the graph's logical width within the same physical workspace."""
@@ -231,9 +233,11 @@ class _MegaMoeExecutionResources:
                   "precision", "transport_engine", "ready_depth", "schedule_policy", "lowering",
                   "batch_experts", "nominal_schedule", "hot_replica", "planner_key", "replica_bank",
                   "indexed_push", "a3_recompute", "device_bounds")
-        # BF16 is the sole supported dtype; the literal tags also identify the protocol.
         manifest = ("dynamic_tokens_v3", "bfloat16", self.spec.expert_weight_layout, self.spec.architecture,
                     tuple(tuple(spec.get(key) for key in fields) for spec in specifications))
+        if any(item.get("device_bounds") for item in specifications):
+            # Core-dependent prices must give the same plan on every peer.
+            manifest += (self.spec.num_cube_cores,)
         # Resource groups must have the same order as their symmetric allocations.
         manifests = [None] * self.spec.ep_size
         dist.all_gather_object(manifests, manifest, group=self.spec.ep_group)

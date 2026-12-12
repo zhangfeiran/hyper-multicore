@@ -31,7 +31,7 @@ def device_bounds(placement, setting: str | None) -> tuple[int, int] | None:
         raise ValueError("HMC_A3_DEVICE_PLANNER expects maximum source tokens and received rows separated by a comma")
     source, received = map(int, parts)
     if not (0 < source <= 16384 and 0 < received <= source * 8 * spec.ep_size
-            and max(_align_capacity(received), source * 8) * spec.hidden_size < 2**31):
+            and max(_align_capacity(received), _align_capacity(source) * 8) * spec.hidden_size < 2**31):
         raise ValueError(f"Invalid A3 device route bounds {setting}")
     return source, received
 
@@ -63,7 +63,7 @@ def prepare_device_route(hidden, ids, probs, counts, resources, mask, prepare_wo
     spec, placement = resources.spec, resources.placement
     source, received = placement.device_bounds
     slots = placement.bounded.config.replica_slots_per_rank
-    training = bool(mask & route._CHECKPOINT_MASK or (mask & 1 and mask & 30))
+    training = bool(mask & route._CHECKPOINT_MASK or (mask & 1 and mask & 0b11110))
     payload, inverse = _local_wire(hidden, ids, probs, counts, resources, mask)
     resources.workspace.wait_for_reuse()
     gathered, work = route._start_dynamic_gather(payload, spec)

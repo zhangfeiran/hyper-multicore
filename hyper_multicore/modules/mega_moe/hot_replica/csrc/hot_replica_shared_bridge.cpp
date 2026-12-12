@@ -7,17 +7,11 @@
 #include <torch_npu/csrc/core/npu/NPUCachingAllocator.h>
 #include <torch_npu/csrc/framework/OpCommand.h>
 #include "shmem.h"   // NOLINT(build/include_subdir)
-#include "csrc/a3_plan.h"
-#include "csrc/launch.h"
-
-static void check_runtime(int64_t rank, int64_t ranks) {
-    TORCH_CHECK(rank == aclshmem_my_pe(), "expert-transfer rank differs from active MegaMoE SHMEM PE");
-    TORCH_CHECK(ranks == aclshmem_n_pes(), "expert-transfer world differs from active MegaMoE SHMEM root");
-}
+#include "csrc/a3_execution_bridge.h"
 
 static void prefetch(torch::Tensor home, torch::Tensor slots, torch::Tensor copies,
                      int64_t rank, int64_t ranks, int64_t blocks, bool publish, bool finish) {
-    check_runtime(rank, ranks);
+    A3Execution::CheckRuntime(rank, ranks);
     TORCH_CHECK(home.is_contiguous() && slots.is_contiguous() && copies.is_contiguous(),
                 "expert transfer requires contiguous tensors");
     TORCH_CHECK(home.scalar_type() == at::kBFloat16 && slots.scalar_type() == at::kBFloat16,
@@ -112,8 +106,6 @@ static at::Tensor plan_quotas(const at::Tensor& wire, int cores, int setup, bool
     at_npu::native::OpCommand::RunOpApi("HmcA3ReplicaQuotas", run);
     return rows;
 }
-
-#include "csrc/a3_execution_bridge.h"
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
     module.def("replica_route", &A3Execution::Render);

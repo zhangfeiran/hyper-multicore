@@ -8,6 +8,11 @@ namespace A3Execution {
 using at::Tensor;
 using namespace A3Plan;
 
+inline void CheckRuntime(int64_t rank, int64_t ranks) {
+    TORCH_CHECK(rank == aclshmem_my_pe(), "expert-transfer rank differs from active MegaMoE SHMEM PE");
+    TORCH_CHECK(ranks == aclshmem_n_pes(), "expert-transfer world differs from active MegaMoE SHMEM root");
+}
+
 inline void Check(const Tensor &t, at::ScalarType dtype, at::IntArrayRef shape, at::Device device) {
     TORCH_CHECK(device.type() == c10::DeviceType::PrivateUse1 && t.device() == device &&
                 t.scalar_type() == dtype && t.is_contiguous() && t.sizes() == shape,
@@ -50,7 +55,7 @@ inline Tensor Bands(Tensor role, Tensor headers, bool bf16) {
 }
 
 inline std::vector<int64_t> PeerBases(Tensor signals, Tensor first, Tensor second, int rank) {
-    check_runtime(rank, kRanks);
+    CheckRuntime(rank, kRanks);
     c10::DeviceGuard guard(signals.device());
     std::vector<int64_t> bases;
     bases.reserve(3 * kRanks);
@@ -68,7 +73,7 @@ inline std::vector<int64_t> PeerBases(Tensor signals, Tensor first, Tensor secon
 inline void Publish(Tensor role, Tensor bases, Tensor first, Tensor second, int rank, int epoch, int lanes) {
     Check(role, at::kInt, {kRoleWords}, role.device());
     Check(bases, at::kLong, {3 * kRanks}, role.device());
-    check_runtime(rank, kRanks);
+    CheckRuntime(rank, kRanks);
     TORCH_CHECK(epoch > 0 && lanes >= kHome && lanes <= 48, "Invalid A3 publication epoch or AIV count");
     c10::DeviceGuard guard(role.device());
     for (const auto &t : {first, second}) {

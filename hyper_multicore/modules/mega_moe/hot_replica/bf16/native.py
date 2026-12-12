@@ -103,7 +103,7 @@ def load_bridge() -> ModuleType:
 
 def shadow_push_quotas(wire, *, hidden: int, intermediate: int, cores: int, training: bool, budget: int,
                        limit: int | None = None, serial: bool = False):
-    """Compare a single-node EP16 K8 BF16 MTE plan without changing execution.
+    """Produce an EP16 K8 BF16 MTE plan for shadow checks or bounded execution.
 
     Rows are destination-major. Words 0..3 are status, compact width, number
     of edges and peak. Words 8..23 hold expert IDs, then 16 source quota rows

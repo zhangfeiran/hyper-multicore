@@ -115,7 +115,7 @@ def _placement_options(planner, replica_bank, precision, ep_size, num_experts):
     options = {
         "hot_replica": planner is not None,
         "indexed_push": type(planner) is HotReplicaPlanner and a3_indexed.requested(),
-        "device_bounds": os.getenv("HMC_A3_DEVICE_PLANNER") if type(planner) is HotReplicaPlanner else None,
+        "device_bounds": None,
         "planner_key": None,
         "replica_bank": replica_bank,
         "replica_slots_per_rank": None,
@@ -130,6 +130,10 @@ def _placement_options(planner, replica_bank, precision, ep_size, num_experts):
         raise ValueError("HotReplica requires an explicit EP group with more than one rank")
     if isinstance(planner, HotReplicaPlanner):
         options.update(planner._resource_options(num_experts, ep_size))  # pylint: disable=protected-access
+    if type(planner) is HotReplicaPlanner and options["receive_capacity_percent"] is None:
+        bounds = os.getenv("HMC_A3_DEVICE_PLANNER")
+        if bounds and bounds != "0":
+            options["device_bounds"] = bounds
     settings = planner.configuration_key()
     if not isinstance(settings, str):
         raise TypeError("Planner configuration_key() must return a string")
