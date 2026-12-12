@@ -11,7 +11,7 @@ import torch
 from .. import route
 from ..heap_manager import _HeapCapacityError
 from .bf16.resources import _get_mega_bank, _release_mega_bank
-from .mx_fixed_route import MXDeviceReplicaRoute, MXFixedReplicaRoute
+from .mx_fixed_route import MXDeviceReplicaRoute, MXFixedReplicaRoute, replica_share_mask
 from .mx_gradient import MXGradientPool
 from .mx_prefetch import MXDeviceWeightPrefetch, MXWeightPrefetch
 from .placement import _LoweredPlacement
@@ -229,6 +229,8 @@ class MXPlacementResources:
             else:
                 self._bounded_route = MXFixedReplicaRoute(self.fixed_replica_experts, spec, hidden.device)
         planner = self._bounded_route
+        if self.fixed_replica_experts is None:
+            mask |= replica_share_mask()
         tokens = hidden.shape[0]
         valid = tokens <= spec.max_local_num_tokens and not (mask & route._INVALID_ROUTE_INPUT_MASK)
         inverse = flat_ids.new_empty(0, dtype=torch.int32)

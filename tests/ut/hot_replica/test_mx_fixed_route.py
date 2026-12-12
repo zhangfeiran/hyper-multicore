@@ -60,7 +60,7 @@ def test_device_planner_changes_weight_and_gradient_edges_with_route():
             torch.testing.assert_close(actual_ids, expected_ids)
 
 
-def _render(counts, cap, *, edges=(), nodes=(), fixed=None):
+def _render(counts, cap, *, edges=(), nodes=(), fixed=None, flags=0):
     peers, experts = counts.shape
     spec = SimpleNamespace(local_experts=experts // peers, ep_size=peers, num_experts=experts, max_receive_rows=cap)
     if fixed is None:
@@ -69,6 +69,7 @@ def _render(counts, cap, *, edges=(), nodes=(), fixed=None):
         planner = MXFixedReplicaRoute(fixed, spec, "cpu")
     wire = torch.zeros(peers, experts + 3, dtype=torch.int32)
     wire[:, 1] = counts.sum(1)
+    wire[:, 2] = flags
     wire[:, 3:] = counts
     # Independent source intervals, including empty sources and splits within a source.
     rows = []
@@ -143,3 +144,40 @@ def test_all_three_by_three_graphs_agree_with_exhaustive_assignment():
         assert all(i < 0 or edges[i][j] for j, i in enumerate(copies.flatten().tolist()))
         if feasible:
             assert placed[:, :3, 0].sum(0).tolist() == [128] * 3
+
+
+@pytest.mark.parametrize("mode,flags", [("minimum", 0), ("balanced", 1 << 14)])
+def test_share_adjusts_only_the_existing_suffix(monkeypatch, mode, flags):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import replica_share_mask
+
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_REPLICA_SHARE", mode)
+    assert replica_share_mask() == flags
+    # Split an expert across two sources. The last source sends none of that expert.
+    counts = torch.tensor([[210, 100, 0, 0, 0, 0], [363, 0, 0, 0, 6, 0], [0, 0, 300, 0, 0, 0]])
+    copies, placed = _render(counts, 640, flags=flags)
+    assert copies == [-1, -1, 0]
+    keep = {"minimum": 512, "balanced": 256}[mode]
+    assert placed[:, 0, 0].tolist() == [210, keep - 210, 0]
+    assert placed[:, 2, 2].tolist() == [0, 573 - keep, 0]
+    assert placed.sum((0, 2)).tolist() == [100 + keep, 300, 579 - keep]
+
+
+def test_share_matches_exhaustive_legal_cuts():
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import _cpu_replica_plan
+
+    cap = 512
+    for rows in (257, 320, 400, 480, 512, 513, 576, 767, 960, 1024):
+        for other in (0, 32, 127, 256):
+            for guest in (0, 53, 64, 129, 256, 448, 511):
+                owner = rows + other
+                if owner <= cap:
+                    continue
+                legal = [k for k in range(0, rows, 64) if other + k <= cap and guest + rows - k <= cap]
+                balanced = min(legal, key=lambda k: (abs(other + k - guest - rows + k), -k), default=0)
+                counts = torch.tensor([[rows, other, guest, 0], [0, 0, 0, 0]], dtype=torch.int32)
+                for flag, expected in ((0, max(legal, default=0)), (1 << 14, balanced)):
+                    copies, keep = _cpu_replica_plan(counts, (0, 0), (), 2, cap, flag)
+                    if legal:
+                        assert copies.tolist() == [-1, 0] and int(keep[1]) == expected
+                    else:
+                        assert copies.tolist() == [-1, -1]

@@ -17,12 +17,14 @@ struct ExactRouteValidation {
 // The owner blocks validate the gathered header and all rows before expert
 // execution on the same stream. No host size estimate can authorize an overflow.
 struct BoundedRouteValidation {
+    static constexpr int32_t balanced_share = 1 << 14;
+
     int32_t max_source_tokens;
     int32_t max_receive_rows;
     int32_t top_k;
 
     __aicore__ inline int32_t Source(AscendC::LocalTensor<int32_t> wire, int64_t base) const {
-        constexpr int32_t participation_mask = 0x1f | (1 << 8);
+        constexpr int32_t participation_mask = 0x1f | (1 << 8) | balanced_share;
         const int32_t flags = wire.GetValue(base + 2);
         const int32_t tokens = wire.GetValue(base + 1);
         if (wire.GetValue(base) != 0 || tokens < 0 || tokens > max_source_tokens ||

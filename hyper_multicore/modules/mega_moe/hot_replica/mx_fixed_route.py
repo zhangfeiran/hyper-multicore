@@ -2,11 +2,22 @@
 # SPDX-License-Identifier: Apache-2.0
 """Plan MXFP8 source suffixes without splitting a 64-row reduction group."""
 
+import os
+
 import torch
 
 from hyper_multicore._device import device_ub_bytes
 from hyper_multicore.torch import ops as multicore_ops
 from ..route import _upload_route_tensor
+
+
+_BALANCED = 1 << 14
+
+
+def replica_share_mask():
+    """Include the quota policy in the all-rank agreement on the count wire."""
+    policy = os.environ.get("HYPER_MULTICORE_A5_MX_REPLICA_SHARE")
+    return _BALANCED if policy == "balanced" else 0
 
 
 class MXFixedReplicaRoute:
@@ -68,7 +79,7 @@ class MXFixedReplicaRoute:
         return torch.cat((gathered[:, :3], virtual_counts), dim=1), virtual_ids
 
 
-def _cpu_replica_plan(counts, nodes, access, home, cap):
+def _cpu_replica_plan(counts, nodes, access, home, cap, flags=0):
     """CPU reference for exercising the tensor renderer without an NPU runtime."""
     totals = counts.sum(0).tolist()
     loads = [sum(totals[i:i + home]) for i in range(0, len(totals), home)]
@@ -84,6 +95,10 @@ def _cpu_replica_plan(counts, nodes, access, home, cap):
             rows = totals[expert]
             keep = (rows - excess) // 64 * 64
             if keep >= 0 and rows - keep <= cap - loads[guest]:
+                if flags & _BALANCED:
+                    minimum = max(0, (rows + loads[guest] - cap + 63) // 64 * 64)
+                    target = (2 * rows - loads[owner] + loads[guest] + 64) // 128 * 64
+                    keep = max(minimum, min(target, keep))
                 return expert, keep
         return None
 
@@ -151,7 +166,7 @@ class MXDeviceReplicaRoute:
         """Pair overflows with spare capacity and render exact source-rank suffixes."""
         counts = gathered[:, 3:]
         if self.native_inputs is None:
-            copies, keep = _cpu_replica_plan(counts, *self.cpu_inputs, self.home, self.cap)
+            copies, keep = _cpu_replica_plan(counts, *self.cpu_inputs, self.home, self.cap, int(gathered[0, 2]))
         else:
             nodes, edges, ub, source_cap, top_k = self.native_inputs
             wire, copies, mapping = multicore_ops.bounded_replica_plan(
