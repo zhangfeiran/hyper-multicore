@@ -4,6 +4,7 @@
 
 from dataclasses import dataclass
 import math
+import os
 from contextlib import contextmanager
 import struct
 
@@ -19,6 +20,10 @@ from .planner.plan import _replica_transfers
 
 
 GRADIENT_HELPERS = MX_WEIGHT_HELPERS
+# Keep the table, full-K event vector and QP layout intact. Old workers reject
+# experimental record identifiers before publishing any gradient flags.
+_GRADIENT_TEAMS = {"pair": 2, "parallel": 4, "adaptive": 4}
+_DEVICE_GRADIENT_RECORDS = {"auto": 10, "pipeline": 11, "mapped": 12, "pair": 13, "parallel": 13, "adaptive": 14}
 
 
 @dataclass(frozen=True)
@@ -34,9 +39,17 @@ class MXGradientStorage:
     chunk_elements: int
 
 
-def pack_mx_gradient_return(placement, rank, home, events, elements, storage, epoch, qp_count, *, device_edges=False):
+def pack_mx_gradient_return(placement, rank, home, events, elements, storage, epoch, qp_count, *,
+                            device_edges=False, read_mode="auto", skip_empty=False):
     """Build the ordered return record using the actual runtime's complete TN fences."""
+    if read_mode not in _DEVICE_GRADIENT_RECORDS or (read_mode != "auto" and not device_edges):
+        raise ValueError("MX gradient read mode must match the device edge record")
     slots = placement.borrowed_capacity
+    teams = _GRADIENT_TEAMS.get(read_mode, 1)
+    if teams > 1 and (not skip_empty or storage.chunk_elements % (8 * teams)):
+        raise ValueError("Parallel MX return requires the bounded empty-owner path and aligned team banks")
+    if skip_empty and (not device_edges or slots != 1):
+        raise ValueError("Skipping empty owners requires a prezeroed single-slot device route")
     ranks = placement.copies.shape[0] if device_edges else len(placement.copies_by_rank)
     if not 0 <= rank < ranks or home <= 0 or slots <= 0 or len(events) != home + slots:
         raise ValueError("MX gradient return geometry does not match its TN producers")
@@ -58,7 +71,8 @@ def pack_mx_gradient_return(placement, rank, home, events, elements, storage, ep
         copies = placement.copies
         if copies.dtype != torch.int32 or copies.shape != (ranks, slots) or not copies.is_contiguous():
             raise ValueError("MX device gradient return requires the dense INT32 copy table")
-        values = [10, rank, slots, epoch, elements, *addresses[:5], copies.data_ptr(), 0,
+        values = [_DEVICE_GRADIENT_RECORDS[read_mode], rank, slots, epoch, elements,
+                  *addresses[:5], copies.data_ptr(), teams if teams > 1 else int(skip_empty),
                   storage.staging, storage.chunk_elements, GRADIENT_HELPERS, 16 + len(events), *events, *qps]
         return struct.pack(f"<{len(values)}Q", *values)
     edges = _replica_transfers(placement.copies_by_rank, home)
@@ -128,9 +142,15 @@ class MXGradientPool(SharedExpertPool):
     def flag_words(self):
         return self.ranks * self.guest_slots * 16
 
+    @property
+    def _completion_words(self):
+        """Keep a separate cache line per reader, including auxiliary teams after token transfer."""
+        teams = max(_GRADIENT_TEAMS.values()) if self.device_edges else 1
+        return GRADIENT_HELPERS * teams * 16
+
     def _bank_shapes(self, layout=None):
         # BF16 allocations are viewed as FP32 only after the symmetric commit.
-        flags = (3 * self.flag_words + GRADIENT_HELPERS * 16) * 2
+        flags = (3 * self.flag_words + self._completion_words) * 2
         scratch = GRADIENT_HELPERS * 2 * self.chunk_elements * 2
         guests = tuple((2 * self.guest_slots, *shape[1:]) for shape in super()._bank_shapes(layout))
         banks = (*guests, (flags + scratch,))
@@ -159,7 +179,7 @@ class MXGradientPool(SharedExpertPool):
                 if state['data_engine'] != 'mte_udma' or state['udma_qp_num'] not in (8, 16, 32):
                     raise ValueError("Active MX gradients require at least eight UDMA QPs")
                 self._qp_count = state['udma_qp_num']
-                flags_words = 3 * self.flag_words + GRADIENT_HELPERS * 16
+                flags_words = 3 * self.flag_words + self._completion_words
                 auxiliary.view(torch.int32)[:flags_words].zero_()
                 shmem.host_barrier()
                 self.cache_generation = 0
@@ -182,7 +202,12 @@ class MXGradientPool(SharedExpertPool):
             flag_bytes = self.flag_words * auxiliary.element_size()
             ack = ready + 2 * flag_bytes
             done = ack + flag_bytes
-            scratch = done + GRADIENT_HELPERS * 64
+            scratch = done + self._completion_words * auxiliary.element_size()
+            mode = os.getenv("HYPER_MULTICORE_A5_MX_GRAD_RETURN", "auto") if self.device_edges else "auto"
+            skip_empty = mode.endswith("_empty")
+            if skip_empty and device_groups is None:
+                raise ValueError("Skipping empty owners requires the bounded backward group list")
+            read_mode = mode.removesuffix("_empty")
             records = []
             for index, projection in enumerate((1, 0)):
                 owner, guest = owners[projection], guests[projection]
@@ -190,7 +215,8 @@ class MXGradientPool(SharedExpertPool):
                                             scratch, self.chunk_elements)
                 records.append(pack_mx_gradient_return(placement, self.rank, home, host.gradient_ready_events[index],
                                                        owner[0].numel(), storage, epoch + index, self._qp_count,
-                                                       device_edges=self.device_edges))
+                                                       device_edges=self.device_edges, read_mode=read_mode,
+                                                       skip_empty=skip_empty))
             table = torch.frombuffer(bytearray(pack_mx_backward_returns(*records)), dtype=torch.uint8)
             yield guests[1], guests[0], _upload_route_tensor(table, self.device)
             self.statistics['gradient_returns'] += 1

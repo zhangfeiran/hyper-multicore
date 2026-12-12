@@ -34,8 +34,47 @@ __aicore__ inline void ValidateReplicaGradientUdmaLayout(GM_ADDR scratch, uint64
   }
 }
 
+#if !defined(__DAV_CUBE__) && defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+// Load a second independent tile before waiting on the first. Four 32 KiB
+// ranges occupy the same 128 KiB UB allocation as two serial 64 KiB ranges.
+__aicore__ inline void AddStagedReplicaTiles(AscendC::GlobalTensor<float> &home,
+                                            AscendC::GlobalTensor<float> &guest,
+                                            AscendC::LocalTensor<float> storage, uint32_t count) {
+  constexpr uint32_t width = 8192;
+  for (uint32_t slot = 0; slot < 2 && slot * width < count; ++slot) {
+    const uint32_t start = slot * width;
+    const uint32_t size = count - start < width ? count - start : width;
+    LoadReplicaGradientBlock<false>(storage[2 * start], storage[2 * start + width],
+                                    home, guest, start, size, slot);
+  }
+  for (uint32_t offset = 0; offset < count; offset += width) {
+    const uint32_t slot = (offset / width) % 2;
+    const uint32_t size = count - offset < width ? count - offset : width;
+    auto local = storage[2 * slot * width];
+    auto fetched = storage[(2 * slot + 1) * width];
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(slot);
+    AscendC::Add(local, local, fetched, size);
+    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(slot);
+    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(slot);
+    AscendC::SetAtomicNone();
+    AscendC::DataCopyExtParams params{1, size * static_cast<uint32_t>(sizeof(float)), 0, 0, 0};
+    AscendC::DataCopyPad(home[offset], local, params);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(slot);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(slot);
+    const uint32_t next = offset + 2 * width;
+    if (next < count) {
+      const uint32_t length = count - next < width ? count - next : width;
+      LoadReplicaGradientBlock<false>(local, fetched, home, guest, next, length, slot);
+    }
+  }
+  // Both arithmetic slots must drain before reusing the network bank or publishing ACK.
+  AscendC::PipeBarrier<PIPE_ALL>();
+}
+#endif
+
 // A caller must reserve every (peer, qp) for this helper alone.
 // Source/slot iteration remains in the caller's existing deterministic order.
+template <bool Pipeline = false>
 __aicore__ inline void AddReplicaGradientUdma(GM_ADDR output, GM_ADDR source, int64_t elements,
                                              int32_t peer, int32_t worker, int32_t workers,
                                              GM_ADDR scratch, uint32_t chunk_elements, uint32_t qp) {
@@ -44,16 +83,23 @@ __aicore__ inline void AddReplicaGradientUdma(GM_ADDR output, GM_ADDR source, in
   if (peer < 0 || peer >= aclshmem_n_pes() || elements <= 0 || worker < 0 || worker >= workers) {
     AscendC::Trap();
   }
+  const int64_t stride = static_cast<int64_t>(workers) * chunk_elements;
+  int64_t offset = static_cast<int64_t>(worker) * chunk_elements;
   if (peer == aclshmem_my_pe() ||
       (aclshmemi_get_state()->topo_list[peer] & ACLSHMEM_TRANSPORT_UDMA) == 0) {
-    AddReplicaGradient(output, source, elements, peer, worker, workers);
+    // Two guests of one expert may have different transports. Use the
+    // same owner for each FP32 element across peers: the mapped reader's
+    // internal 4K tiles must not redistribute the UDMA chunks among lanes.
+    for (; offset < elements; offset += stride) {
+      const auto bytes = offset * sizeof(float);
+      const auto count = ReplicaGradientChunkSize(elements, offset, chunk_elements);
+      AddReplicaGradient(output + bytes, source + bytes, count, peer, 0, 1);
+    }
     return;
   }
   if (qp >= aclshmemi_udma_qp_info_fetch()->qp_num) {
     AscendC::Trap();
   }
-  const int64_t stride = static_cast<int64_t>(workers) * chunk_elements;
-  int64_t offset = static_cast<int64_t>(worker) * chunk_elements;
   if (offset >= elements) {
     return;
   }
@@ -87,21 +133,25 @@ __aicore__ inline void AddReplicaGradientUdma(GM_ADDR output, GM_ADDR source, in
     AscendC::GlobalTensor<float> home, guest;
     home.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(output) + offset, count);
     guest.SetGlobalBuffer(staging + bank * chunk_elements, count);
-    for (uint32_t tile = 0; tile < count; tile += tile_elements) {
-      const uint32_t size = count - tile < tile_elements ? count - tile : tile_elements;
-      AscendC::DataCopyExtParams params{1, size * static_cast<uint32_t>(sizeof(float)), 0, 0, 0};
-      AscendC::DataCopyPadExtParams<float> padding{false, 0, 0, 0};
-      AscendC::DataCopyPad(local, home[tile], params, padding);
-      AscendC::DataCopyPad(fetched, guest[tile], params, padding);
-      AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-      AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-      AscendC::Add(local, local, fetched, size);
-      AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-      AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-      AscendC::SetAtomicNone();
-      AscendC::DataCopyPad(home[tile], local, params);
-      AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
-      AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+    if constexpr (Pipeline) {
+      AddStagedReplicaTiles(home, guest, local, count);
+    } else {
+      for (uint32_t tile = 0; tile < count; tile += tile_elements) {
+        const uint32_t size = count - tile < tile_elements ? count - tile : tile_elements;
+        AscendC::DataCopyExtParams params{1, size * static_cast<uint32_t>(sizeof(float)), 0, 0, 0};
+        AscendC::DataCopyPadExtParams<float> padding{false, 0, 0, 0};
+        AscendC::DataCopyPad(local, home[tile], params, padding);
+        AscendC::DataCopyPad(fetched, guest[tile], params, padding);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+        AscendC::Add(local, local, fetched, size);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+        AscendC::SetAtomicNone();
+        AscendC::DataCopyPad(home[tile], local, params);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+      }
     }
     bank = 1 - bank;
     offset = next;

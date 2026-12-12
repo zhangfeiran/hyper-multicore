@@ -8,16 +8,54 @@
 
 namespace MulticoreMx {
 
+// Each helper owns QP part+1 independently on every peer. QP0 belongs to the
+// token workers. Only the WQE uses UB, and the SDK releases it before return.
+__aicore__ inline void PutMxWeightUdma(GM_ADDR destination, GM_ADDR source, uint64_t bytes,
+                                      uint32_t peer, uint32_t part) {
+  namespace device = hyper_multicore::shmem::cann::device;
+  uint64_t ub_address, ub_bytes;
+  if (!device::query_mte_resources(peer, ub_address, ub_bytes) ||
+      ub_bytes < ACLSHMEM_UDMA_MTE_STAGING_UB_SIZE || part + 1 >= device::udma_qp_count()) AscendC::Trap();
+  auto scratch = reinterpret_cast<__ubuf__ uint8_t *>(ub_address);
+  while (bytes) {
+    const uint32_t size = bytes < (1U << 28) ? bytes : (1U << 28);
+    aclshmemx_udma_qp_put_nbi<uint8_t>(destination, source, scratch, size, peer, part + 1, 0);
+    destination += size;
+    source += size;
+    bytes -= size;
+    if (bytes) aclshmemx_udma_qp_quiet(peer, part + 1);
+  }
+}
+
+__aicore__ inline bool MxUdmaPeer(uint32_t peer) {
+  return (aclshmemi_get_state()->topo_list[peer] & ACLSHMEM_TRANSPORT_UDMA) != 0;
+}
+
+__aicore__ inline void PublishMxWeight(const __gm__ MxDeviceWeightReady *weights,
+                                       uint32_t projection, uint32_t slot, uint32_t part,
+                                       uint32_t peer, bool udma) {
+  // The guest must see the scale as well as the data before any Cube read.
+  if (udma) aclshmemx_udma_qp_quiet(peer, part + 1);
+  auto ready = reinterpret_cast<__gm__ int32_t *>(weights->base.ready[projection] +
+      (slot * kMxReplicaHelpers + part) * MulticoreRuntime::kReplicaFlagLineBytes);
+  aclshmemx_signal_op(ready, weights->base.epoch, ACLSHMEM_SIGNAL_SET, peer);
+}
+
 __aicore__ inline void PrefetchMxReplicaWeights(GM_ADDR *inputs, const __gm__ MxLaunchDescriptor *launch,
                                                uint32_t worker) {
   if (worker % 2 != 0 || worker / 2 >= kMxReplicaHelpers) return;
   const bool backward = HasMxReplicaTail(launch->buffer_count, kMxBackwardReturnPort);
   if (!backward && !HasMxReplicaTail(launch->buffer_count, kMxForwardWeightPort)) return;
   const uint32_t port = backward ? kMxBackwardWeightPort : kMxForwardWeightPort;
-  if (launch->buffer_bytes[port] != sizeof(MxDeviceWeightReady)) return;
+  if (!IsMxDeviceWeight(launch->buffer_bytes[port], port)) return;
   auto launch_weights = reinterpret_cast<const __gm__ MxDeviceWeightReady *>(inputs[port]);
   const uint64_t home = launch_weights->base.home, slots = launch_weights->base.slots;
   const uint64_t epoch = launch_weights->base.epoch;
+  uint64_t mode = 0;
+  if (launch->buffer_bytes[port] == sizeof(MxUdmaWeightReady)) {
+    mode = reinterpret_cast<const __gm__ MxUdmaWeightReady *>(inputs[port])->mode;
+    if (slots != 1 || (mode != 1 && mode != 2)) AscendC::Trap();
+  }
   const uint32_t rank = launch->rank, ep = launch->ep;
   if (rank >= ep || home == 0 || slots == 0 || home + slots != launch->experts / ep ||
       epoch == 0 || epoch > INT32_MAX || launch_weights->copies == 0 ||
@@ -45,6 +83,7 @@ __aicore__ inline void PrefetchMxReplicaWeights(GM_ADDR *inputs, const __gm__ Mx
         const int32_t logical = copies[peer * slots + slot];
         if (logical < 0 || logical / home != rank) continue;
         if (peer == rank) AscendC::Trap();
+        const bool udma = mode && MxUdmaPeer(peer);
         MulticoreRuntime::WaitReplicaEpoch(launch_weights->credit + (peer * slots + slot) * line, epoch);
         for (uint32_t field = 2 * projection; field < 2 * projection + 2; ++field) {
           const uint32_t source = sources[field], guest = port - 4 + field;
@@ -54,12 +93,21 @@ __aicore__ inline void PrefetchMxReplicaWeights(GM_ADDR *inputs, const __gm__ Mx
           const uint64_t start = (bytes / 32 * part / kMxReplicaHelpers) * 32;
           const uint64_t end = (bytes / 32 * (part + 1) / kMxReplicaHelpers) * 32;
           if (start == end) continue;
-          MulticoreMoE::PutA5ReplicaWeightMte(inputs[guest] + slot * bytes + start,
-              inputs[source] + (logical % home) * bytes + start, end - start, peer);
+          auto destination = inputs[guest] + slot * bytes + start;
+          auto origin = inputs[source] + (logical % home) * bytes + start;
+          if (udma) PutMxWeightUdma(destination, origin, end - start, peer, part);
+          else MulticoreMoE::PutA5ReplicaWeightMte(destination, origin, end - start, peer);
         }
-        auto ready = reinterpret_cast<__gm__ int32_t *>(launch_weights->base.ready[projection] +
-            (slot * kMxReplicaHelpers + part) * line);
-        aclshmemx_signal_op(ready, epoch, ACLSHMEM_SIGNAL_SET, peer);
+        if (!udma || mode != 2) PublishMxWeight(launch_weights, projection, slot, part, peer, udma);
+      }
+    }
+    // A single slot per guest gives one outstanding data/scale pair per QP.
+    if (mode == 2) {
+      for (uint32_t peer = 0; peer < ep; ++peer) {
+        const int32_t logical = copies[peer];
+        if (logical >= 0 && logical / home == rank && MxUdmaPeer(peer)) {
+          PublishMxWeight(launch_weights, projection, 0, part, peer, true);
+        }
       }
     }
   }

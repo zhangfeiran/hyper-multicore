@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Lease phase-current MX guest weight buffers during projection prefetch."""
 from contextlib import contextmanager
+import os
 import struct
 from weakref import WeakKeyDictionary
 
@@ -16,6 +17,20 @@ from .planner.plan import _replica_transfers
 
 _PREWARMED_WEIGHT_DEVICES = WeakKeyDictionary()
 MX_WEIGHT_HELPERS = 4
+
+
+def _device_weight_descriptor(epoch, ready, projection_bytes, home, slots, copies, *, backward):
+    policy = os.environ.get("HYPER_MULTICORE_A5_MX_WEIGHT_PREFETCH", "mte")
+    modes = {"mte": 0, "udma": 1, "batch": 2}
+    if policy not in modes:
+        raise ValueError("MX weight prefetch must be mte, udma or batch")
+    record = struct.pack("<7Q", epoch, ready, ready + projection_bytes,
+                         home, slots, copies, ready + 2 * projection_bytes)
+    if backward or policy == "mte":
+        return record
+    if slots != 1:
+        raise ValueError("MX UDMA prefetch requires one guest slot per peer")
+    return record + struct.pack("<Q", modes[policy])
 
 
 class MXWeightPrefetch:
@@ -218,8 +233,8 @@ class MXDeviceWeightPrefetch:
         self.epoch += 1
         ready = storage.data_ptr()
         projection_bytes = pool.guest_slots * MX_WEIGHT_HELPERS * 64
-        descriptor = struct.pack("<7Q", self.epoch, ready, ready + projection_bytes,
-                                 pool.local_experts, slots, copies.data_ptr(), ready + 2 * projection_bytes)
+        descriptor = _device_weight_descriptor(self.epoch, ready, projection_bytes, pool.local_experts,
+                                               slots, copies.data_ptr(), backward=backward)
         metadata = _upload_route_tensor(torch.frombuffer(bytearray(descriptor), dtype=torch.uint8), pool.device)
         copies.record_stream(stream)
         self.leased = True
