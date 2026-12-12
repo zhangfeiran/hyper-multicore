@@ -132,11 +132,14 @@ HMC_PLAN_FN void Search(const HMC_PLAN_UB int *wire, HMC_PLAN_UB int *out, HMC_P
       const int cost = Charge(Max(max_sent, sent[owner] + 1), Max(max_received, received[r] + 1),
                               cores, training);
       const int room = Min(loads[owner] - target, target - loads[r]);
+      // Neither rank can cross the target, so the moved rows are exactly the
+      // relief. An equal score can still win on locality or whole experts.
+      if (guest >= 0 && room * kScale - cost < best) continue;
       for (int e = owner * home; e < (owner + 1) * home; ++e) {
         const int moved = Min(room, rest[e]);
         if (!moved || (used[e] & (1 << r))) continue;
-        const int relief = loads[owner] - Max(loads[owner] - moved, loads[r] + moved);
-        const int score = relief * kScale - cost;
+        const int score = moved * kScale - cost;
+        if (guest >= 0 && score < best) continue;
         const int hit = Min(moved, wire[r * pitch + 3 + e]), full = moved == rest[e];
         const bool tie = hit > local || (hit == local &&
             (full > whole || (full == whole && guest >= 0 && loads[r] < loads[guest])));
@@ -167,20 +170,25 @@ HMC_PLAN_FN void Search(const HMC_PLAN_UB int *wire, HMC_PLAN_UB int *out, HMC_P
     if (received[guest] > width) width = Min(budget, Max(1, width * 2));
     int after = 0;
     for (int r = 0; r < kRanks; ++r) after = Max(after, loads[r]);
-    const int gain = (peak - after) * kScale - Charge(max_sent, max_received, cores, training);
+    const int price = Charge(max_sent, max_received, cores, training);
+    const int gain = (peak - after) * kScale - price;
     if (gain > setup && Wins(gain, width, n, after, out)) {
       out[1] = gain;
       out[2] = width;
       out[3] = n;
       out[4] = after;
     }
+    // Future prefixes cannot lower the peak past target, lower the price or
+    // shrink the compact width. A tie has strictly more edges.
+    if ((peak - target) * kScale - price <= Max(setup, out[1])) break;
   }
 }
 
 // One destination produces the sorted physical slot list and its per-source
 // quotas. Rank-local rows are consumed first. On this single node the other
 // source/destination pairs are matched in increasing rank order.
-constexpr int kLowerScratchWords = kExperts * kRanks;
+constexpr int kLowerScratchWords = kExperts + kStride * kRanks;
+static_assert(kLowerScratchWords >= kScratchWords, "Host checks reuse one scratch array");
 HMC_PLAN_FN void Lower(const HMC_PLAN_UB int *wire, const HMC_PLAN_UB int *plans, HMC_PLAN_UB int *row,
                        HMC_PLAN_UB int *scratch, int experts, int rank) {
   for (int i = 0; i < kRowWords; ++i) row[i] = 0;
@@ -196,19 +204,38 @@ HMC_PLAN_FN void Lower(const HMC_PLAN_UB int *wire, const HMC_PLAN_UB int *plans
   row[2] = best[3];
   row[3] = best[4];
   const int pitch = experts + 3, home = experts / kRanks;
-  for (int i = 0; i < experts * kRanks; ++i) scratch[i] = 0;
+  // Each AIV owns a destination. Only its home and borrowed experts require
+  // a full vector of destination quotas, even for a dense source matrix.
+  auto slot_of = scratch;
+  auto quotas = scratch + kExperts;
+  for (int e = 0; e < experts; ++e) slot_of[e] = -1;
+  for (int i = 0; i < home; ++i) {
+    const int e = rank * home + i;
+    row[8 + i] = e;
+    slot_of[e] = i;
+  }
   for (int i = 0; i < best[3]; ++i) {
     auto move = best + 8 + 3 * i;
-    scratch[move[1] * kRanks + move[0]] = move[2];
+    if (move[0] == rank) slot_of[move[1]] = kStride;
   }
   int next = home;
-  auto dispatch = row + 8 + kStride;
   for (int e = 0; e < experts; ++e) {
+    if (slot_of[e] == kStride) {
+      row[8 + next] = e;
+      slot_of[e] = next++;
+    }
+  }
+  for (int i = 0; i < next * kRanks; ++i) quotas[i] = 0;
+  for (int i = 0; i < best[3]; ++i) {
+    auto move = best + 8 + 3 * i;
+    const int slot = slot_of[move[1]];
+    if (slot >= 0) quotas[slot * kRanks + move[0]] = move[2];
+  }
+  auto dispatch = row + 8 + kStride;
+  for (int slot = 0; slot < next; ++slot) {
+    const int e = row[8 + slot];
     const int owner = e / home;
-    auto quota = scratch + e * kRanks;
-    if (owner != rank && !quota[rank]) continue;
-    const int slot = owner == rank ? e % home : next++;
-    row[8 + slot] = e;
+    auto quota = quotas + slot * kRanks;
     int total = 0, borrowed = 0;
     for (int d = 0; d < kRanks; ++d) {
       total += wire[d * pitch + 3 + e];

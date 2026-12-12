@@ -103,6 +103,24 @@ class TestA3Plan(unittest.TestCase):
         header = [1, width, used, int(quotas.sum((0, 2)).max()), 0, 0, 0, 0]
         np.testing.assert_array_equal(rows[:, :8], np.tile(header, (16, 1)))
 
+    def test_full_guest_keeps_equal_peak_prefixes(self):
+        """Several donors share a peak. Only the last move reduces it."""
+        for home in (6, 8):
+            experts = 16 * home
+            wire = np.zeros((16, experts + 3), np.int32)
+            wire[:, 1] = 16384
+            wire[:, 3::home] = 8192
+            wire[:, 3:3 + home * home:home] += 1024
+            wire[:, 3 + 15 * home] -= home * 1024
+            cfg = ExpertReplicaConfig(experts, 16, home)
+            prices = receive.bf16_cost(5120, 1792, 24, True, search_single_slot=True)
+            with self.subTest(home=home), patch.object(receive, "_backend", None):
+                plan = receive.select_replica_plan(wire[:, 3:], cfg, prices=prices)
+                rows = self._plan(wire, budget=home)
+                self.assertEqual(rows[15, 2], home)
+                np.testing.assert_array_equal(rows[15, 8 + home:8 + 2 * home], np.arange(home) * home)
+                self._check_table(rows, wire, cfg, plan)
+
     def test_status_distinguishes_repair_from_proven_infeasibility(self):
         wire = np.zeros((16, 99), np.int32)
         self._check_table(self._plan(wire), wire, ExpertReplicaConfig(96, 16, 6), None)
