@@ -21,7 +21,7 @@
 namespace MulticoreRuntime {
 class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::ALL,
                                            RuntimeStorageBoundsPolicy::NATIVE_TILING,
-                                           MulticoreMoE::InvocationProtocol> {
+                                           MulticoreMoE::InvocationProtocol, true> {
  public:
   static constexpr uint32_t EVENT_IDX = 65;
   static constexpr uint32_t DIAGNOSTIC_IDX = 66;

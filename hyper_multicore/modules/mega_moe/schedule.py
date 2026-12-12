@@ -15,6 +15,7 @@ from .transport import TRANSPORT_TASKS, transport_queues
 TWO_EXPERT_PIPELINE = 'two_expert_pipeline'
 BUILDER_ORDER = 'builder_order'
 MX_GRADIENT_CUBE_CORES = 32
+REPLICA_HELPERS = 4
 
 
 def validate_schedule_options(options):
@@ -126,21 +127,29 @@ def _two_expert_pipeline(stages):
     return cubes, vectors
 
 
-def _interleave_vector_waves(stages, vectors):
+def _interleave_vector_waves(stages, vectors, *, direct_workers=False):
     """Quantize one half ahead of the activation, leaving the next expert's Dispatch off the first path."""
+    reserved = REPLICA_HELPERS if direct_workers else 0
+    per_half = 1 if direct_workers else 2
+    if direct_workers:
+        # A lane owns the same strided tiles throughout both stages. Leave
+        # QP and replica workers alone. The Cube stage keeps its full width.
+        stages = replace(stages, cores=stages.cores - reserved)
+        for lane in range(reserved):
+            vectors[2 * lane] = []
     for lane in range(stages.cores):
         queue = []
         previous = ()
         for expert in range(stages.experts):
             quant, act = (stages.tasks(role, expert, lane) for role in stages.vectors)
-            if len(quant) != 4 or len(act) != 4:
+            if len(quant) != 2 * per_half or len(act) != 2 * per_half:
                 raise ValueError("Each MX vector wave requires both task lanes")
-            for start in (0, 2):
-                queue.extend(quant[start:start + 2])
+            for start in (0, per_half):
+                queue.extend(quant[start:start + per_half])
                 queue.extend(previous)
-                previous = act[start:start + 2]
+                previous = act[start:start + per_half]
         queue.extend(previous)
-        vectors[2 * lane] = queue
+        vectors[2 * (lane + reserved)] = queue
 
 
 def _row_wave_pipeline(stages):
@@ -219,21 +228,23 @@ def describe_schedule_policy(name):
 
 def configure_expert_queues(
     cfg, graph, spec, *, forward, mx_gradient_helpers=False, mx_activation_first=False, bf16_replica_helpers=False,
-    dx_join_tasks=(), local_compute=False, row_waves=False, wave_lookahead=False,
+    dx_join_tasks=(), local_compute=False, row_waves=False, wave_lookahead=False, direct_workers=False,
 ):
     """Compile a policy over fixed QP0 owners and serialize the existing queue ABI."""
     if spec.schedule_policy == 'auto':
         spec = replace(spec, schedule_policy=TWO_EXPERT_PIPELINE)
     stages = _expert_stages(graph, spec, forward, cfg, mx_activation_first, bool(dx_join_tasks))
     describe_schedule_policy(spec.schedule_policy)
+    mx_helpers = mx_gradient_helpers or (forward and spec.precision == 'mxfp8' and spec.device_replica_planner)
+    if direct_workers and (not wave_lookahead or stages.cores != MX_GRADIENT_CUBE_CORES or not mx_helpers):
+        raise ValueError("MX direct workers require a replica pipeline with paired vector waves")
     cubes, math = _row_wave_pipeline(stages) if row_waves else _POLICIES[spec.schedule_policy](stages)
     if wave_lookahead:
-        _interleave_vector_waves(stages, math)
+        _interleave_vector_waves(stages, math, direct_workers=direct_workers)
     if mx_gradient_helpers:
         if forward or spec.precision != 'mxfp8' or spec.transport_engine != 'udma':
             raise ValueError("MX gradient helpers require the backward UDMA graph")
-    mx_helpers = mx_gradient_helpers or (forward and spec.precision == 'mxfp8' and spec.device_replica_planner)
-    if mx_helpers or bf16_replica_helpers:
+    if (mx_helpers or bf16_replica_helpers) and not direct_workers:
         _reserve_replica_workers(math, mx_gradient_helpers=mx_helpers)
     communication = [tid for tid in cfg.vector_task_indices[:cfg.task_index_num[1]]
                      if cfg.all_tasks[tid].task_type in (*TRANSPORT_TASKS, TaskType.TASK_TERMINATE)]
@@ -262,6 +273,8 @@ def configure_expert_queues(
                             'phase': 'forward' if forward else 'backward',
                             'ep_size': spec.ep_size, 'ep_rank': spec.rank_id,
                             'stages': dict(stages.ranges)}
+    if direct_workers:
+        result.schedule_info['mx_direct_workers'] = stages.cores - REPLICA_HELPERS
     if wave_lookahead:
         result.schedule_info['mx_vector_waves'] = True
     if dx_join_tasks:

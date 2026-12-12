@@ -32,7 +32,8 @@ from .row_waves import expand_row_waves
 from ...spec import MegaMoeSpec
 from ...probability import ProbabilityLayout, probability_stride
 from ...task_options import MegaMoeTransportPayload
-from ...schedule import TWO_EXPERT_PIPELINE, configure_expert_queues
+from hyper_multicore.scheduler.worker_queues import WAIT_HEAD
+from ...schedule import REPLICA_HELPERS, TWO_EXPERT_PIPELINE, configure_expert_queues
 
 _PACKED_DISPATCH_ROW_OFFSETS = 1 << 5
 _PACKED_DISPATCH_EMPTY_CREDITS = 1 << 6
@@ -172,7 +173,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
                        row_only_input: bool = False, packed_input: bool = False,
                        packet_row_offsets: bool = False, packet_fold_empty: bool = False,
                        local_compute: bool = False, row_waves: bool = False, split_input: bool = False,
-                       split_activation: bool = False, wave_lookahead: bool = False) -> MXFP8Runtime:
+                       split_activation: bool = False, wave_lookahead: bool = False,
+                       direct_workers: bool = False, ready_head: bool = False) -> MXFP8Runtime:
     """Wire per-expert dependencies; preserve adopted math, transport and task boundaries."""
     activation_parameters = spec.activation_parameters
     validate_mxfp8_activation(activation_parameters)
@@ -222,7 +224,12 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
     if row_waves and (spec.architecture != 3510 or spec.dispatch_mode != 'push' or local_compute or
                       spec.schedule_policy not in ('auto', TWO_EXPERT_PIPELINE) or not (forward or prioritize_routed)):
         raise ValueError("MX row waves require the A5 Push pipeline and full dX priority in backward")
-    vectors = 2 * cubes
+    if direct_workers and (
+            not wave_lookahead or not spec.device_replica_planner or spec.max_receive_rows is None
+            or home_experts != spec.local_experts - 1 or spec.transport_engine != 'udma'
+            or not (forward or activation_first)):
+        raise ValueError("MX direct workers require the bounded replica pipeline with paired vector waves")
+    vectors = cubes - REPLICA_HELPERS if direct_workers else 2 * cubes
     glist, gtable, qtable = (6, 25, 26) if forward else (19, 31, 32)
     types = {MX_QUANT_TASK: OpType.QUANTIZE, MX_SWIGLU_TASK: OpType.SWIGLU_QUANT,
              MX_SWIGLU_GRAD_TASK: OpType.SWIGLU_GRAD_QUANT}
@@ -306,6 +313,9 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
                 values.pre_pre_event_num = event_bases[op.predecessors[0].name]
         op.fill_config.fill(cfg, op, values)
         if op.name in waves:
+            if isinstance(op.fill_config, Mxfp8GmmFillConfig):
+                # Both tasks in a row pair use the same home or guest projection.
+                op.fill_config.diagnostic_waves = 2
             stage = waves[op.name]
             expand_row_waves(cfg, op, values, stage, quants if stage in (-1, 1) else gmms,
                              split_input=split_input or split_activation, split_activation=split_activation)
@@ -366,7 +376,16 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
     validate_runtime_config(cfg, values, cubes)
     cfg = configure_expert_queues(cfg, graph, spec, forward=forward, mx_gradient_helpers=gradient_helpers,
                                   mx_activation_first=activation_first, dx_join_tasks=dx_join_tasks,
-                                  local_compute=local_compute, row_waves=row_waves, wave_lookahead=wave_lookahead)
+                                  local_compute=local_compute, row_waves=row_waves, wave_lookahead=wave_lookahead,
+                                  direct_workers=direct_workers)
+    if ready_head:
+        if (spec.architecture != 3510 or spec.dispatch_mode != 'push' or spec.transport_engine != 'udma'
+                or local_compute or not cfg.ready_event or any(q.ready_depth for q in cfg.worker_queues)):
+            raise ValueError('MX admission interval requires A5 UDMA Push FIFO queues')
+        for queue in cfg.worker_queues:
+            queue.wait_mode = WAIT_HEAD
+            queue.poll_interval_us = 5
+        cfg.schedule_info['mx_ready_head_us'] = 5
     gradient_ready = _mx_gradient_ready_events(cfg, spec.local_experts, cubes) if gradient_helpers else ()
     native_operator = 'HyperMegaMoeMxfp8' if forward else 'HyperMegaMoeMxfp8Grad'
     extra = (2 + int(local_compute and not forward)) if probability_port else 0

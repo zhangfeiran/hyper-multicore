@@ -6,6 +6,7 @@ import struct
 
 import pytest
 
+from hyper_multicore.diagnostics.common.graph import validate_mega_kernel_diagnostic_contract
 from hyper_multicore.modules.mega_moe.backends.mxfp8.backend import Resources
 from hyper_multicore.modules.mega_moe.backends.mxfp8.diagnostics import MxProfileOwnerContext, resolve_mx_profile_owner
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
@@ -248,3 +249,97 @@ def test_windowed_quantization_queue_keeps_producers_before_consumers(ep, phase)
         assert after["tasks"] == (work[lane::28] if lane >= 0 else [])
     with pytest.raises(ValueError, match="paired quantization"):
         build_mxfp8_runtime(spec, forward=True, home_experts=6, row_waves=True, wave_lookahead=True)
+
+
+@pytest.mark.parametrize("ep", [8, 48])
+@pytest.mark.parametrize("phase", ["F", "R", "B"])
+def test_direct_quant_workers(ep, phase):
+    """One complete set of workers per half. Preserve all full-K joins and QP owners."""
+    spec = replace(_spec(True, ep - 1, 0), ep_size=ep, num_experts=ep * 7, apply_probs_before_fc2=True)
+    forward = phase != "B"
+    opts = dict(forward=forward, home_experts=6, row_only_input=phase == "F", packed_input=phase == "F",
+                row_waves=forward, split_input=forward, split_activation=not forward, gradient_helpers=not forward,
+                wave_lookahead=True)
+    ref, obj = [build_mxfp8_runtime(spec, direct_workers=k, **opts) for k in (False, True)]
+    cfg = obj.config
+    validate_mega_kernel_diagnostic_contract(obj.graph, cfg, 68)
+    assert cfg.schedule_info["mx_direct_workers"] == 28
+    assert ref.config.task_num - cfg.task_num == 7 * 4 * (64 - 28)
+    assert obj.gmm_descriptors == ref.gmm_descriptors
+    assert obj.gradient_ready_events == ref.gradient_ready_events
+    assert _transport(obj) == _transport(ref)
+    assert len(obj.quant_descriptors) == 7 * 4 * 28 * 64
+    before, after = _stages(ref), _stages(obj)
+    for role in before:
+        if role not in ("quant_x", "quant_dy", "swiglu_quant", "swiglu_grad_quant"):
+            assert [(t.dependent_event, t.trigger_event) for t in before[role]] == [
+                (t.dependent_event, t.trigger_event) for t in after[role]]
+            continue
+        for index, task in enumerate(after[role]):
+            part, lane = divmod(index, 28)
+            offset = task.extra_value_0 * 64
+            assert struct.unpack_from("<III", obj.quant_descriptors, offset + 12) == (part // 2, lane, 28)
+            assert struct.unpack_from("<Q", obj.quant_descriptors, offset + 56) == (1 + part % 2,)
+            prev = before[role][part * 64]
+            assert (task.dependent_event, task.trigger_event) == (prev.dependent_event, prev.trigger_event)
+            count = cfg.all_event_num_triggers[task.trigger_event]
+            assert count in (28, 56) and count * 64 == ref.config.all_event_num_triggers[prev.trigger_event] * 28
+    stages = cfg.schedule_info["stages"]
+    q = stages["quant_input"][0]
+    a = stages["activation" if forward else "activation_grad"][0]
+    order = [q]
+    for part in range(14):
+        if part < 13:
+            order.append(q + (part + 1) * 28)
+        order.append(a + part * 28)
+    for row in explain_schedule(cfg)["queues"]:
+        if row["kind"] == "aiv" and row["worker"] % 2 == 0:
+            lane = row["worker"] // 2 - 4
+            assert row["tasks"] == ([start + lane for start in order] if lane >= 0 else [])
+    with pytest.raises(ValueError, match="direct workers"):
+        build_mxfp8_runtime(spec, direct_workers=True, **dict(opts, wave_lookahead=False))
+
+
+@pytest.mark.parametrize("ep", [8, 48])
+@pytest.mark.parametrize("phase", ["F", "R", "B"])
+def test_ready_head_interval(ep, phase):
+    """Only admission polling changes. The task waits and ready generation are identical."""
+    spec = replace(_spec(True, ep - 1, 0), ep_size=ep, num_experts=ep * 7, apply_probs_before_fc2=True)
+    forward = phase != "B"
+    opts = dict(forward=forward, home_experts=6, row_only_input=phase == "F", packed_input=phase == "F",
+                row_waves=forward, split_input=forward, split_activation=not forward, gradient_helpers=not forward,
+                wave_lookahead=True)
+    ref, obj = [build_mxfp8_runtime(spec, ready_head=k, **opts) for k in (False, True)]
+    base, cfg = ref.config, obj.config
+    assert cfg.schedule_info["mx_ready_head_us"] == 5
+    assert cfg.ready_event == base.ready_event and cfg.ready_event > 0
+    assert cfg.completion_event == base.completion_event == 0
+    assert bytes(cfg.all_tasks) == bytes(base.all_tasks)
+    assert bytes(cfg.all_event_num_triggers) == bytes(base.all_event_num_triggers)
+    assert ref.gmm_descriptors == obj.gmm_descriptors and ref.quant_descriptors == obj.quant_descriptors
+    assert ref.gradient_ready_events == obj.gradient_ready_events
+    assert explain_schedule(cfg)["queues"] == explain_schedule(base)["queues"]
+    assert all((q.wait_mode, q.poll_interval_us) == (1, 10) for q in base.worker_queues)
+    assert all((q.wait_mode, q.poll_interval_us, q.ready_depth) == (0, 5, 0) for q in cfg.worker_queues)
+    with pytest.raises(ValueError, match="FIFO"):
+        build_mxfp8_runtime(replace(spec, ready_depth=2), ready_head=True, **opts)
+
+
+@pytest.mark.parametrize("phase", ["F", "R", "B"])
+@pytest.mark.parametrize("ep", [8, 48])
+def test_diagnostic_wave_ports(phase, ep):
+    """Both halves of each home or guest projection bind its original operands."""
+    forward = phase != "B"
+    packed = phase == "F"
+    spec = replace(_spec(True, ep - 1, 0), ep_size=ep, num_experts=ep * 7, apply_probs_before_fc2=True)
+    plan = build_mxfp8_runtime(
+        spec, forward=forward, home_experts=6, gradient_helpers=not forward, row_only_input=packed,
+        packed_input=packed, packet_row_offsets=packed, packet_fold_empty=packed,
+        row_waves=forward, split_input=forward, split_activation=not forward, wave_lookahead=True,
+    )
+    validate_mega_kernel_diagnostic_contract(plan.graph, plan.config, 68)
+    tasks = _stages(plan)["up" if forward else "da"]
+    # Even the second wave of the last home expert must reject a guest weight.
+    tasks[6 * 64 - 1].inputs[1].input_position = tasks[6 * 64].inputs[1].input_position
+    with pytest.raises(ValueError, match="input1 parameter position disagrees"):
+        validate_mega_kernel_diagnostic_contract(plan.graph, plan.config, 68)

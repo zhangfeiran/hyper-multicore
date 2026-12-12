@@ -124,10 +124,11 @@ class Mxfp8GmmFillConfig:
     guest_weights: tuple[int, int, int, int] | None = None
     guest_output: tuple[int, int] | None = None
     prezeroed_output: bool = False
+    diagnostic_waves: int = 1
 
     def diagnostic_parameter_position(self, task: TaskDescC, io: str, index: int, position: int) -> int:
         """Resolve the two ABI operands that differ between home and guest experts."""
-        expert = task.task_index // self.workers
+        expert = task.task_index // (self.workers * self.diagnostic_waves)
         if io == 'input' and index == 1 and self.guest_weights is not None and expert >= self.guest_weights[0]:
             return self.guest_weights[1]
         if io == 'output' and index == 0 and self.guest_output is not None and expert >= self.guest_output[0]:

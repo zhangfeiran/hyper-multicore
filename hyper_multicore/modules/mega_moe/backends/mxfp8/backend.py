@@ -151,21 +151,25 @@ class Resources(_MegaMoeExecutionResources):
             capacity = limit
         priority = route_experts is None and self.spec.prioritize_routed_backward
         waves = os.getenv('HYPER_MULTICORE_A5_MX_ROW_WAVES', 'off')
-        if waves not in ('off', 'stream_train'):
+        if waves not in ('off', 'stream_train', 'stream_workers'):
             raise ValueError("Unsupported HYPER_MULTICORE_A5_MX_ROW_WAVES policy")
-        streamed = waves == 'stream_train'
+        streamed = waves != 'off'
+        direct = waves == 'stream_workers'
+        ready_head = os.getenv('HYPER_MULTICORE_A5_MX_READY_HEAD') == '1'
         key = (coverage, capacity, route_experts, priority, row_only_input, packed_input,
-               packet_row_offsets, packet_fold_empty, waves)
+               packet_row_offsets, packet_fold_empty, waves, ready_head)
         if key not in self._plans:
             spec = replace(self._route_spec(route_experts), local_num_tokens=coverage, receive_capacity=capacity)
             home_experts = self.spec.local_experts if route_experts is not None else None
             forward = build_mxfp8_runtime(spec, forward=True, home_experts=home_experts,
                                           row_only_input=row_only_input, packed_input=packed_input,
                                           packet_row_offsets=packet_row_offsets, packet_fold_empty=packet_fold_empty,
-                                          row_waves=streamed, split_input=streamed, wave_lookahead=streamed)
+                                          row_waves=streamed, split_input=streamed, wave_lookahead=streamed,
+                                          direct_workers=direct, ready_head=ready_head)
             backward = build_mxfp8_runtime(spec, forward=False, home_experts=home_experts,
                                           gradient_helpers=home_experts is not None,
-                                          split_activation=streamed, wave_lookahead=streamed)
+                                          split_activation=streamed, wave_lookahead=streamed,
+                                          direct_workers=direct, ready_head=ready_head)
             self._plans[key] = _MXFP8Plan(spec, _device_runtime(forward, device, spec),
                                         _device_runtime(backward, device, spec))
         self._plans.move_to_end(key)

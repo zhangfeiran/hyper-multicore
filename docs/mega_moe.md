@@ -484,6 +484,12 @@ A5 MXFP8 设备副本反向通过 `HYPER_MULTICORE_A5_MX_GRAD_RETURN` 选择 FP3
 64 行分组，空段仍发完成信号，Combine 和两次 FP32 权重梯度仍等待各自的完整输入。
 默认 `off`。这个设置可配合完整重算，不依赖跨调用状态。
 
+`stream_workers` 在同一分段方案下将量化任务直接分给 28 个数学 AIV。它限于
+32 个 Cube、每卡一个借入槽、显式接收上限和 UDMA Push 的设备副本图。预留的四个
+副本 AIV 和原奇数通信队列的所有权保持不变。设置 `HYPER_MULTICORE_A5_MX_READY_HEAD=1`
+可将 FIFO 队列入核时的就绪检查间隔设为 5 微秒，普通任务依赖仍按原有间隔等待。
+这两个开关需要匹配的 Python 和 Ascend950 内核一起启用。
+
 可选的 `HYPER_MULTICORE_A5_MX_CHECKPOINT_OUTPUT=state_once` 会增加显存占用，改变重算工作量。
 它要求 FC2 前乘、逻辑顺序、有界设备规划和前向与重算一致的落位策略。每次可重入检查点
 调用使用新的 `hot_replica.checkpoint.wrap_checkpoint(function, parameter_version)`。
