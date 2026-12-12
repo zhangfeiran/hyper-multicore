@@ -11,6 +11,7 @@
 #include <tuple>
 #include <vector>
 
+#include "csrc/packed_layout.h"
 #include "csrc/prefix_search.h"
 
 namespace ReplicaHost {
@@ -153,9 +154,94 @@ bool ParseSelectInputs(PyObject *totals, PyObject *matrix, PyObject *levels, PyO
   return ReadPhases(phase_tuple, &out->phases);
 }
 
-}  // namespace
+struct LayoutRequest {
+  int rank, hidden, alignment, indexed;
+};
 
-PyObject *SelectPrefix(PyObject *, PyObject *args) {
+PyObject *BuildIntRow(const int32_t *begin, int length) {
+  auto *result = PyTuple_New(length);
+  if (!result) return nullptr;
+  for (int i = 0; i < length; ++i) {
+    auto *value = PyLong_FromLong(begin[i]);
+    if (!value) {
+      Py_DECREF(result);
+      return nullptr;
+    }
+    PyTuple_SET_ITEM(result, i, value);
+  }
+  return result;
+}
+
+PyObject *BuildLayoutResult(const PushLayout &layout, int rank) {
+  PyObject *owners = PyTuple_New(layout.ranks);
+  if (!owners) return nullptr;
+  for (int r = 0; r < layout.ranks; ++r) {
+    auto *row = BuildIntRow(layout.logical.data() + r * layout.width + layout.home, layout.guest);
+    if (!row) {
+      Py_DECREF(owners);
+      return nullptr;
+    }
+    PyTuple_SET_ITEM(owners, r, row);
+  }
+  auto *home = BuildIntRow(layout.slots.data() + rank * layout.width, layout.home);
+  if (!home) {
+    Py_DECREF(owners);
+    return nullptr;
+  }
+  auto *metadata = PyByteArray_FromStringAndSize(reinterpret_cast<const char *>(layout.metadata.data()),
+                                                 layout.metadata.size());
+  if (!metadata) {
+    Py_DECREF(home);
+    Py_DECREF(owners);
+    return nullptr;
+  }
+  auto *mapping = PyByteArray_FromStringAndSize(reinterpret_cast<const char *>(layout.mapping.data()),
+                                                layout.mapping.size() * sizeof(int32_t));
+  if (!mapping) {
+    Py_DECREF(home);
+    Py_DECREF(owners);
+    Py_DECREF(metadata);
+    return nullptr;
+  }
+  return Py_BuildValue("NNNNiii", metadata, mapping, owners, home, layout.loads[rank],
+                       *std::max_element(layout.loads.begin(), layout.loads.end()), int(layout.all_active));
+}
+
+PyObject *MakeLayout(const SelectInputs &inputs, const PrefixSelection &selection, const LayoutRequest &request,
+                     int budget, const PrefixScore &score) {
+  // None delegates to the full reference (including mandatory capacity repair).
+  // An empty tuple denotes an admitted, zero-replica home plan.
+  if (selection.moves.empty()) {
+    if (!selection.has_best) Py_RETURN_NONE;
+    return PyTuple_New(0);
+  }
+  const int ranks = inputs.nodes.size();
+  const int home = inputs.weights.size() / ranks;
+  if (request.rank < 0 || request.rank >= ranks || request.hidden < 1 || request.alignment != 512 ||
+      ranks * inputs.weights.size() > 16384 || budget > home) Py_RETURN_NONE;
+  Rows totals(inputs.weights.size());
+  for (const auto &source : inputs.counts) {
+    // Bound the two temporary maps to 2 MiB per rank even for direct calls.
+    if (std::accumulate(source.begin(), source.end(), int64_t{0}) > (1 << 18)) Py_RETURN_NONE;
+    for (size_t e = 0; e < totals.size(); ++e) totals[e] += source[e];
+  }
+  if (totals != inputs.weights) Py_RETURN_NONE;
+  std::vector<int> occupied(ranks);
+  int guest = 1;
+  for (const auto &move : selection.moves) {
+    if (++occupied[move.guest] > guest) guest = std::min(guest * 2, budget);
+  }
+  PushLayout layout(ranks, home, guest);
+  layout.Distribute(inputs.counts, inputs.nodes, inputs.weights, selection.moves);
+  if (score.capacity >= 0 && *std::max_element(layout.loads.begin(), layout.loads.end()) > score.capacity) {
+    Py_RETURN_NONE;
+  }
+  if (!layout.Pack(request.rank, request.hidden, request.alignment)) Py_RETURN_NONE;
+  layout.MakeMapping(inputs.counts[request.rank], request.rank, request.indexed);
+  return BuildLayoutResult(layout, request.rank);
+}
+
+PyObject *Select(PyObject *args, const LayoutRequest *layout) {
   PyObject *totals, *matrix, *levels, *topology, *phase_tuple;
   int ranks, slots, quantum, search_single_slot;
   PrefixScore score;
@@ -185,16 +271,29 @@ PyObject *SelectPrefix(PyObject *, PyObject *args) {
         if (width <= 1) break;
       }
     }
+    if (layout) return MakeLayout(inputs, selection, *layout, slots, score);
     return BuildPrefixResult(selection);
   } catch (const std::bad_alloc &) {
     return PyErr_NoMemory();
   }
 }
 
+}  // namespace
+
+PyObject *SelectPrefix(PyObject *, PyObject *args) { return Select(args, nullptr); }
+
+PyObject *SelectPushLayout(PyObject *, PyObject *args) {
+  PyObject *query;
+  LayoutRequest request{};
+  if (!PyArg_ParseTuple(args, "O!iiip", &PyTuple_Type, &query, &request.rank, &request.hidden,
+                        &request.alignment, &request.indexed)) return nullptr;
+  return Select(query, &request);
+}
 }  // namespace ReplicaHost
 
 namespace {
 PyMethodDef methods[] = {
+  {"select_push_layout", ReplicaHost::SelectPushLayout, METH_VARARGS, "Render the selected A3 Push prefix."},
   {"select_prefix", ReplicaHost::SelectPrefix, METH_VARARGS, "Choose a capacity-legal prefix across target loads."},
   {nullptr, nullptr, 0, nullptr},
 };

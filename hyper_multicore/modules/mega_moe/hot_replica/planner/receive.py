@@ -57,12 +57,18 @@ def select_prefix(
     multiplier: float, prices: Any, capacity: int | None,
 ) -> tuple[list[tuple[int, int, int, int, int]], int] | None:
     """Parse the counts once and return the winning moves and best visited peak."""
+    query = _prefix_query(totals, counts, config, levels, nodes, multiplier, prices, capacity)
+    return _backend.select_prefix(*query) if query is not None else None
+
+
+def _prefix_query(totals, counts, config, levels, nodes, multiplier, prices, capacity):
+    """Keep search and the optional packed Push result on one native query contract."""
     if getattr(_backend, "PLANNER_ABI", None) != _PLANNER_ABI:
         return None
     if len(prices.phases) > 2 or max(*levels, capacity or 0) > 2**30:
         return None
     ranks = config.ep_size
-    return _backend.select_prefix(
+    return (
         tuple(totals), counts, ranks, config.replica_slots_per_rank, 1, levels,
         nodes or (0,) * ranks, prices.phases, multiplier, prices.compute, prices.setup,
         -1 if capacity is None else capacity, prices.search_single_slot,
@@ -443,6 +449,33 @@ def _search_levels(loads, mean, mandatory_limit, soft_target, prices, nodes, mul
         if mid > mean:
             levels.append(mid)
     return tuple(dict.fromkeys(lv for lv in levels if lv >= mean))[:5] or (mean,)
+
+
+def select_push_layout(
+    matrix: np.ndarray, config: ExpertReplicaConfig, nodes: tuple[int, ...], prices: ReplicaCost, *,
+    limit: int | None, cross_node_cost: float | None, rank: int, hidden: int, alignment: int, indexed: bool,
+) -> tuple | None:
+    """Return the native Push buffers, () for home, or None for the ordinary planner.
+
+    This entry is only used after the built-in policy has admitted the count wire.
+    Hard limits and capacity repair stay on the general path.
+    """
+    if (limit is not None or not config.replica_slots_per_rank or type(prices) is not ReplicaCost
+            or not hasattr(_backend, "select_push_layout")):
+        return None
+    ranks, home = config.ep_size, config.home_experts
+    totals = matrix.sum(0, dtype=np.int64).tolist()
+    loads = [sum(totals[r * home:(r + 1) * home]) for r in range(ranks)]
+    total = sum(loads)
+    if prices.keep_home(max(loads), total, ranks):
+        return ()
+    mean = (total + ranks - 1) // ranks
+    multiplier = 1. if cross_node_cost is None else cross_node_cost
+    levels = _search_levels(loads, mean, None, None, prices, nodes, multiplier)
+    query = _prefix_query(totals, _normalize_counts(matrix), config, levels, nodes, multiplier, prices, None)
+    if query is None:
+        return None
+    return _backend.select_push_layout(query, rank, hidden, alignment, indexed)
 
 
 def select_replica_plan(

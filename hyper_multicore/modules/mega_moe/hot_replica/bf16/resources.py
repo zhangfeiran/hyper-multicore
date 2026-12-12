@@ -18,8 +18,9 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass, replace
-import os
+from functools import lru_cache
 from hashlib import sha256
+import os
 import weakref
 from typing import Any, TYPE_CHECKING
 
@@ -31,7 +32,8 @@ from hyper_multicore.modules.mega_moe import a3_indexed
 
 from hyper_multicore.modules.mega_moe.heap_manager import _HeapCapacityError, _WorkspaceLayout
 from hyper_multicore.modules.mega_moe.route import (
-    PlacementWire, PlacementWireCache, RouteMetadata, _host_count_metadata, _upload_route_tensor,
+    PlacementWire, PlacementWireCache, RouteMetadata, _host_count_metadata, _METADATA_ALIGNMENT,
+    _route_from_fields, _upload_route_tensor,
 )
 from hyper_multicore.modules.mega_moe.spec import (
     MegaMoeSpec, _COMMUNICATION_SPLIT, _align_capacity, _resolve_receive_capacity,
@@ -42,7 +44,7 @@ from ..placement import _LoweredPlacement, remap_expert_ids, validate_lowered_id
 from ..planner.api import BasePlanner, PlacementRequest
 from ..planner.hot_replica import HotReplicaPlanner, replica_slot_budget
 from ..planner.plan import ExpertExecutionPlan, ExpertReplicaConfig
-from ..planner.receive import ReplicaCost, receive_limit
+from ..planner.receive import ReplicaCost, receive_limit, select_push_layout
 from .bank import ExpertWeightBinding, ReplicaExecutionMode, SharedExpertPool
 from .pipeline import ReplicaPipeline, fused_replica_slots, supports_bounded_placement, supports_pipeline
 
@@ -86,11 +88,11 @@ class _Geometry:
 
     def storage_bytes(self) -> int:
         """Count resident device tables, including the shared metadata buffer."""
-        size = sum(tensor.numel() * tensor.element_size() for tensor in (self.sorted_ids, self.counts, self.copies))
+        tensors = [self.sorted_ids, self.counts, self.copies]
         if self.metadata is not None:
-            # The row and element descriptors share one packed allocation.
-            size += self.metadata.group_list.untyped_storage().nbytes()
-        return size
+            tensors.append(self.metadata.group_list)
+        allocations = {t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in tensors}
+        return sum(allocations.values())
 
     def lower(self, hidden: torch.Tensor, ids: torch.Tensor, inverse: torch.Tensor | None,
               *, indexed: bool = False) -> _LoweredPlacement:
@@ -142,6 +144,42 @@ def render_geometry(
                      plan.destination_counts[rank][:home], published)
 
 
+@lru_cache(maxsize=64)
+def _layout_fields(ranks: int, home: int, guest: int):
+    """Offsets of the compact count table, copies and the standard 13 route fields."""
+    width = home + guest
+    columns = ranks * width
+    sizes = (ranks * columns, ranks * guest, *([columns] * 4), width, *([columns] * 8))
+    offset, fields = 0, []
+    for i, size in enumerate(sizes):
+        dtype = torch.int32 if i in (0, 1, 7, 8, 13, 14) else torch.int64
+        end = offset + size * dtype.itemsize
+        fields.append((offset, end, dtype))
+        offset = end + (-end) % _METADATA_ALIGNMENT
+    return offset, fields
+
+
+def _unpack_push_layout(result, spec, device, maximum, indexed) -> _Geometry:
+    """Upload small tables once, keeping the source order out of saved route storage."""
+    packet, mapping, owners, owner_rows, local, peak, active = result
+    ranks, guest = spec.ep_size, len(owners[0])
+    expected, fields = _layout_fields(ranks, spec.local_experts, guest)
+    if len(packet) != expected or len(mapping) % (spec.top_k * (8 if indexed else 4)):
+        raise RuntimeError("Invalid native Push table size")
+    buffer = _upload_route_tensor(torch.frombuffer(packet, dtype=torch.uint8), device)
+    counts, copies, *route = [buffer[start:end].view(dtype) for start, end, dtype in fields]
+    ids = (torch.frombuffer(mapping, dtype=torch.int32) if mapping else torch.empty(0, dtype=torch.int32))
+    if indexed:
+        ids = ids.view(2, -1)
+    ids = _upload_route_tensor(ids, device)
+    metadata = _route_from_fields(route, max(1, local), spec.hidden_size, bool(active))
+    metadata = replace(metadata, plan_tokens=max(128, _align_capacity(maximum)),
+                       local_num_tokens=ids.shape[-1] // spec.top_k)
+    published = sum(expert >= 0 for expert in owners[spec.rank_id])
+    return _Geometry(ids, counts.view(ranks, -1), copies.view(ranks, guest), owners, guest, peak, local,
+                     metadata, owner_rows, published)
+
+
 class BoundedPlacement:
     """Cache immutable routing geometry within one execution resource."""
 
@@ -155,6 +193,10 @@ class BoundedPlacement:
         self.snapshot = self.key = self.geometry = None
         history = (spec.architecture == 2201 and spec.dispatch_mode == "push"
                    and os.environ.get("HMC_A3_PUSH_GEOMETRY_HISTORY") == "1")
+        self.packed_push = (spec.architecture == 2201 and spec.dispatch_mode == "push" and not spec.batch_experts
+                            and spec.ep_size * spec.num_experts <= 16384
+                            and os.environ.get("HMC_A3_PACKED_PLANNER") == "1")
+        self.packed_calls = 0
         self._push_history = OrderedDict() if history else None
         self._history_bytes = 0
 
@@ -189,14 +231,27 @@ class BoundedPlacement:
                 geometry, _ = cached
                 history.move_to_end(history_key)
             else:
-                plan = planner._search(wire, self.config, self.nodes, prices, limit)  # pylint: disable=protected-access
-                geometry = None if plan is None else render_geometry(
-                    plan, spec, hidden.device, max(source_rows) // spec.top_k, prepare_metadata=not spec.batch_experts, indexed=indexed,
-                )
+                maximum = max(source_rows) // spec.top_k
+                geometry = self._render(planner, wire, prices, limit, hidden.device, maximum, indexed)
                 if history is not None:
                     self._remember_push_geometry(history_key, geometry)
             self.key, self.snapshot, self.geometry = key, wire.copy(), geometry
         return None if self.geometry is None else self.geometry.lower(hidden, ids, inverse, indexed=indexed)
+
+    def _render(self, planner, wire, prices, limit, device, maximum, indexed):
+        """Choose the packed ABI only for the canonical A3 planner and supported tables."""
+        spec = self.spec
+        if self.packed_push and type(planner) is HotReplicaPlanner and wire.dtype == np.int32:
+            result = select_push_layout(wire, self.config, self.nodes, prices, limit=limit,
+                                        cross_node_cost=planner.cross_node_cost, rank=spec.rank_id,
+                                        hidden=spec.hidden_size, alignment=_METADATA_ALIGNMENT, indexed=indexed)
+            if result is not None:
+                self.packed_calls += 1
+                return _unpack_push_layout(result, spec, device, maximum, indexed) if result else None
+        plan = planner._search(wire, self.config, self.nodes, prices, limit)  # pylint: disable=protected-access
+        return None if plan is None else render_geometry(
+            plan, spec, device, maximum, prepare_metadata=not spec.batch_experts, indexed=indexed,
+        )
 
     def _remember_push_geometry(self, key, geometry):
         """Keep exact counts and reusable tensors across interleaved layers."""

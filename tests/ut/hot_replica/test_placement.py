@@ -24,10 +24,12 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
 import torch
 
 from hyper_multicore.experimental import HotReplicaPlanner, PlacementRequest
-from hyper_multicore.modules.mega_moe.hot_replica.bf16.resources import render_geometry
+from hyper_multicore.modules.mega_moe.hot_replica.bf16.resources import BoundedPlacement, render_geometry
+from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 from hyper_multicore.modules.mega_moe.hot_replica.planner.plan import ExpertReplicaConfig
 from hyper_multicore.modules.mega_moe.hot_replica.planner import hot_replica, receive
 from hyper_multicore.modules.mega_moe.hot_replica.planner.receive import receive_limit, select_replica_plan
@@ -102,6 +104,7 @@ class TestHotReplicaPlacement(unittest.TestCase):
             with patch.object(receive, "_PLANNER_ABI", -1), self.assertRaisesRegex(RuntimeError, "ABI mismatch"):
                 receive.load_replica_planner(library)
             receive.load_replica_planner(library)
+            self._check_native_push_layout()
             for case in range(80):
                 counts = tuple(tuple(rng.randrange(12) for _ in range(12)) for _ in range(4))
                 totals = tuple(map(sum, zip(*counts)))
@@ -124,3 +127,51 @@ class TestHotReplicaPlacement(unittest.TestCase):
             self.assertIsNone(receive.select_prefix(
                 totals, counts, config, (2**30 + 1,), nodes, multiplier, costs, None,
             ))
+
+    def _check_native_push_layout(self) -> None:
+        """Check the production selector and both row orders against the ordinary materializer."""
+        rng = np.random.default_rng(64)
+        planner = HotReplicaPlanner(cross_node_cost=1.5)
+        prices = receive.ReplicaCost(1., ((1., 3.), (1., .5)), search_single_slot=True)
+        device = torch.device("cpu")
+        for ranks, home in ((2, 3), (4, 3), (8, 4), (16, 6)):
+            counts = rng.integers(0, 32, size=(ranks, ranks * home), dtype=np.int32)
+            counts[:, :home] += 80
+            counts[-1] = 0
+            nodes = tuple(r // 2 for r in range(ranks))
+            maximum = int(counts.sum(1).max())
+            for rank in range(ranks):
+                spec = MegaMoeSpec(128, 5120, 1792, ranks * home, 1, 1., 128, ranks, None, rank, 24, auto_tokens=True)
+                bounded = BoundedPlacement(spec, nodes=nodes)
+                for indexed in (False, True):
+                    with self.subTest(ranks=ranks, rank=rank, indexed=indexed):
+                        bounded.packed_push = False
+                        expected = bounded._render(planner, counts, prices, None, device, maximum, indexed)
+                        self.assertIsNotNone(expected)
+                        bounded.packed_push = True
+                        actual = bounded._render(planner, counts, prices, None, device, maximum, indexed)
+                        self._assert_same_geometry(actual, expected)
+                self.assertEqual(bounded.packed_calls, 2)
+
+        balanced = np.ones_like(counts)
+        self.assertIsNone(bounded._render(planner, balanced, prices, None, device, maximum, False))
+        with patch.object(planner, "_search", return_value=None) as fallback:
+            bounded._render(planner, counts, prices, 128, device, maximum, False)
+        fallback.assert_called_once()
+        self.assertEqual(bounded.packed_calls, 3)
+
+    def _assert_same_geometry(self, actual, expected):
+        for field in ("owners", "owner_rows", "width", "local", "peak", "published_slots"):
+            self.assertEqual(getattr(actual, field), getattr(expected, field))
+        for field in ("copies", "sorted_ids", "counts"):
+            torch.testing.assert_close(getattr(actual, field), getattr(expected, field), atol=0, rtol=0)
+        for h in (1, 5120):
+            route = actual.metadata.for_kernel(h)
+            ref = expected.metadata.for_kernel(h)
+            for field, value in vars(ref).items():
+                if field == "_elements":
+                    continue
+                if isinstance(value, torch.Tensor):
+                    torch.testing.assert_close(getattr(route, field), value, atol=0, rtol=0)
+                else:
+                    self.assertEqual(getattr(route, field), value)

@@ -509,8 +509,13 @@ def _pack_host_route(
         storage.extend(bytes((-len(storage)) % _METADATA_ALIGNMENT))
     buffer = _upload_route_tensor(torch.frombuffer(storage, dtype=torch.uint8), device)
     tensors = [buffer[start:end].view(dtype) for start, end, dtype in slices]
+    active = all(end > start for start, end in zip([0, *wide[4]], wide[4]))
+    return _route_from_fields(tensors, capacity, hidden_size, active)
+
+
+def _route_from_fields(tensors, capacity, hidden_size, all_experts_active):
+    """Bind the same row and element units for both Host metadata encoders."""
     offsets, sizes = tensors[:5], tensors[5:7]
-    all_experts_active = all(end > start for start, end in zip([0, *wide[4]], wide[4]))
     native = RouteMetadata(
         dispatch_src_off=tensors[7], dispatch_target_off=tensors[8], dispatch_size=tensors[11],
         combine_src_off=tensors[9], combine_target_off=tensors[10], combine_size=tensors[12],
