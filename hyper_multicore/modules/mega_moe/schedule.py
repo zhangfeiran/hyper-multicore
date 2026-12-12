@@ -177,7 +177,7 @@ def describe_schedule_policy(name):
 
 def configure_expert_queues(
     cfg, graph, spec, *, forward, mx_gradient_helpers=False, mx_activation_first=False, bf16_replica_helpers=False,
-    dx_join_tasks=(),
+    dx_join_tasks=(), local_compute=False,
 ):
     """Compile a policy over fixed QP0 owners and serialize the existing queue ABI."""
     if spec.schedule_policy == 'auto':
@@ -196,6 +196,14 @@ def configure_expert_queues(
     for expert, tid in enumerate(dx_join_tasks):
         math[2 * (expert % stages.cores)].append(tid)
     vectors = transport_queues(cfg, spec, communication)
+    if local_compute:
+        if communication or mx_helpers or bf16_replica_helpers or dx_join_tasks or spec.precision != 'mxfp8':
+            raise ValueError("Local MX compute queues cannot own communication or replica tasks")
+        # Each logical stage has two vector tasks per Cube. No odd vector
+        # worker is needed for peer transfers when dispatch is external.
+        for worker in range(0, len(math), 2):
+            queue = math[worker]
+            math[worker], math[worker + 1] = queue[::2], queue[1::2]
     if spec.architecture == 3510 and spec.precision == 'mxfp8' and spec.transport_engine == 'udma':
         # These queues own arithmetic dependencies only. Transport keeps its QP0 polling interval.
         for queue in (*cubes, *math):

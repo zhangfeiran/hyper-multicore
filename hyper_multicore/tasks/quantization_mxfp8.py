@@ -46,10 +46,12 @@ class MxQuantDescriptor:
     worker_count: int = 1
     task_type: int = MX_QUANT_TASK
     clamp_limit_bits: int = 0
+    probability_port: int = 0
+    probability_stride: int = 0
 
     def __post_init__(self) -> None:
         fields = (self.columns, self.expert_index, self.worker_index, self.worker_count,
-                  self.task_type, self.clamp_limit_bits)
+                  self.task_type, self.clamp_limit_bits, self.probability_port, self.probability_stride)
         if any(not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= 0xFFFFFFFF
                for value in fields):
             raise ValueError('MX quant descriptor fields must be nonnegative uint32 integers')
@@ -63,6 +65,9 @@ class MxQuantDescriptor:
             raise ValueError('SwiGLU backward output columns must be a multiple of 128')
         if self.clamp_limit_bits >= 0x7F800000 or (self.task_type == MX_QUANT_TASK and self.clamp_limit_bits):
             raise ValueError('MX clamp bits require an activation task and a finite nonnegative float32')
+        if (self.probability_port >= 63 or self.probability_stride and not self.probability_port
+                or self.probability_port and self.task_type == MX_QUANT_TASK):
+            raise ValueError('MX probability operands require a SwiGLU task and valid graph ports')
 
     @property
     def block_rows(self) -> int:
@@ -76,9 +81,10 @@ class MxQuantDescriptor:
 
     def serialize(self) -> bytes:
         """Return the 64-byte little-endian native record."""
-        return _RECORD.pack(MX_QUANT_MAGIC, 2, 2, self.columns, self.expert_index,
+        return _RECORD.pack(MX_QUANT_MAGIC, 3 if self.probability_port else 2, 2, self.columns, self.expert_index,
                             self.worker_index, self.worker_count, self.block_rows, self.block_columns,
-                            self.task_type, _RECORD.size, self.clamp_limit_bits, 0, 0, 0)
+                            self.task_type, _RECORD.size, self.clamp_limit_bits,
+                            self.probability_port, self.probability_stride, 0)
 
 
 def serialize_mx_quant_descriptors(records: Iterable[MxQuantDescriptor]) -> bytes:
@@ -96,6 +102,8 @@ class Mxfp8QuantFillConfig:
     first: bool
     records: list
     clamp_limit_bits: int = 0
+    probability_port: int = 0
+    probability_stride: int = 0
 
     def fill(self, cfg: Any, op: OperatorNode, tsv: TaskSplitValue) -> None:
         """Populate the runtime task table and MX quantization records."""
@@ -106,5 +114,6 @@ class Mxfp8QuantFillConfig:
                 self.records.append(MxQuantDescriptor(
                     columns=self.columns, expert_index=expert, worker_index=worker,
                     worker_count=self.workers, task_type=self.kind, clamp_limit_bits=self.clamp_limit_bits,
+                    probability_port=self.probability_port, probability_stride=self.probability_stride,
                 ))
         fill_expert_compute_tasks(cfg, op, tsv, self.kind, self.workers, self.first, indices, cube=False)

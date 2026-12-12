@@ -285,6 +285,9 @@ fc2_input = (activation_bf16.float() * probability.float()).to(torch.bfloat16)
 ```
 
 `probability` 在此按专家行广播。BF16 路径保留这两处舍入，因此 FC2 前后乘概率的舍入结果可能不同。
+A5 MXFP8 也可选择前乘。SwiGLU GroupQuant 对加权后的 BF16 激活做双轴量化。
+训练时保存加权前的 BF16 激活，反向直接用它与 FC2 的输入梯度计算 FP32 路由概率梯度。
+前乘需要带 `mega_moe_mxfp8_before_fc2` 能力的原生制品。默认仍在 FC2 后加权。
 裁剪梯度在边界处保留：gate 在裁剪变量不大于 `L` 时传递梯度（SiLU 前为 `g`，SiLU 后为 `SiLU(g)`），
 up 在 `-L <= u <= L` 时传递梯度；越过边界后相应分支梯度为零。
 

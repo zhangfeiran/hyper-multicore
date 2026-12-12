@@ -106,8 +106,6 @@ def _resolve_expert_options(precision, activation, numerics_options, tuning_opti
     activation_parameters = _resolve_activation_parameters(activation)
     if precision == "mxfp8":
         validate_mxfp8_activation(activation_parameters)
-        if numerics.apply_probs_before_fc2:
-            raise ValueError("MXFP8 does not support before-FC2 probability weighting")
     return numerics, tuning, scheduler, activation_parameters
 
 

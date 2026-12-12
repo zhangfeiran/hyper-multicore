@@ -21,6 +21,15 @@ def _load_mxfp8_native() -> None:
 
 
 @lru_cache(maxsize=1)
+def require_mxfp8_before_fc2() -> None:
+    """Require V3 weighted SwiGLU records before emitting them to a native provider."""
+    _load_mxfp8_native()
+    capability = getattr(torch.ops.hyper_multicore, "mega_moe_mxfp8_before_fc2", None)
+    if capability is None or not capability():
+        raise RuntimeError("The loaded MXFP8 provider lacks before-FC2 probability weighting")
+
+
+@lru_cache(maxsize=1)
 def require_mxfp8_row_quant_input() -> None:
     """Bind the two-output forward task to a native provider that accepts it."""
     _load_mxfp8_native()

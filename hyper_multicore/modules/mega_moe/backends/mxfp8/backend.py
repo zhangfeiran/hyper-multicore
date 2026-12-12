@@ -12,6 +12,7 @@ from .diagnostics import prepare_mx_diagnostics
 from .execution import MXFP8Execution
 from .autograd import execute_mxfp8_experts
 from .graph import build_mxfp8_runtime
+from .launch import require_mxfp8_before_fc2
 from .weights import MXFP8ExpertWeightBinding
 
 
@@ -62,6 +63,8 @@ class Resources(_MegaMoeExecutionResources):
         # Capability rejection participates in the common construction collective.
         if self.spec.architecture != 3510:
             raise ValueError("MXFP8 experts require arch35")
+        if self.spec.apply_probs_before_fc2:
+            require_mxfp8_before_fc2()
 
     def plan_for_capacity(self, capacity, device, *, tokens=None, route_experts=None, row_only_input=False,
                           packed_input=False, packet_row_offsets=False, packet_fold_empty=False):

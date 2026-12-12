@@ -16,7 +16,7 @@
 from dataclasses import dataclass
 from typing import Any
 from hyper_multicore.modules.mega_moe.numerics import validate_mxfp8_activation
-from hyper_multicore.scheduler.config import (TaskAiCoreType, TaskDescC, TaskSplitValue, TaskType,
+from hyper_multicore.scheduler.config import (EVENT_INVALID_ID, TaskAiCoreType, TaskDescC, TaskSplitValue, TaskType,
     init_task_split_value, configure_ready_handshake, validate_runtime_config, mega_moe_event_capacity)
 from hyper_multicore.scheduler.graph import ComputeGraph, OperatorNode, OpType, TensorSpec, SplitSpec
 from hyper_multicore.scheduler.runtime import allocate_runtime_config
@@ -29,6 +29,8 @@ from hyper_multicore.tasks.activation import encode_activation_bound
 from hyper_multicore.tasks.swiglu_mxfp8 import Mxfp8SwiGLUFillConfig
 from hyper_multicore.tasks.utils import add_dynamic_data, add_terminate, advance_tsv_vector_only
 from ...spec import MegaMoeSpec
+from ...probability import ProbabilityLayout, probability_stride
+from ...task_options import MegaMoeTransportPayload
 from ...schedule import TWO_EXPERT_PIPELINE, configure_expert_queues
 
 _PACKED_DISPATCH_ROW_OFFSETS = 1 << 5
@@ -167,10 +169,15 @@ class _JoinExpertDx:
 def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
                        home_experts: int | None = None, gradient_helpers: bool = False,
                        row_only_input: bool = False, packed_input: bool = False,
-                       packet_row_offsets: bool = False, packet_fold_empty: bool = False) -> MXFP8Runtime:
+                       packet_row_offsets: bool = False, packet_fold_empty: bool = False,
+                       local_compute: bool = False) -> MXFP8Runtime:
     """Wire per-expert dependencies; preserve adopted math, transport and task boundaries."""
     activation_parameters = spec.activation_parameters
     validate_mxfp8_activation(activation_parameters)
+    if local_compute and (spec.ep_size != 1 or spec.rank_id != 0 or spec.dispatch_mode != "push"
+                          or home_experts is not None or spec.device_replica_planner or gradient_helpers
+                          or spec.prioritize_routed_backward or packed_input or not spec.apply_probs_before_fc2):
+        raise ValueError("Local MX compute requires already dispatched, weighted rows without replicas")
     clamp_bits = encode_activation_bound(activation_parameters.clamp_limit, name="clamp_limit")
     if home_experts is not None and not 0 < home_experts < spec.local_experts:
         raise ValueError("An MX replica graph requires an original home bank and guest slots")
@@ -196,7 +203,10 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
     if packed_input:
         specs[0].dtype_size = specs[2].dtype_size = 1
     graph, gmms, quants = ComputeGraph(), [], []
-    _add_transport(graph, specs, forward=forward, dispatch_split=spec.dispatch_split, combine_split=spec.combine_split)
+    if not local_compute:
+        _add_transport(graph, specs, forward=forward, dispatch_split=spec.dispatch_split, combine_split=spec.combine_split)
+    probability_port = len(specs) if spec.apply_probs_before_fc2 else 0
+    stride = probability_stride(spec) if probability_port and not local_compute else 0
     h, width, capacity, cubes = spec.hidden_size, spec.intermediate_size, spec.receive_capacity, spec.num_cube_cores
     prioritize_routed = (spec.prioritize_routed_backward and not forward and home_experts is None
                          and spec.dispatch_mode == 'push')
@@ -209,7 +219,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
         if kind == MX_QUANT_TASK:
             fill = Mxfp8QuantFillConfig(kind, columns, vectors, first, quants)
         else:
-            fill = Mxfp8SwiGLUFillConfig(kind, columns, vectors, first, quants, clamp_bits)
+            fill = Mxfp8SwiGLUFillConfig(kind, columns, vectors, first, quants, clamp_bits,
+                                         probability_port, stride)
         _add_compute(graph, name, specs, inputs + [glist, qtable], outputs, fill, vectors, types[kind])
 
     def _gmm(name, layout, dims, inputs, output, scales, projection=None):
@@ -237,6 +248,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
         _gmm('dw1', 'TN', (h, 2 * width, capacity), [17, 27], 18, (30, 28))
         _gmm('dx', 'NT', (capacity, h, 2 * width), [10, 11], 12, (26, 29), projection=0)
         order = ['dispatch', 'quant_dy', 'dw2', 'da', 'swiglu_grad_quant', 'dw1', 'dx', 'combine']
+    if local_compute:
+        order = order[1:-1]
     if prioritize_routed:
         order = ['dispatch', 'quant_dy', 'da', 'swiglu_grad_quant', 'dx', 'combine']
         # Combine owns its fixed, cross-rank credit. Advancing the per-expert
@@ -263,7 +276,7 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
     dw2_start = 0
     event_bases = {}
     dx_join_tasks = range(0)
-    dispatch_vectors = graph.get_op('dispatch').task_num
+    dispatch_vectors = 0 if local_compute else graph.get_op('dispatch').task_num
     combine_vector_start = 0
     for op in graph.topological_sort():
         start = values.pre_task_num
@@ -274,6 +287,18 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
             if op.predecessors and op.name not in ('dw1', 'dw2'):
                 values.pre_pre_event_num = event_bases[op.predecessors[0].name]
         op.fill_config.fill(cfg, op, values)
+        if local_compute and op.name in ('quant_x', 'quant_dy'):
+            for index in range(start, values.pre_task_num):
+                cfg.all_tasks[index].dependent_event = EVENT_INVALID_ID
+        if stride and (op.name == 'dispatch' or (op.name == 'combine' and not forward)):
+            payload = (MegaMoeTransportPayload.TOKENS_WITH_PROBABILITIES if op.name == 'dispatch'
+                       else MegaMoeTransportPayload.TOKENS_WITH_PROBABILITY_GRADIENTS)
+            descriptor = ProbabilityLayout(stride, probability_port).descriptor()
+            for index in range(start, values.pre_task_num):
+                task = cfg.all_tasks[index]
+                task.outputs[1] = descriptor
+                task.num_outputs = 2
+                task.extra_value_1 |= int(payload)
         if packet_options and op.name == 'dispatch':
             for index in range(start, values.pre_task_num):
                 cfg.all_tasks[index].extra_value_1 |= packet_options
@@ -289,21 +314,25 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
             # on dW2 for return helpers while SwiGLU can start as dW2 runs.
             for offset in range(op.task_num):
                 cfg.all_tasks[start + offset].dependent_event = cfg.all_tasks[dw2_start + offset].dependent_event
-    combine = graph.get_op('combine')
     if prioritize_routed:
         values.pre_pre_event_num = values.all_event_num - 1
         values.pre_event_num = values.all_event_num
-    add_terminate(cfg, values, combine.task_num)
-    revise_task_queue(cfg, values, dispatch_vectors, combine_vector_start - dispatch_vectors, combine.task_num)
+    if not local_compute:
+        combine = graph.get_op('combine')
+        add_terminate(cfg, values, combine.task_num)
+        revise_task_queue(cfg, values, dispatch_vectors, combine_vector_start - dispatch_vectors, combine.task_num)
     add_dynamic_data(cfg, values, glist)
     cfg.task_num = sum(op.task_num for op in graph.topological_sort())
     cfg.atomic_add_values[0] = 1
     configure_ready_handshake(cfg, values)
     validate_runtime_config(cfg, values, cubes)
     cfg = configure_expert_queues(cfg, graph, spec, forward=forward, mx_gradient_helpers=gradient_helpers,
-                                  mx_activation_first=activation_first, dx_join_tasks=dx_join_tasks)
+                                  mx_activation_first=activation_first, dx_join_tasks=dx_join_tasks,
+                                  local_compute=local_compute)
     gradient_ready = _mx_gradient_ready_events(cfg, spec.local_experts, cubes) if gradient_helpers else ()
     native_operator = 'HyperMegaMoeMxfp8' if forward else 'HyperMegaMoeMxfp8Grad'
+    extra = (2 + int(local_compute and not forward)) if probability_port else 0
+    schedule = 'local' if local_compute else 'QP1'
     return MXFP8Runtime(graph, cfg, serialize_mx_gmm_descriptors(gmms),
-                        serialize_mx_quant_descriptors(quants), len(specs),
-                        f'{spec.schedule_policy}/QP1', native_operator, gradient_ready)
+                        serialize_mx_quant_descriptors(quants), len(specs) + extra,
+                        f'{spec.schedule_policy}/{schedule}', native_operator, gradient_ready)

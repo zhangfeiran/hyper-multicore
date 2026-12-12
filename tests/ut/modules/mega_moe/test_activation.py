@@ -90,9 +90,13 @@ class TestActivation(TestCase):
 
         with self.assertRaisesRegex(ValueError, "clamp only before SiLU"):
             MegaMoeExperts(**options, activation=replace(activation, clamp_after_silu=True))
-        with self.assertRaisesRegex(ValueError, "before-FC2"):
-            MegaMoeExperts(**options, activation=activation,
-                           numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True))
+        weighted = MegaMoeExperts(**options, activation=activation,
+                                  numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True))
+        self.addCleanup(weighted.close)
+        self.assertFalse(experts.apply_probs_before_fc2)
+        self.assertTrue(weighted.apply_probs_before_fc2)
+        with self.assertRaisesRegex(ValueError, "identical configuration"):
+            MegaMoeExperts.share_execution_resources([experts, weighted])
 
     def test_situglu_layers_share_only_with_matching_parameters(self):
         """Share a workspace across compatible SiTUGLU layers before execution."""

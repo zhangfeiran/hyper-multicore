@@ -139,27 +139,41 @@ class MXFP8Execution:
                 x_row, x_scale, x_col, x_col_scale, a_scale, a_col, a_col_scale,
                 weight1.col_scale, weight2.col_scale, forward.gmm, forward.quant,
             ]
+            probabilities = probs.float().contiguous()
+            auxiliary = ()
+            if spec.apply_probs_before_fc2:
+                planes = workspace.probabilities(spec)
+                if probabilities.numel():
+                    torch_npu.npu_scatter_nd_update_(
+                        planes.slice(probabilities.numel()), route.unpermute_mapping.view(-1, 1),
+                        probabilities.reshape(-1))
+                origin = up.new_empty((capacity, spec.intermediate_size) if retain_backward else (0,))
+                auxiliary = (planes.raw, origin)
             events = workspace.prepare_event_counters(forward=True, counter_bytes=forward.event_capacity * 4)
             if self.placement is None:
-                self._launch(buffers, forward, events, plan)
+                self._launch([*buffers, *auxiliary] if auxiliary else buffers, forward, events, plan)
             else:
                 with self.weight_prefetch.lease((weight1, weight2), self.placement,
                                                 backward=False) as (guests, ready):
-                    self._launch([*buffers, *guests, ready], forward, events, plan)
+                    self._launch([*buffers, *guests, ready, *auxiliary], forward, events, plan)
             expert_output = routed_buffer[:route.routed_tokens.shape[0]]
-            if (retain_backward and not pull and source_buffer.numel()
-                    and source_buffer.untyped_storage().data_ptr() != hidden.untyped_storage().data_ptr()):
-                # This stream orders the copy after the Push graph's last use of the permutation.
-                # The private buffer keeps the dProbs input alive beyond the workspace lease.
-                expert_output = source_buffer.copy_(expert_output)
-            elif retain_backward or not self.nograd_no_clone:
-                expert_output = expert_output.clone()
-            probabilities = probs.float().contiguous()
-            output = torch_npu.npu_moe_token_unpermute(expert_output, route.unpermute_mapping, probs=probabilities)
+            if spec.apply_probs_before_fc2:
+                output = multicore_ops.moe_token_permute_grad(
+                    expert_output, route.unpermute_mapping, expert_output.shape[0] // spec.top_k, spec.top_k)
+                probability_input = origin
+            else:
+                if (retain_backward and not pull and source_buffer.numel()
+                        and source_buffer.untyped_storage().data_ptr() != hidden.untyped_storage().data_ptr()):
+                    # The private buffer keeps the dProbs input alive beyond the workspace lease.
+                    expert_output = source_buffer.copy_(expert_output)
+                elif retain_backward or not self.nograd_no_clone:
+                    expert_output = expert_output.clone()
+                output = torch_npu.npu_moe_token_unpermute(expert_output, route.unpermute_mapping, probs=probabilities)
+                probability_input = expert_output
             if (self.nograd_no_clone and not retain_backward
                     and output.untyped_storage().data_ptr() == routed_buffer.untyped_storage().data_ptr()):
                 raise RuntimeError('No-grad MX unpermute output must not alias shared routed storage.')
-            saved = ((x_col, x_col_scale, a_col, a_col_scale, up, expert_output, probabilities,
+            saved = ((x_col, x_col_scale, a_col, a_col_scale, up, probability_input, probabilities,
                       route.unpermute_mapping, metadata.group_list, transport.dispatch_target_off,
                       transport.dispatch_src_off, transport.dispatch_size, transport.combine_target_off,
                       transport.combine_src_off, transport.combine_size) if retain_backward else ())
@@ -190,7 +204,7 @@ class MXFP8Execution:
         """Run the backward graph on the saved route and current weights."""
         workspace, plan = self.resources.workspace, metadata.plan
         spec, device = plan.spec, gradient.device
-        (x_col, x_col_scale, a_col, a_col_scale, up, expert_output, probs, mapping, group_list,
+        (x_col, x_col_scale, a_col, a_col_scale, up, probability_input, probs, mapping, group_list,
          dispatch_target, dispatch_source, dispatch_size, combine_target, combine_source, combine_size) = saved
         capacity = x_col.shape[0]
         dy_row, dy_scale, dy_col, dy_col_scale = _quantized_buffers(
@@ -201,7 +215,6 @@ class MXFP8Execution:
         source = (workspace.source_buffer[:metadata.source_rows] if pull else
                   torch.empty((metadata.source_rows, spec.hidden_size), dtype=torch.bfloat16, device=device))
         dispatch = torch.empty((capacity, spec.hidden_size), dtype=torch.bfloat16, device=device) if pull else None
-        grad_probs = torch.empty_like(probs)
         da = torch.empty((capacity, spec.intermediate_size), dtype=torch.bfloat16, device=device)
         dx = torch.empty((capacity, spec.hidden_size), dtype=torch.bfloat16, device=device)
         partial_dtype = torch.float32 if spec.partial_weight_grad_dtype == "float32" else torch.bfloat16
@@ -215,9 +228,19 @@ class MXFP8Execution:
             if not pull:
                 dispatch = workspace.expert_buffer
             routed_buffer = workspace.routed_buffer
-            multicore_ops.mega_moe_unpermute_grad_out(
-                expert_output, gradient.reshape(-1, spec.hidden_size).contiguous(), mapping, probs, source, grad_probs,
-            )
+            flat_gradient = gradient.reshape(-1, spec.hidden_size).contiguous()
+            auxiliary = ()
+            if spec.apply_probs_before_fc2:
+                planes = workspace.probabilities(spec)
+                auxiliary = (planes.raw, probability_input)
+                if metadata.source_rows:
+                    multicore_ops.moe_token_permute_from_mapping_out(
+                        flat_gradient, mapping, probs, source, planes.slice(metadata.source_rows))
+            else:
+                grad_probs = torch.empty_like(probs)
+                multicore_ops.mega_moe_unpermute_grad_out(
+                    probability_input, flat_gradient, mapping, probs, source, grad_probs,
+                )
             buffers = [
                 dispatch, dispatch_target, workspace.source_buffer if pull else source,
                 dispatch_source, dispatch_size,
@@ -229,14 +252,18 @@ class MXFP8Execution:
             ]
             events = workspace.prepare_event_counters(forward=False, counter_bytes=plan.backward.event_capacity * 4)
             if self.placement is None:
-                self._launch(buffers, plan.backward, events, plan, direction="backward")
+                self._launch([*buffers, *auxiliary] if auxiliary else buffers,
+                             plan.backward, events, plan, direction="backward")
             else:
                 gradient_options = {"device_groups": group_list} if bounded else {}
                 with self.weight_prefetch.lease((weight1, weight2), self.placement,
                                                 backward=True) as (guests, ready), \
                         self.gradient_pool.native_return(self.placement, plan.backward, (dw1, dw2),
                                                          **gradient_options) as returns:
-                    self._launch([*buffers, *guests, ready, *returns], plan.backward, events, plan, direction="backward")
+                    self._launch([*buffers, *guests, ready, *returns, *auxiliary],
+                                 plan.backward, events, plan, direction="backward")
+            if spec.apply_probs_before_fc2:
+                grad_probs = planes.slice(metadata.source_rows, gradient=True).index_select(0, mapping).reshape_as(probs)
             grad_hidden = multicore_ops.moe_token_permute_grad(
                 routed_buffer[:metadata.source_rows], mapping,
                 gradient.numel() // spec.hidden_size, spec.top_k,
