@@ -188,6 +188,9 @@ class _MegaMoeExecutionResources:
                     edges_op = getattr(torch.ops.hyper_multicore, "mega_moe_mxfp8_device_edges", None)
                     if edges_op is None or not edges_op():
                         raise RuntimeError("The loaded A5 MXFP8 artifact lacks device replica edge support")
+                    if (specification.get("fixed_replica_experts") is None
+                            and not hasattr(torch.ops.hyper_multicore, "bounded_replica_plan_k64")):
+                        raise RuntimeError("The loaded A5 MXFP8 artifact lacks K64 replica planning")
                 self.plan = self._initial_plan(tensor)
                 self.workspace = MegaMoeWorkspace(
                     shared=shared, event_experts=_workspace_event_experts(specification) if placement else None,

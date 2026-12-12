@@ -2,25 +2,29 @@
 # SPDX-License-Identifier: Apache-2.0
 """Verify fixed MXFP8 device quota rendering independently of transport."""
 
+from itertools import permutations
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import MXDeviceReplicaRoute, MXFixedReplicaRoute
 
 
 def test_fixed_replica_spills_the_exact_source_suffix():
-    spec = SimpleNamespace(local_experts=2, ep_size=4, num_experts=8, max_receive_rows=4)
+    spec = SimpleNamespace(local_experts=2, ep_size=4, num_experts=8, max_receive_rows=256)
     route = MXFixedReplicaRoute((-1, -1, -1, 0), spec, torch.device("cpu"))
     ids = (
         torch.tensor([0, 1, 0, 3], dtype=torch.int32), torch.tensor([0, 2, 0, 3], dtype=torch.int32),
         torch.tensor([0, 4], dtype=torch.int32), torch.empty(0, dtype=torch.int32),
     )
+    ids = tuple(row.view(-1, 2).repeat_interleave(64, dim=0).flatten() for row in ids)
     wire = torch.stack([
         torch.cat((torch.tensor([0, row.numel() // 2, 15]), torch.bincount(row, minlength=8))).int()
         for row in ids
     ])
     expected = ([0, 1, 0, 4], [0, 3, 11, 4], [11, 6], [])
+    expected = [torch.tensor(row).view(-1, 2).repeat_interleave(64, dim=0).flatten().tolist() for row in expected]
     counts = torch.stack([torch.bincount(torch.tensor(row, dtype=torch.int64), minlength=12) for row in expected])
     for rank, row in enumerate(ids):
         inverse = row.argsort(stable=True).argsort().int()
@@ -28,15 +32,16 @@ def test_fixed_replica_spills_the_exact_source_suffix():
         assert planned.tolist() == expected[rank]
         torch.testing.assert_close(virtual_wire[:, :3], wire[:, :3])
         torch.testing.assert_close(virtual_wire[:, 3:], counts.int())
-        assert virtual_wire[:, 3:].view(4, 4, 3).sum(dim=(0, 2)).tolist() == [4, 3, 1, 2]
+        assert virtual_wire[:, 3:].view(4, 4, 3).sum(dim=(0, 2)).tolist() == [256, 192, 64, 128]
 
 
 def test_device_planner_changes_weight_and_gradient_edges_with_route():
     """Rotate donor and guest while keeping the executor's physical width."""
-    spec = SimpleNamespace(local_experts=2, ep_size=4, num_experts=8, max_receive_rows=4)
+    spec = SimpleNamespace(local_experts=2, ep_size=4, num_experts=8, max_receive_rows=256)
     route = MXDeviceReplicaRoute(spec, (0, 0, 0, 0), torch.device("cpu"))
     original = (torch.tensor([0, 1, 0, 3]), torch.tensor([0, 2, 0, 3]), torch.tensor([0, 4]),
                 torch.empty(0, dtype=torch.int64))
+    original = tuple(row.view(-1, 2).repeat_interleave(64, dim=0).flatten() for row in original)
     for shift in (0, 2):
         rows = tuple((row + 2 * shift) % spec.num_experts for row in original)
         wire = torch.stack([
@@ -53,3 +58,88 @@ def test_device_planner_changes_weight_and_gradient_edges_with_route():
             assert edges.flatten().tolist() == copies
             torch.testing.assert_close(actual_wire, expected_wire)
             torch.testing.assert_close(actual_ids, expected_ids)
+
+
+def _render(counts, cap, *, edges=(), nodes=(), fixed=None):
+    peers, experts = counts.shape
+    spec = SimpleNamespace(local_experts=experts // peers, ep_size=peers, num_experts=experts, max_receive_rows=cap)
+    if fixed is None:
+        planner = MXDeviceReplicaRoute(spec, nodes or (0,) * peers, "cpu", mte_edges=edges)
+    else:
+        planner = MXFixedReplicaRoute(fixed, spec, "cpu")
+    wire = torch.zeros(peers, experts + 3, dtype=torch.int32)
+    wire[:, 1] = counts.sum(1)
+    wire[:, 3:] = counts
+    # Independent source intervals, including empty sources and splits within a source.
+    rows = []
+    for rank in range(peers):
+        row = torch.arange(experts).repeat_interleave(counts[rank]).flip(0)
+        inverse = row.argsort(stable=True).argsort().int()
+        actual, ids, *edge = planner.prepare(wire, row, inverse, rank)
+        torch.testing.assert_close(actual[:, :3], wire[:, :3])
+        rows.append(torch.bincount(ids, minlength=peers * planner.width).int())
+        if rank == 0:
+            expected = actual[:, 3:]
+            copies = (edge or [planner.copies])[0].flatten().tolist()
+        torch.testing.assert_close(actual[:, 3:], expected)
+        assert (edge or [planner.copies])[0].flatten().tolist() == copies
+    torch.testing.assert_close(torch.stack(rows), expected)
+    return copies, expected.reshape(peers, peers, planner.width)
+
+
+@pytest.mark.parametrize("fixed", [None, (-1, 0)])
+def test_source_suffix_keeps_full_k64_groups(fixed):
+    counts = torch.tensor([[53, 9, 20, 0], [78, 13, 0, 20]], dtype=torch.int32)
+    copies, wire = _render(counts, 128, fixed=fixed)
+    assert copies == [-1, 0]
+    assert wire[:, 0, 0].tolist() == [53, 11]
+    assert wire[:, 1, -1].tolist() == [0, 67]
+    assert wire.sum((0, 2)).tolist() == [86, 107]
+
+
+@pytest.mark.parametrize("rows", [0, 1, 63, 64, 65, 127, 128, 129])
+def test_unused_fixed_edge_does_not_split_tail(rows):
+    counts = torch.tensor([[rows, 0], [0, 0]], dtype=torch.int32)
+    _, wire = _render(counts, 129, fixed=(-1, 0))
+    assert wire.sum((0, 2)).tolist() == [rows, 0]
+
+
+def test_next_expert_can_fit_and_unreachable_or_too_small_guest_fails_closed():
+    # Excess 12. Expert 0 must move 31 rows, expert 1 can move 15.
+    counts = torch.tensor([[95, 79, 0, 0], [0, 0, 73, 74]], dtype=torch.int32)
+    copies, wire = _render(counts, 162)
+    assert copies == [-1, 1]
+    assert wire.sum((0, 2)).tolist() == [159, 162]
+    for kwargs in (dict(nodes=(1, 2)), dict(edges=((1, 0), (0, 1))), dict(fixed=(-1, 0))):
+        _, rejected = _render(counts, 162, **kwargs)
+        assert rejected.sum((0, 2)).max() > 162
+        assert rejected.sum() == counts.sum()
+
+
+def test_sparse_reachable_edges_replace_sorted_pairing():
+    edges = tuple(tuple(i + j == 3 for i in range(4)) for j in range(4))
+    copies, wire = _render(torch.diag(torch.tensor([192, 160, 32, 48])), 128, edges=edges)
+    assert copies == [-1, -1, 1, 0]
+    assert wire.sum((0, 2)).tolist() == [128, 128, 64, 112]
+
+
+def test_all_three_by_three_graphs_agree_with_exhaustive_assignment():
+    spec = SimpleNamespace(local_experts=1, ep_size=6, num_experts=6, max_receive_rows=128)
+    counts = torch.diag(torch.tensor([192, 160, 144, 0, 16, 32], dtype=torch.int32))
+    wire = torch.cat((torch.zeros(6, 3, dtype=torch.int32), counts), dim=1)
+    wire[:, 1] = counts.diag()
+    empty = torch.empty(0, dtype=torch.int32)
+    for mask in range(512):
+        edges = [[False] * 6 for _ in range(6)]
+        for i in range(3):
+            for j in range(3, 6):
+                edges[i][j] = edges[j][i] = bool(mask & (1 << (3 * i + j - 3)))
+        feasible = any(all(edges[i][j] for i, j in enumerate(p)) for p in permutations(range(3, 6)))
+        plan = MXDeviceReplicaRoute(spec, (0,) * 6, "cpu", mte_edges=edges)
+        actual, _, copies = plan.prepare(wire, empty, empty, 3)
+        placed = actual[:, 3:].view(6, 6, 2)
+        assert (placed.sum((0, 2)).max().item() <= 128) == feasible
+        assert torch.equal(placed.sum((1, 2)), counts.sum(1))
+        assert all(i < 0 or edges[i][j] for j, i in enumerate(copies.flatten().tolist()))
+        if feasible:
+            assert placed[:, :3, 0].sum(0).tolist() == [128] * 3

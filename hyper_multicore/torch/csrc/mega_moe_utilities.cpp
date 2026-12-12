@@ -240,24 +240,31 @@ std::tuple<OptionalTensor, OptionalTensor, OptionalTensor> BoundedReplicaPlan(
               "replica node and MTE tables must be contiguous INT32 on the route device");
   const auto aligned = [](int64_t value) { return (value + 7) / 8 * 8; };
   const auto width = experts + peers + 3;
-  const auto words = aligned(payload.numel()) + aligned(peers * width) + aligned(experts) +
-                     aligned(3 * experts) + aligned(edges.numel()) + 6 * aligned(peers);
-  if (ub <= 0 || words * 4 > ub / 4 * 3 || source_cap > INT32_MAX / top_k / peers) return {};
+  const auto shared = aligned(experts) + aligned(edges.numel()) + 6 * aligned(peers);
+  const auto full = shared + aligned(payload.numel()) + aligned(peers * width) + aligned(3 * experts);
+  // A compact launch streams one source at a time and returns the retained
+  // prefix per guest. The device tensor renderer expands these into the wire.
+  const bool compact = full * 4 > ub / 4 * 3;
+  const auto words = compact ? shared + aligned(experts + 3) + aligned(3 * peers) : full;
+  TORCH_CHECK(ub > 0 && words * 4 <= ub / 4 * 3 && words * 4 <= INT32_MAX &&
+                  source_cap <= INT32_MAX / top_k / peers,
+              "bounded replica planner exceeds device UB or INT32 row capacity");
   const c10::DeviceGuard guard(payload.device());
-  auto wire = at::empty({peers, width}, payload.options());
+  auto wire = compact ? at::Tensor() : at::empty({peers, width}, payload.options());
   auto copies = at::empty({peers, 1}, payload.options());
-  auto mapping = at::empty({3, experts}, payload.options());
+  auto mapping = compact ? at::empty({peers}, payload.options()) : at::empty({3, experts}, payload.options());
   const auto stream = c10_npu::getCurrentNPUStream().stream(false);
   auto run = [=]() -> int {
     auto launch = SelectUtility(payload.get_device(), HMC_UTILITY_ARCH22(HmcLaunchBoundedReplicaPlan),
                                 HMC_UTILITY_ARCH35(HmcLaunchBoundedReplicaPlan));
     launch(1, stream, static_cast<uint8_t*>(payload.data_ptr()), static_cast<uint8_t*>(nodes.data_ptr()),
-           static_cast<uint8_t*>(edges.data_ptr()), static_cast<uint8_t*>(wire.data_ptr()),
+           static_cast<uint8_t*>(edges.data_ptr()), compact ? nullptr : static_cast<uint8_t*>(wire.data_ptr()),
            static_cast<uint8_t*>(copies.data_ptr()), static_cast<uint8_t*>(mapping.data_ptr()),
            peers, experts / peers, rank, cap, source_cap, top_k, words * 4);
     return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
   };
   at_npu::native::OpCommand::RunOpApi("HmcBoundedReplicaPlan", run);
+  if (compact) return {std::nullopt, copies, mapping};
   return {wire, copies, mapping};
 }
 }  // namespace
@@ -267,14 +274,14 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
         "(Tensor?, Tensor?, Tensor?)");
   m.def("bounded_route_offsets(Tensor payload, int rank, int ub, int hidden_size, "
         "int max_source_tokens, int max_receive_rows, int top_k) -> (Tensor, Tensor)");
-  m.def("bounded_replica_plan(Tensor payload, Tensor nodes, Tensor edges, int rank, int ub, int cap, "
+  m.def("bounded_replica_plan_k64(Tensor payload, Tensor nodes, Tensor edges, int rank, int ub, int cap, "
         "int max_source_tokens, int top_k) -> (Tensor?, Tensor?, Tensor?)");
 }
 TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) {
   m.impl("route_offsets", RouteOffsets);
   m.impl("route_offsets_and_summary", RouteOffsetsAndSummary);
   m.impl("bounded_route_offsets", BoundedRouteOffsets);
-  m.impl("bounded_replica_plan", BoundedReplicaPlan);
+  m.impl("bounded_replica_plan_k64", BoundedReplicaPlan);
 }
 
 #if HMC_UTILITY_ARCH3510

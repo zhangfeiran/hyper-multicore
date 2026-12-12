@@ -1087,8 +1087,8 @@ def bounded_replica_plan(
     payload: torch.Tensor, nodes: torch.Tensor, edges: torch.Tensor, rank: int, ub_bytes: int,
     max_receive_rows: int, max_source_tokens: int, top_k: int,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
-    """Choose bounded replica edges and return physical counts and local token metadata."""
+    """Return wire, copies and local map, or None, copies and per-guest prefixes in compact mode."""
     _load_native()
-    return torch.ops.hyper_multicore.bounded_replica_plan(
+    return torch.ops.hyper_multicore.bounded_replica_plan_k64(
         payload, nodes, edges, rank, ub_bytes, max_receive_rows, max_source_tokens, top_k,
     )

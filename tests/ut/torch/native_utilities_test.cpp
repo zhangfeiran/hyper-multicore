@@ -97,7 +97,7 @@ int main(int argc, char** argv) {
       using Output = std::tuple<c10::optional<at::Tensor>, c10::optional<at::Tensor>, c10::optional<at::Tensor>>;
       using Plan = Output(const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t,
                           int64_t, int64_t, int64_t, int64_t);
-      auto plan = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::bounded_replica_plan", "")
+      auto plan = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::bounded_replica_plan_k64", "")
                       .typed<Plan>();
       plan.redispatch(key, at::zeros({2, 5}, options), at::zeros({2}, options), at::ones({2, 2}, options),
                       0, 262144, 32, 16, 1);

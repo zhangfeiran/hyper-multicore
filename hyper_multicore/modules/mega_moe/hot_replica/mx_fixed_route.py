@@ -1,6 +1,6 @@
 # Copyright 2026 Huawei Technologies Co., Ltd. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Plan token quotas on the device over fixed MXFP8 weight and gradient edges."""
+"""Plan MXFP8 source suffixes without splitting a 64-row reduction group."""
 
 import torch
 
@@ -10,7 +10,7 @@ from ..route import _upload_route_tensor
 
 
 class MXFixedReplicaRoute:
-    """Use one fixed guest slot per rank and spill only the rows above the cap."""
+    """Use one fixed guest slot per rank and keep complete reduction groups at home."""
 
     def __init__(self, copies, spec, device):
         self.copies_by_rank = tuple((expert,) for expert in copies)
@@ -43,8 +43,10 @@ class MXFixedReplicaRoute:
         totals = counts.sum(dim=0, dtype=torch.int32)
         loads = totals.view(self.peers, self.home).sum(dim=1, dtype=torch.int32)
         edge_counts = counts.index_select(1, self.donor_experts)
-        keep = (totals.index_select(0, self.donor_experts)
-                - (loads.index_select(0, self.donor_ranks) - self.cap).clamp_min(0)).clamp_min(0)
+        rows = totals.index_select(0, self.donor_experts)
+        excess = (loads.index_select(0, self.donor_ranks) - self.cap).clamp_min(0)
+        aligned = (rows - excess).clamp_min(0).div(64, rounding_mode="floor") * 64
+        keep = torch.where(excess > 0, aligned, rows)
         # Spill suffixes in source-rank order. When the edge cannot absorb a
         # donor's demand, the bounded metadata validator rejects the actual loads.
         move = torch.minimum((edge_counts.cumsum(dim=0, dtype=torch.int32) - keep).clamp_min(0), edge_counts)
@@ -66,6 +68,59 @@ class MXFixedReplicaRoute:
         return torch.cat((gathered[:, :3], virtual_counts), dim=1), virtual_ids
 
 
+def _cpu_replica_plan(counts, nodes, access, home, cap):
+    """CPU reference for exercising the tensor renderer without an NPU runtime."""
+    totals = counts.sum(0).tolist()
+    loads = [sum(totals[i:i + home]) for i in range(0, len(totals), home)]
+    copies = [-1] * len(nodes)
+    prefixes = [torch.iinfo(torch.int32).max] * len(nodes)
+
+    def candidate(owner, guest):
+        if access and not access[owner][guest]:
+            return None
+        excess = loads[owner] - cap
+        experts = range(owner * home, (owner + 1) * home)
+        for expert in sorted(experts, key=totals.__getitem__, reverse=True):
+            rows = totals[expert]
+            keep = (rows - excess) // 64 * 64
+            if keep >= 0 and rows - keep <= cap - loads[guest]:
+                return expert, keep
+        return None
+
+    for node in dict.fromkeys(nodes):
+        group = [rank for rank, label in enumerate(nodes) if label == node]
+        owners = sorted((i for i in group if loads[i] > cap), key=loads.__getitem__, reverse=True)
+        guests = sorted((i for i in group if loads[i] < cap), key=loads.__getitem__)
+        if len(owners) > len(guests):
+            continue
+        choices = {i: {j: edge for j in guests if (edge := candidate(i, j)) is not None} for i in owners}
+        if all(j in choices[i] for i, j in zip(owners, guests)):
+            for i, j in zip(owners, guests):
+                copies[j], prefixes[j] = choices[i][j]
+            continue
+        for root in sorted(owners, key=lambda i: len(choices[i])):
+            queue, via, parent = [root], {root: None}, {}
+            for owner in queue:
+                for guest in choices[owner]:
+                    if guest in parent:
+                        continue
+                    parent[guest] = owner
+                    if copies[guest] >= 0:
+                        other = copies[guest] // home
+                        via[other] = guest
+                        queue.append(other)
+                        continue
+                    while guest is not None:
+                        donor = parent[guest]
+                        copies[guest], prefixes[guest] = choices[donor][guest]
+                        guest = via[donor]
+                    break
+                else:
+                    continue
+                break
+    return counts.new_tensor(copies), counts.new_tensor(prefixes)
+
+
 class MXDeviceReplicaRoute:
     """Choose and render lossless, one-slot capacity relief within each MTE node."""
 
@@ -76,20 +131,16 @@ class MXDeviceReplicaRoute:
         self.num_experts = spec.num_experts
         self.cap = spec.max_receive_rows
         self.native_inputs = None
-        if torch.device(device).type == "npu" and hasattr(torch.ops.hyper_multicore, "bounded_replica_plan"):
+        if torch.device(device).type == "cpu":
+            self.cpu_inputs = rank_nodes, mte_edges
+        else:
             ub = device_ub_bytes(torch.device(device).index)
-            if ub is not None:
-                nodes = _upload_route_tensor(torch.tensor(rank_nodes, dtype=torch.int32), device)
-                allowed = mte_edges or ((1,) * spec.ep_size,) * spec.ep_size
-                edges = _upload_route_tensor(torch.tensor(allowed, dtype=torch.int32), device)
-                self.native_inputs = nodes, edges, ub, spec.max_local_num_tokens, spec.top_k
-        self.mte_edges = _upload_route_tensor(torch.tensor(mte_edges, dtype=torch.bool), device) if mte_edges else None
-        nodes = dict.fromkeys(rank_nodes)
-        self.node_ranks = tuple(
-            _upload_route_tensor(torch.tensor([rank for rank, label in enumerate(rank_nodes) if label == node],
-                                              dtype=torch.int64), device)
-            for node in nodes
-        )
+            if ub is None:
+                raise RuntimeError("Bounded replica planning requires the NPU UB size")
+            nodes = _upload_route_tensor(torch.tensor(rank_nodes, dtype=torch.int32), device)
+            allowed = mte_edges or ((1,) * spec.ep_size,) * spec.ep_size
+            edges = _upload_route_tensor(torch.tensor(allowed, dtype=torch.int32), device)
+            self.native_inputs = nodes, edges, ub, spec.max_local_num_tokens, spec.top_k
         home_slots = [expert // self.home * self.width + expert % self.home for expert in range(spec.num_experts)]
         guest_slots = [rank * self.width + self.home for rank in range(self.peers)]
         unused = list(range(spec.num_experts, spec.num_experts + self.peers))
@@ -98,10 +149,13 @@ class MXDeviceReplicaRoute:
 
     def prepare(self, gathered, flat_ids, inverse, rank):
         """Pair overflows with spare capacity and render exact source-rank suffixes."""
-        if self.native_inputs is not None and gathered.is_contiguous():
+        counts = gathered[:, 3:]
+        if self.native_inputs is None:
+            copies, keep = _cpu_replica_plan(counts, *self.cpu_inputs, self.home, self.cap)
+        else:
             nodes, edges, ub, source_cap, top_k = self.native_inputs
             wire, copies, mapping = multicore_ops.bounded_replica_plan(
-                gathered, nodes, edges, rank, ub, self.cap, source_cap, top_k,
+                gathered.contiguous(), nodes, edges, rank, ub, self.cap, source_cap, top_k,
             )
             if wire is not None:
                 starts, retained, targets = mapping.unbind()
@@ -111,29 +165,10 @@ class MXDeviceReplicaRoute:
                                       self.home_slots.index_select(0, logical),
                                       targets.index_select(0, logical)).to(torch.int32)
                 return wire, virtual, copies
-        counts = gathered[:, 3:]
-        experts = counts.sum(dim=0, dtype=torch.int32).view(self.peers, self.home)
-        loads = experts.sum(dim=1, dtype=torch.int32)
-        hottest_rows, hottest_slots = experts.max(dim=1)
-        copies = counts.new_full((self.peers,), -1)
-        budgets = counts.new_zeros(self.peers)
-        for group in self.node_ranks:
-            node_loads = loads.index_select(0, group)
-            # The rank order breaks ties identically on every participant.
-            donors = group.index_select(0, node_loads.argsort(descending=True, stable=True))
-            guests = group.index_select(0, node_loads.argsort(stable=True))
-            overflow = (loads.index_select(0, donors) - self.cap).clamp_min(0)
-            spare = (self.cap - loads.index_select(0, guests)).clamp_min(0)
-            quota = torch.minimum(torch.minimum(overflow, spare), hottest_rows.index_select(0, donors))
-            if self.mte_edges is not None:
-                quota = quota.masked_fill(~self.mte_edges[donors, guests], 0)
-            selected = (donors * self.home + hottest_slots.index_select(0, donors)).to(torch.int32)
-            copies.index_copy_(0, guests, torch.where(quota > 0, selected, -1))
-            budgets.index_copy_(0, guests, quota)
+            copies, keep = copies.view(-1), mapping
 
         logical_copies = copies.clamp_min(0).to(torch.int64)
         source = counts.index_select(1, logical_copies)
-        keep = experts.flatten().index_select(0, logical_copies) - budgets
         move = torch.minimum((source.cumsum(dim=0, dtype=torch.int32) - keep).clamp_min(0), source)
         retained = counts.scatter_add(1, logical_copies.expand(self.peers, -1), -move)
         layout = counts.new_empty((self.peers, self.peers, self.width))
