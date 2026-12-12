@@ -126,6 +126,48 @@ def _two_expert_pipeline(stages):
     return cubes, vectors
 
 
+def _interleave_vector_waves(stages, vectors):
+    """Quantize one half ahead of the activation, leaving the next expert's Dispatch off the first path."""
+    for lane in range(stages.cores):
+        queue = []
+        previous = ()
+        for expert in range(stages.experts):
+            quant, act = (stages.tasks(role, expert, lane) for role in stages.vectors)
+            if len(quant) != 4 or len(act) != 4:
+                raise ValueError("Each MX vector wave requires both task lanes")
+            for start in (0, 2):
+                queue.extend(quant[start:start + 2])
+                queue.extend(previous)
+                previous = act[start:start + 2]
+        queue.extend(previous)
+        vectors[2 * lane] = queue
+
+
+def _row_wave_pipeline(stages):
+    """Pipe two successive M ranges per local expert, preserving the original vector lookahead."""
+    cubes, vectors = _two_expert_pipeline(stages)
+    front, back = stages.cubes
+    for lane in range(stages.cores):
+        work = []
+        previous = None
+        for expert in range(stages.experts):
+            starts = stages.tasks(front, expert, lane)
+            ends = stages.tasks(back, expert, lane)
+            if len(starts) != 2 or len(ends) != 2:
+                raise ValueError("Each row wave requires a complete pair of Cube tasks")
+            for begin, end in zip(starts, ends):
+                work.append(begin)
+                if previous is not None:
+                    work.append(previous)
+                previous = end
+        work.append(previous)
+        for role in stages.deferred_cubes:
+            for expert in range(stages.experts):
+                work.extend(stages.tasks(role, expert, lane))
+        cubes[lane] = work
+    return cubes, vectors
+
+
 def _builder_order(stages):
     """Keep builder math order on the shared fixed owners; communication owner queues remain fixed."""
     vectors = [[] for _ in range(2 * stages.cores)]
@@ -177,14 +219,16 @@ def describe_schedule_policy(name):
 
 def configure_expert_queues(
     cfg, graph, spec, *, forward, mx_gradient_helpers=False, mx_activation_first=False, bf16_replica_helpers=False,
-    dx_join_tasks=(), local_compute=False,
+    dx_join_tasks=(), local_compute=False, row_waves=False, wave_lookahead=False,
 ):
     """Compile a policy over fixed QP0 owners and serialize the existing queue ABI."""
     if spec.schedule_policy == 'auto':
         spec = replace(spec, schedule_policy=TWO_EXPERT_PIPELINE)
     stages = _expert_stages(graph, spec, forward, cfg, mx_activation_first, bool(dx_join_tasks))
     describe_schedule_policy(spec.schedule_policy)
-    cubes, math = _POLICIES[spec.schedule_policy](stages)
+    cubes, math = _row_wave_pipeline(stages) if row_waves else _POLICIES[spec.schedule_policy](stages)
+    if wave_lookahead:
+        _interleave_vector_waves(stages, math)
     if mx_gradient_helpers:
         if forward or spec.precision != 'mxfp8' or spec.transport_engine != 'udma':
             raise ValueError("MX gradient helpers require the backward UDMA graph")
@@ -218,6 +262,8 @@ def configure_expert_queues(
                             'phase': 'forward' if forward else 'backward',
                             'ep_size': spec.ep_size, 'ep_rank': spec.rank_id,
                             'stages': dict(stages.ranges)}
+    if wave_lookahead:
+        result.schedule_info['mx_vector_waves'] = True
     if dx_join_tasks:
         result.schedule_info['prioritize_routed_backward'] = True
     return result

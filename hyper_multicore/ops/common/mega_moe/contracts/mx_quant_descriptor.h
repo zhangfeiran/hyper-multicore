@@ -4,6 +4,7 @@
 #include <cfloat>
 #include <cstddef>
 #include <cstdint>
+#include "mx_row_wave.h"
 
 namespace MulticoreMx {
 constexpr uint32_t MX_FP8_E4M3FN_GE_TYPE = 36;
@@ -47,10 +48,11 @@ inline bool IsMxQuantTaskShapeValid(const MxQuantDescriptor& r) {
 __aicore__
 #endif
 inline bool IsMxQuantDescriptorValid(const MxQuantDescriptor& r) {
-  const bool plain = r.version == 2 && r.probability_port == 0 && r.probability_stride == 0;
-  const bool weighted = r.version == 3 && r.probability_port > 0 && r.probability_port < 63 &&
+  const bool wave = r.reserved == 1 || r.reserved == 2;
+  const bool plain = r.version == (wave ? 4 : 2) && r.probability_port == 0 && r.probability_stride == 0;
+  const bool weighted = r.version == (wave ? 5 : 3) && r.probability_port > 0 && r.probability_port < 63 &&
                         r.probability_stride <= UINT32_MAX && r.task_type != MX_QUANT_TASK;
-  return r.magic == MX_QUANT_MAGIC && (plain || weighted) && r.reserved == 0
+  return r.magic == MX_QUANT_MAGIC && (plain || weighted) && (wave || r.reserved == 0)
     && r.size == sizeof(r) && r.input_bytes == 2
     && r.columns > 0 && r.worker_index < r.worker_count && r.block_rows == 64
     && r.clamp_limit >= 0.0f && r.clamp_limit <= FLT_MAX && IsMxQuantTaskShapeValid(r);

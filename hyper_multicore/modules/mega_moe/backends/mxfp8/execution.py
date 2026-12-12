@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
 """Orchestrate native MX expert graphs without retaining gathered weight views."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 import os
 from typing import Any
@@ -84,10 +84,12 @@ class MXFP8Execution:
         capacity = metadata.expert_capacity
         plan_capacity = capacity if pull else workspace.expert_capacity
         route_experts = None if self.placement is None else self.placement.counts_by_source.shape[1]
+        replay = route.checkpoint_record if self.placement is not None else None
+        save_state = retain_backward or (replay is not None and replay.keep_state)
         packed_input = route.routed_tokens.dtype == torch.int8
-        if packed_input and (retain_backward or pull):
+        if packed_input and (save_state or pull):
             raise RuntimeError("Packed MXFP8 input requires an unsaved Push forward")
-        row_only_input = not retain_backward and os.environ.get("HYPER_MULTICORE_A5_MX_FORWARD_ROW_QUANT_X") == "1"
+        row_only_input = not save_state and os.environ.get("HYPER_MULTICORE_A5_MX_FORWARD_ROW_QUANT_X") == "1"
         if row_only_input or packed_input:
             require_mxfp8_row_quant_input()
         packet_row_offsets = (
@@ -116,11 +118,30 @@ class MXFP8Execution:
         else:
             source_buffer = route.routed_tokens
         forward = plan.forward
+        weight_placement = self.placement
+        up = None
+        if replay is not None and replay.agreed is not None and replay.record is not None:
+            if not retain_backward or packed_input or pull or not spec.apply_probs_before_fc2:
+                raise RuntimeError('MX checkpoint output must restore a training Push forward')
+            # A miss on any source keeps every Down and Combine, including its credits.
+            if replay.keep_up:
+                up, weight_placement = replay.projection(self.placement)
+            if replay.keep_state:
+                prefix = forward.checkpoint_state
+            else:
+                prefix = forward.checkpoint_activation if replay.keep_up else forward.checkpoint_prefix
+            chosen = torch.where(replay.agreed, prefix, forward.runtime)
+            forward = replace(forward, runtime=chosen)
+        columns = replay.take_columns() if replay is not None else None
         x_row, x_scale, x_col, x_col_scale = _quantized_buffers(
-            capacity, spec.hidden_size, spec.local_experts, device, row_only=row_only_input or packed_input)
+            capacity, spec.hidden_size, spec.local_experts, device,
+            row_only=row_only_input or packed_input or columns is not None)
         a_row, a_scale, a_col, a_col_scale = _quantized_buffers(
-            capacity, spec.intermediate_size, spec.local_experts, device)
-        up = torch.empty((capacity, 2 * spec.intermediate_size), dtype=torch.bfloat16, device=device)
+            capacity, spec.intermediate_size, spec.local_experts, device, row_only=columns is not None)
+        if columns is not None:
+            x_col, x_col_scale, a_col, a_col_scale, origin = columns
+        if up is None:
+            up = torch.empty((capacity, 2 * spec.intermediate_size), dtype=torch.bfloat16, device=device)
         down = torch.empty((capacity, spec.hidden_size), dtype=torch.bfloat16, device=device)
         if not pull:
             workspace.claim()
@@ -147,19 +168,24 @@ class MXFP8Execution:
                     torch_npu.npu_scatter_nd_update_(
                         planes.slice(probabilities.numel()), route.unpermute_mapping.view(-1, 1),
                         probabilities.reshape(-1))
-                origin = up.new_empty((capacity, spec.intermediate_size) if retain_backward else (0,))
+                if columns is None:
+                    origin = up.new_empty((capacity, spec.intermediate_size) if save_state else (0,))
                 auxiliary = (planes.raw, origin)
+                if columns is None and replay is not None and replay.keep_state and replay.agreed is not None:
+                    replay.restore_columns(x_col, x_col_scale, a_col, a_col_scale, origin)
             events = workspace.prepare_event_counters(forward=True, counter_bytes=forward.event_capacity * 4)
             if self.placement is None:
                 self._launch([*buffers, *auxiliary] if auxiliary else buffers, forward, events, plan)
             else:
-                with self.weight_prefetch.lease((weight1, weight2), self.placement,
+                with self.weight_prefetch.lease((weight1, weight2), weight_placement,
                                                 backward=False) as (guests, ready):
                     self._launch([*buffers, *guests, ready, *auxiliary], forward, events, plan)
             expert_output = routed_buffer[:route.routed_tokens.shape[0]]
             if spec.apply_probs_before_fc2:
                 output = multicore_ops.moe_token_permute_grad(
                     expert_output, route.unpermute_mapping, expert_output.shape[0] // spec.top_k, spec.top_k)
+                if replay is not None:
+                    output = replay.restore(output, up, (x_col, x_col_scale, a_col, a_col_scale, origin))
                 probability_input = origin
             else:
                 if (retain_backward and not pull and source_buffer.numel()

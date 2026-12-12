@@ -48,13 +48,16 @@ class MxQuantDescriptor:
     clamp_limit_bits: int = 0
     probability_port: int = 0
     probability_stride: int = 0
+    row_wave: int = 0
 
     def __post_init__(self) -> None:
         fields = (self.columns, self.expert_index, self.worker_index, self.worker_count,
-                  self.task_type, self.clamp_limit_bits, self.probability_port, self.probability_stride)
+                  self.task_type, self.clamp_limit_bits, self.probability_port, self.probability_stride, self.row_wave)
         if any(not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= 0xFFFFFFFF
                for value in fields):
             raise ValueError('MX quant descriptor fields must be nonnegative uint32 integers')
+        if self.row_wave not in (0, 1, 2):
+            raise ValueError("MX row wave requires a valid range")
         if self.columns == 0 or self.columns % 64:
             raise ValueError('MX quant columns must be a positive multiple of 64')
         if self.worker_count == 0 or self.worker_index >= self.worker_count:
@@ -81,10 +84,11 @@ class MxQuantDescriptor:
 
     def serialize(self) -> bytes:
         """Return the 64-byte little-endian native record."""
-        return _RECORD.pack(MX_QUANT_MAGIC, 3 if self.probability_port else 2, 2, self.columns, self.expert_index,
+        version = (3 if self.probability_port else 2) + (2 if self.row_wave else 0)
+        return _RECORD.pack(MX_QUANT_MAGIC, version, 2, self.columns, self.expert_index,
                             self.worker_index, self.worker_count, self.block_rows, self.block_columns,
                             self.task_type, _RECORD.size, self.clamp_limit_bits,
-                            self.probability_port, self.probability_stride, 0)
+                            self.probability_port, self.probability_stride, self.row_wave)
 
 
 def serialize_mx_quant_descriptors(records: Iterable[MxQuantDescriptor]) -> bytes:

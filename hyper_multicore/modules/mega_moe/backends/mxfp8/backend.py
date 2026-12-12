@@ -1,5 +1,7 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
 """MX experts reuse the managed MoE lifecycle and precision-independent transport."""
+import ctypes
+import os
 from collections import OrderedDict
 from dataclasses import dataclass, replace
 from functools import cached_property
@@ -7,6 +9,8 @@ from functools import cached_property
 import torch
 
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
+from hyper_multicore.scheduler.config import EVENT_INVALID_ID, TaskType
+from hyper_multicore.tasks.gmm_mxfp8 import MX_GMM_TASK_TYPE
 from ...resources import _MegaMoeExecutionResources
 from .diagnostics import prepare_mx_diagnostics
 from .execution import MXFP8Execution
@@ -18,6 +22,51 @@ from .weights import MXFP8ExpertWeightBinding
 
 def _device_bytes(data, device):
     return torch.frombuffer(bytearray(data), dtype=torch.uint8).to(device=device)
+
+
+def _checkpoint_config(host, *, keep_up=False, keep_state=False):
+    """Preserve the Dispatch and SwiGLU prefix, worker ownership and completion counts.
+
+    A complete Push Combine grid sends one credit per task to the same final
+    event on its destination. With the unanimous replay vote there is no
+    remote consumer. The equally sized local grid retires those credits here.
+    """
+    cfg = host.config
+    result = type(cfg)()
+    ctypes.memmove(ctypes.addressof(result), ctypes.addressof(cfg), ctypes.sizeof(cfg))
+    result.__dict__.update(cfg.__dict__)
+    final = cfg.all_tasks[cfg.task_num].dependent_event
+    offset = 0
+    removed = set()
+    disabled = {'down', 'combine'}
+    if keep_up:
+        disabled.add('up')
+    if keep_state:
+        disabled.update(('up', 'quant_x', 'swiglu_quant', 'dispatch'))
+    for op in host.graph.topological_sort():
+        end = offset + op.task_num
+        if op.name in disabled:
+            for index in range(offset, end):
+                task = result.all_tasks[index]
+                if op.name == 'combine':
+                    if (task.task_type != TaskType.TASK_SHMEM_PUT_MEM_SIGNAL or task.trigger_event != final
+                            or cfg.all_event_num_triggers[final] != op.task_num):
+                        raise ValueError('MX output replay requires a complete Push Combine grid')
+                elif keep_state:
+                    # No remote Dispatch on a hit. Drop consumers' waits, preserving
+                    # the input handshake and the separate local termination grid.
+                    if task.trigger_event in (final, cfg.ready_event):
+                        raise ValueError('MX checkpoint cannot reuse a protocol event')
+                elif task.task_type not in (MX_GMM_TASK_TYPE, TaskType.TASK_BEGIN_TASK_GRAPH):
+                    raise ValueError('MX output replay requires a projection to be a matrix multiplication')
+                task.task_type = TaskType.TASK_BEGIN_TASK_GRAPH
+                if keep_state:
+                    task.dependent_event = EVENT_INVALID_ID
+            removed.add(op.name)
+        offset = end
+    if offset != cfg.task_num or removed != disabled:
+        raise ValueError('MX output replay requires a fully lowered forward graph')
+    return result
 
 
 @dataclass
@@ -34,6 +83,29 @@ class _DeviceRuntime:
     def diagnostics(self):
         """Build the diagnostic binding only on first use."""
         return prepare_mx_diagnostics(self.host, self.spec, self.runtime.device)
+
+    @cached_property
+    def checkpoint_prefix(self):
+        """Match the full launch ABI so the group's vote can select either graph on device."""
+        return self._checkpoint_bytes(keep_up=False)
+
+    @cached_property
+    def checkpoint_activation(self):
+        """Reuse the first projection as well as the final result."""
+        return self._checkpoint_bytes(keep_up=True)
+
+    @cached_property
+    def checkpoint_state(self):
+        """Retain both TN inputs, scales and pre-weight activation in the checkpoint."""
+        return self._checkpoint_bytes(keep_up=True, keep_state=True)
+
+    def _checkpoint_bytes(self, *, keep_up, keep_state=False):
+        if not self.spec.apply_probs_before_fc2 or self.spec.dispatch_mode != 'push':
+            raise ValueError('MX checkpoint output requires a probability-weighted Push forward')
+        data = serialize_runtime_config(_checkpoint_config(self.host, keep_up=keep_up, keep_state=keep_state))
+        if len(data) != self.runtime.numel():
+            raise ValueError('MX checkpoint output changed the worker storage bounds')
+        return _device_bytes(data, self.runtime.device)
 
 
 def _device_runtime(host, device, spec):
@@ -78,16 +150,22 @@ class Resources(_MegaMoeExecutionResources):
                 raise ValueError(f"Pull receive capacity must be in [1, {limit}]")
             capacity = limit
         priority = route_experts is None and self.spec.prioritize_routed_backward
+        waves = os.getenv('HYPER_MULTICORE_A5_MX_ROW_WAVES', 'off')
+        if waves not in ('off', 'stream_train'):
+            raise ValueError("Unsupported HYPER_MULTICORE_A5_MX_ROW_WAVES policy")
+        streamed = waves == 'stream_train'
         key = (coverage, capacity, route_experts, priority, row_only_input, packed_input,
-               packet_row_offsets, packet_fold_empty)
+               packet_row_offsets, packet_fold_empty, waves)
         if key not in self._plans:
             spec = replace(self._route_spec(route_experts), local_num_tokens=coverage, receive_capacity=capacity)
             home_experts = self.spec.local_experts if route_experts is not None else None
             forward = build_mxfp8_runtime(spec, forward=True, home_experts=home_experts,
                                           row_only_input=row_only_input, packed_input=packed_input,
-                                          packet_row_offsets=packet_row_offsets, packet_fold_empty=packet_fold_empty)
+                                          packet_row_offsets=packet_row_offsets, packet_fold_empty=packet_fold_empty,
+                                          row_waves=streamed, split_input=streamed, wave_lookahead=streamed)
             backward = build_mxfp8_runtime(spec, forward=False, home_experts=home_experts,
-                                          gradient_helpers=home_experts is not None)
+                                          gradient_helpers=home_experts is not None,
+                                          split_activation=streamed, wave_lookahead=streamed)
             self._plans[key] = _MXFP8Plan(spec, _device_runtime(forward, device, spec),
                                         _device_runtime(backward, device, spec))
         self._plans.move_to_end(key)

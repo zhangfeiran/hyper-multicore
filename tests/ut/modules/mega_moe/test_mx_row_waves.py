@@ -1,0 +1,250 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
+"""A5 bounded row ranges must leave full expert communication and FP32 TN intact."""
+from collections import Counter, OrderedDict
+from dataclasses import replace
+import struct
+
+import pytest
+
+from hyper_multicore.modules.mega_moe.backends.mxfp8.backend import Resources
+from hyper_multicore.modules.mega_moe.backends.mxfp8.diagnostics import MxProfileOwnerContext, resolve_mx_profile_owner
+from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.schedule import explain_schedule
+from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
+from hyper_multicore.scheduler.config import TaskType
+from hyper_multicore.tasks.gmm_mxfp8 import MxGmmDescriptor
+from hyper_multicore.tasks.quantization_mxfp8 import MxQuantDescriptor
+
+
+def _spec(hot, rank, depth):
+    return MegaMoeSpec(
+        local_num_tokens=4096, hidden_size=5120, intermediate_size=1792, num_experts=8 * (6 + hot),
+        top_k=8, initial_capacity_factor=5.0, receive_capacity=65536, ep_size=8, ep_group=None, rank_id=rank,
+        num_cube_cores=32, dispatch_mode="push", dispatch_split=4096, combine_split=4096,
+        architecture=3510, transport_engine="udma", precision="mxfp8", prioritize_routed_backward=True,
+        partial_weight_grad_dtype="float32", device_replica_planner=hot, max_receive_rows=65536, ready_depth=depth,
+    )
+
+
+def _transport(runtime):
+    cfg = runtime.config
+    return [(row["worker"], [bytes(cfg.all_tasks[i]) for i in row["tasks"]])
+            for row in explain_schedule(cfg)["queues"] if row["kind"] == "aiv" and row["worker"] % 2]
+
+
+def _stages(runtime):
+    cfg = runtime.config
+    by_name = {}
+    offset = 0
+    for op in runtime.graph.topological_sort():
+        by_name[op.name] = cfg.all_tasks[offset:offset + op.task_num]
+        offset += op.task_num
+    assert offset == cfg.task_num
+    return by_name
+
+
+@pytest.mark.parametrize("phase,hot", [("F", False), ("R", False), ("B", False), ("F", True), ("R", True)])
+@pytest.mark.parametrize("rank,depth", [(0, 0), (3, 8), (7, 0)])
+def test_wave_ready_and_full_expert_fences(phase, hot, rank, depth):
+    """Check both per-half records, new events, all-rank Push credits and guest buffer bindings."""
+    spec = _spec(hot, rank, depth)
+    opts = dict(forward=phase != "B", home_experts=6 if hot else None, row_only_input=phase == "F",
+                packed_input=phase == "F", packet_row_offsets=phase == "F", packet_fold_empty=phase == "F")
+    original = build_mxfp8_runtime(spec, **opts)
+    candidate = build_mxfp8_runtime(spec, **opts, row_waves=True)
+    cfg = candidate.config
+    assert cfg.task_num == original.config.task_num + spec.local_experts * 128
+    assert _transport(original) and _transport(original) == _transport(candidate)
+    assert cfg.ready_event == original.config.ready_event
+    assert cfg.event_capacity == original.config.event_capacity
+    before, after = _stages(original), _stages(candidate)
+    pipeline = ("up", "swiglu_quant", "down") if phase != "B" else ("da", "swiglu_grad_quant", "dx")
+    for name in set(before) - set(pipeline):
+        assert len(before[name]) == len(after[name])
+        for base, task in zip(before[name], after[name]):
+            if name in ("dw1", "dw2"):
+                old = original.gmm_descriptors[128 * base.extra_value_0:128 * (base.extra_value_0 + 1)]
+                new = candidate.gmm_descriptors[128 * task.extra_value_0:128 * (task.extra_value_0 + 1)]
+                assert new == old
+                task = type(task).from_buffer_copy(task)
+                task.extra_value_0 = base.extra_value_0
+            assert bytes(task) == bytes(base)
+    context = MxProfileOwnerContext(spec)
+    for expert in range(spec.local_experts):
+        for wave in range(2):
+            previous = None
+            for index, name in enumerate(pipeline):
+                width = 64 if index == 1 else 32
+                op = candidate.graph.get_op(name)
+                start = (2 * expert + wave) * width
+                tasks = after[name][start:start + width]
+                event, = {t.trigger_event for t in tasks}
+                wait, = {t.dependent_event for t in tasks}
+                if previous is not None:
+                    assert previous == wait
+                previous = event
+                assert cfg.all_event_num_triggers[event] == (2 * width if index == 2 else width)
+                for lane, task in enumerate(tasks):
+                    base = before[name][expert * width + lane]
+                    assert resolve_mx_profile_owner(op, task, context) == rank * spec.local_experts + expert
+                    assert task.extra_value_1 == base.extra_value_1
+                    assert bytes(task.inputs) == bytes(base.inputs)
+                    if index == 1:
+                        offset = 64 * task.extra_value_0
+                        assert struct.unpack_from("<H", candidate.quant_descriptors, offset + 4) == (4,)
+                        assert struct.unpack_from("<Q", candidate.quant_descriptors, offset + 56) == (1 + wave,)
+                    else:
+                        desc = MxGmmDescriptor.from_buffer_copy(candidate.gmm_descriptors, 128 * task.extra_value_0)
+                        assert desc.version == 2 and desc.flags == 1 | ((wave + 1) << 2)
+                        assert desc.group_list_offset == expert * 8 and desc.cube_index == lane
+                if index == 0:
+                    assert wait == before[name][expert * width].dependent_event
+                if index == 2:
+                    assert event == before[name][expert * width].trigger_event
+    emitted = Counter(t.trigger_event for name in pipeline for t in after[name])
+    assert len(emitted) == 5 * spec.local_experts
+    assert all(cfg.all_event_num_triggers[k] == v for k, v in emitted.items())
+    assert cfg.all_tasks[cfg.task_num].task_type == TaskType.TASK_TERMINATE
+
+
+def test_row_wave_domains():
+    """Refuse incompatible transport, backward schedule, or range records."""
+    spec = _spec(False, 1, 0)
+    for key, value in (("dispatch_mode", "pull"), ("schedule_policy", "builder_order")):
+        with pytest.raises(ValueError, match="A5 Push"):
+            build_mxfp8_runtime(replace(spec, **{key: value}), forward=True, row_waves=True)
+    with pytest.raises(ValueError, match="dX priority"):
+        build_mxfp8_runtime(_spec(True, 1, 0), forward=False, home_experts=6, gradient_helpers=True, row_waves=True)
+    for wave in (-1, 3, False):
+        with pytest.raises(ValueError):
+            MxQuantDescriptor(5120, 0, row_wave=wave)
+
+
+@pytest.mark.parametrize("ep", [8, 32, 48])
+@pytest.mark.parametrize("packed", [True, False])
+def test_input_waves_keep_probabilities_and_dispatch(ep, packed):
+    spec = replace(_spec(True, ep - 1, 0), ep_size=ep, num_experts=ep * 7, apply_probs_before_fc2=True)
+    opts = dict(forward=True, home_experts=6, row_only_input=packed, packed_input=packed)
+    full = build_mxfp8_runtime(spec, **opts)
+    halves = build_mxfp8_runtime(spec, **opts, row_waves=True, split_input=True)
+    assert _transport(full) == _transport(halves)
+    before, after = _stages(full), _stages(halves)
+    cfg = halves.config
+    assert cfg.task_num == full.config.task_num + 192 * 7
+    emitted = Counter()
+    for j in range(7):
+        for wave in range(2):
+            previous = before['quant_x'][64 * j].dependent_event
+            for op, count in [('quant_x', 64), ('up', 32), ('swiglu_quant', 64), ('down', 32)]:
+                start = (2 * j + wave) * count
+                tasks = after[op][start:start + count]
+                event = tasks[0].trigger_event
+                for task in tasks:
+                    assert task.dependent_event == previous and task.trigger_event == event
+                    emitted[event] += 1
+                    if count == 64:
+                        at = task.extra_value_0 * 64
+                        version, = struct.unpack_from('<H', halves.quant_descriptors, at + 4)
+                        port, stride, part = struct.unpack_from('<IQQ', halves.quant_descriptors, at + 44)
+                        assert part == 1 + wave
+                        if op == 'quant_x':
+                            assert (version, port, stride) == (4, 0, 0)
+                        else:
+                            assert version == 5 and port > 0 and stride > 0
+                previous = event
+            assert previous == before['down'][32 * j].trigger_event
+    assert len(emitted) == 7 * 7
+    assert all(cfg.all_event_num_triggers[k] == v for k, v in emitted.items())
+
+
+def test_wave_plan_lifetime(monkeypatch):
+    """A later wave request must not modify an already retained plan."""
+    resources = Resources.__new__(Resources)
+    resources.spec = _spec(False, 1, 0)
+    resources._plans = OrderedDict()
+    resources._plan_cache_size = 4
+    resources._token_capacity = 4096
+    key = "HYPER_MULTICORE_A5_MX_ROW_WAVES"
+    plans = {}
+    for mode in ("off", "stream_train"):
+        monkeypatch.setenv(key, mode)
+        plans[mode] = resources.plan_for_capacity(65536, "cpu")
+        for attr, width in (("forward", 192), ("backward", 160)):
+            base = getattr(plans["off"], attr).host.config.task_num
+            expected = base + width * resources.spec.local_experts * int(mode == "stream_train")
+            assert getattr(plans[mode], attr).host.config.task_num == expected
+    monkeypatch.setenv(key, "off")
+    assert resources.plan_for_capacity(65536, "cpu") is plans["off"]
+    monkeypatch.setenv(key, "bad")
+    with pytest.raises(ValueError, match="ROW_WAVES"):
+        resources.plan_for_capacity(65536, "cpu")
+
+
+@pytest.mark.parametrize('ep', [8, 32, 48])
+def test_activation_waves_join_before_both_full_tn(ep):
+    spec = replace(_spec(True, ep - 1, 0), ep_size=ep, num_experts=ep * 7, apply_probs_before_fc2=True)
+    options = dict(forward=False, home_experts=6, gradient_helpers=True)
+    full = build_mxfp8_runtime(spec, **options)
+    halves = build_mxfp8_runtime(spec, **options, split_activation=True)
+    before, after = _stages(full), _stages(halves)
+    assert halves.gradient_ready_events == full.gradient_ready_events
+    assert _transport(full) == _transport(halves)
+    cfg = halves.config
+    assert cfg.task_num == full.config.task_num + 160 * 7
+    for j in range(7):
+        start = 2 * j
+        first = after['quant_dy'][start * 64]
+        second = after['quant_dy'][(start + 1) * 64]
+        assert first.dependent_event == before['quant_dy'][j * 64].dependent_event
+        assert second.dependent_event == first.trigger_event != second.trigger_event
+        assert cfg.all_event_num_triggers[second.trigger_event] == 64
+        for wave in (start, start + 1):
+            quant = after['quant_dy'][wave * 64]
+            da = after['da'][wave * 32]
+            swiglu = after['swiglu_grad_quant'][wave * 64]
+            assert da.dependent_event == quant.trigger_event
+            assert swiglu.dependent_event == da.trigger_event
+            assert swiglu.trigger_event == after['swiglu_grad_quant'][start * 64].trigger_event
+            assert cfg.all_event_num_triggers[swiglu.trigger_event] == 128
+            assert swiglu.task_type != TaskType.TASK_BEGIN_TASK_GRAPH
+        assert all(t.dependent_event == second.trigger_event for t in after['dw2'][j * 32:(j + 1) * 32])
+        assert all(t.dependent_event == swiglu.trigger_event for t in after['dw1'][j * 32:(j + 1) * 32])
+        for k in ('dw2', 'dw1', 'dx'):
+            assert len(before[k]) == len(after[k]) == 7 * 32
+            assert before[k][j * 32].trigger_event == after[k][j * 32].trigger_event
+    assert cfg.all_tasks[cfg.task_num].task_type == TaskType.TASK_TERMINATE
+
+
+@pytest.mark.parametrize("ep", [8, 32, 48])
+@pytest.mark.parametrize("phase", ["F", "R", "B"])
+def test_windowed_quantization_queue_keeps_producers_before_consumers(ep, phase):
+    """Issue one half of lookahead. The adjacent expert never gates the first activation."""
+    spec = replace(_spec(True, ep - 1, 0), ep_size=ep, num_experts=ep * 7, apply_probs_before_fc2=True)
+    forward = phase != "B"
+    options = dict(forward=forward, home_experts=6, row_only_input=phase == "F", packed_input=phase == "F",
+                   row_waves=forward, split_input=forward, split_activation=not forward, gradient_helpers=not forward)
+    base = build_mxfp8_runtime(spec, **options)
+    current = build_mxfp8_runtime(spec, wave_lookahead=True, **options)
+    assert base.quant_descriptors == current.quant_descriptors
+    assert base.gmm_descriptors == current.gmm_descriptors
+    assert base.gradient_ready_events == current.gradient_ready_events
+    assert _transport(base) == _transport(current)
+    queues = explain_schedule(current.config)["queues"]
+    original = explain_schedule(base.config)["queues"]
+    stages = current.config.schedule_info['stages']
+    q = stages['quant_input'][0]
+    a = stages['activation' if forward else 'activation_grad'][0]
+    order = [q]
+    for i in range(14):
+        if i + 1 < 14:
+            order.append(q + (i + 1) * 64)
+        order.append(a + i * 64)
+    work = [start + lane for start in order for lane in range(64)]
+    for before, after in zip(original, queues):
+        if after['kind'] != 'aiv' or after['worker'] % 2:
+            assert before == after
+            continue
+        lane = after['worker'] // 2 - 4
+        assert after["tasks"] == (work[lane::28] if lane >= 0 else [])
+    with pytest.raises(ValueError, match="paired quantization"):
+        build_mxfp8_runtime(spec, forward=True, home_experts=6, row_waves=True, wave_lookahead=True)

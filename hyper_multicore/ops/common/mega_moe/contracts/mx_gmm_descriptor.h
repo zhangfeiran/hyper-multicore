@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include "mx_row_wave.h"
 
 namespace MulticoreMx {
 constexpr uint32_t MX_GMM_MAGIC = 0x4D58474D;
@@ -12,6 +13,9 @@ constexpr uint32_t MX_GMM_TASK_TYPE = 142;
 constexpr uint32_t MX_GMM_MAX_BUFFERS = 64;
 constexpr uint32_t MX_GMM_DYNAMIC_GROUP = 1;
 constexpr uint32_t MX_GMM_PREZEROED_OUTPUT = 2;
+constexpr uint32_t MX_GMM_WAVE_VERSION = 2;
+constexpr uint32_t MX_GMM_WAVE_FIRST = 1U << 2;
+constexpr uint32_t MX_GMM_WAVE_SECOND = 2U << 2;
 
 enum class MxLayout : uint32_t { NN = 0, NT = 1, TN = 2 };
 enum class MxOutput : uint32_t { BF16 = 0, FP32 = 1 };
@@ -62,7 +66,12 @@ MX_DESCRIPTOR_INLINE bool IsMxGmmTilingValid(const MxGmmDescriptor& r) {
 }
 
 MX_DESCRIPTOR_INLINE bool IsMxGmmDescriptorValid(const MxGmmDescriptor& r) {
-  return r.magic == MX_GMM_MAGIC && r.version == MX_GMM_VERSION && r.size == sizeof(r)
+  const bool wave = r.version == MX_GMM_WAVE_VERSION && r.layout != static_cast<uint32_t>(MxLayout::TN)
+    && (r.flags == (MX_GMM_DYNAMIC_GROUP | MX_GMM_WAVE_FIRST) ||
+        r.flags == (MX_GMM_DYNAMIC_GROUP | MX_GMM_WAVE_SECOND));
+  const bool whole = r.version == MX_GMM_VERSION &&
+    !(r.flags & ~(MX_GMM_DYNAMIC_GROUP | MX_GMM_PREZEROED_OUTPUT));
+  return r.magic == MX_GMM_MAGIC && (whole || wave) && r.size == sizeof(r)
     && r.layout <= static_cast<uint32_t>(MxLayout::TN) && r.cube_count > 0 && r.cube_index < r.cube_count
     && r.n > 0
     && IsMxGmmTilingValid(r) && r.base_k == 128
@@ -70,6 +79,14 @@ MX_DESCRIPTOR_INLINE bool IsMxGmmDescriptorValid(const MxGmmDescriptor& r) {
     && r.output_dtype <= static_cast<uint32_t>(MxOutput::FP32) && r.group_list_offset % 8 == 0;
 }
 MX_DESCRIPTOR_INLINE void ResolveMxGmmGroup(MxGmmDescriptor& r, uint64_t start, uint64_t end) {
+  if (r.version == MX_GMM_WAVE_VERSION) {
+    const uint64_t split = start + MxRowWaveCut(end - start);
+    if (r.flags & MX_GMM_WAVE_FIRST) {
+      end = split;
+    } else {
+      start = split;
+    }
+  }
   const uint64_t expert = r.group_list_offset / 8;
   const uint64_t output_bytes = r.output_dtype == static_cast<uint32_t>(MxOutput::BF16) ? 2 : 4;
   if (r.layout == static_cast<uint32_t>(MxLayout::TN)) {

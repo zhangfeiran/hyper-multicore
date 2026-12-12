@@ -195,8 +195,16 @@ __aicore__ inline void ExecuteMxQuant(const MxQuantDescriptor& r, GM_ADDR source
   AscendC::GlobalTensor<int64_t> groups;
   groups.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(group_list));
   groups.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-  const int64_t start = r.expert_index == 0 ? 0 : groups.GetValue(r.expert_index - 1);
-  const int64_t count = groups.GetValue(r.expert_index) - start;
+  const int64_t base = r.expert_index == 0 ? 0 : groups.GetValue(r.expert_index - 1);
+  const int64_t rows = groups.GetValue(r.expert_index) - base;
+  if (base < 0 || rows < 0) {
+    AscendC::Trap();
+    return;
+  }
+  const int64_t cut = r.reserved ? MxRowWaveCut(rows) : rows;
+  const int64_t begin = r.reserved == 2 ? cut : 0;
+  const int64_t count = r.reserved == 2 ? rows - cut : cut;
+  const int64_t start = base + begin;
   if (packed_input) {
     if (column != nullptr || column_scale != nullptr || r.task_type != MX_QUANT_TASK || count < 0 || start < 0) {
       AscendC::Trap();
@@ -217,7 +225,7 @@ __aicore__ inline void ExecuteMxQuant(const MxQuantDescriptor& r, GM_ADDR source
     return;
   }
   auto probs = ProbabilityRows(r, inputs, launch, start, count);
-  ExecuteMxQuantRange(r, source, gradient, row, row_scale, column, column_scale, start, 0, count, probs);
+  ExecuteMxQuantRange(r, source, gradient, row, row_scale, column, column_scale, base, begin, count, probs);
 }
 
 __aicore__ inline void ExecuteMxQuantTask(const MulticoreRuntime::TaskDesc& task, GM_ADDR* input_list,

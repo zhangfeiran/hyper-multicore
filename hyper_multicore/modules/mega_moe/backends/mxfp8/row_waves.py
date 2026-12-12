@@ -1,0 +1,70 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
+"""Split independent M rows while preserving the physical expert and full TN fences."""
+from dataclasses import replace
+
+from hyper_multicore.scheduler.config import ATOMIC_ADD_VALUE_LEN, TaskDescC
+from hyper_multicore.tasks.utils import advance_tsv_cube_only, advance_tsv_vector_only
+
+
+def _pair(records, index, vector):
+    """Give both halves explicit record versions. Older workers reject both versions."""
+    record = records[index]
+    if vector:
+        first, second = (replace(record, row_wave=i) for i in (1, 2))
+    else:
+        first = type(record).from_buffer_copy(record)
+        second = type(record).from_buffer_copy(record)
+        for wave, item in enumerate((first, second), 1):
+            item.version = 2
+            item.flags |= wave << 2
+    records[index] = first
+    records.append(second)
+    return len(records) - 1
+
+
+def expand_row_waves(cfg, op, values, stage, records, *, split_input=False, split_activation=False):
+    """Use separate per-half projection and activation events. Join on the last projection."""
+    vector = stage in (-1, 1)
+    experts = values.single_rank_expert_num
+    count = op.task_num
+    width = count // experts
+    base = values.pre_task_num - count
+    # Keep all protocol event numbers unchanged. Allocate from the spare
+    # slots after both complete handshake lines in the existing workspace.
+    extra = values.all_event_num + 3 + 2 * ATOMIC_ADD_VALUE_LEN
+    if extra + (2 + int(split_input)) * experts + ATOMIC_ADD_VALUE_LEN > cfg.event_capacity:
+        raise ValueError("MX row waves exceed the event workspace")
+    # Expand backwards in place so no unread descriptor can be overwritten.
+    for i in reversed(range(count)):
+        expert, worker = divmod(i, width)
+        first = TaskDescC.from_buffer_copy(cfg.all_tasks[base + i])
+        second = TaskDescC.from_buffer_copy(first)
+        first.task_index = 2 * width * expert + worker
+        second.task_index = first.task_index + width
+        first.task_split_num = second.task_split_num = 2 * count
+        second.extra_value_0 = _pair(records, first.extra_value_0, vector)
+        if stage > 0:
+            second.dependent_event = extra + (stage - 1) * experts + expert
+        elif stage == 0 and split_input:
+            second.dependent_event = extra + 2 * experts + expert
+        if stage == -1 and split_activation:
+            # The last dY event proves that both column ranges are ready for full-K dW2.
+            second.dependent_event = first.trigger_event
+        if stage < 2 and not (stage == 1 and split_activation):
+            second.trigger_event = extra + (stage % 3) * experts + expert
+            cfg.all_event_num_triggers[second.trigger_event] = width
+        else:
+            # Join before the original full-K dW1 or the full dX/Combine consumer.
+            cfg.all_event_num_triggers[first.trigger_event] = 2 * width
+        cfg.all_tasks[base + first.task_index] = first
+        cfg.all_tasks[base + second.task_index] = second
+    indices = cfg.vector_task_indices if vector else cfg.cube_task_indices
+    offset = cfg.task_index_num[int(vector)]
+    for i in range(count):
+        indices[offset + i] = base + count + i
+    cfg.task_index_num[int(vector)] += count
+    advance = advance_tsv_vector_only if vector else advance_tsv_cube_only
+    advance(values, count)
+    op.task_num = 2 * count
+    for output in op.outputs:
+        output.split_num = op.task_num

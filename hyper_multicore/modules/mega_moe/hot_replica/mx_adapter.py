@@ -11,8 +11,11 @@ import torch
 from .. import route
 from ..heap_manager import _HeapCapacityError
 from .bf16.resources import _get_mega_bank, _release_mega_bank
-from .mx_fixed_route import MXDeviceReplicaRoute, MXFixedReplicaRoute, logical_source, replica_share_mask
+from .mx_fixed_route import (
+    MXDeviceReplicaRoute, MXFixedReplicaRoute, logical_source, phase_invariant_source, replica_share_mask,
+)
 from .mx_gradient import MXGradientPool
+from .mx_checkpoint import prepare_output_replay
 from .mx_prefetch import MXDeviceWeightPrefetch, MXWeightPrefetch
 from .placement import _LoweredPlacement
 from .planner.aligned import materialize_aligned_moves
@@ -189,7 +192,7 @@ class MXPlacementResources:
                 mask |= route._INVALID_COUNTS_MASK
         stream = torch.npu.current_stream(hidden.device)
         if self.fixed_replica_experts is not None or self.device_replica_planner:
-            return self._prepare_bounded_replicas(hidden, ids, flat_ids, supplied_counts, mask, stream)
+            return self._prepare_bounded_replicas(hidden, ids, flat_ids, supplied_counts, mask, stream, probs)
         inverse = None
         router_counts = supplied_counts is not None
         if not router_counts and hidden.shape[0] * max(spec.hidden_size, spec.top_k) <= 2**31 - 1:
@@ -230,7 +233,7 @@ class MXPlacementResources:
             permuted, counts, summary, raw, metadata, None, gathered, spec, workspace,
             hidden.device, hidden.shape[0])
 
-    def _prepare_bounded_replicas(self, hidden, ids, flat_ids, supplied_counts, mask, stream):
+    def _prepare_bounded_replicas(self, hidden, ids, flat_ids, supplied_counts, mask, stream, probs):
         """Prepare bounded physical slots and the invocation's weight and gradient edges."""
         parent, spec = self.parent, self.parent.spec
         mask = route._source_packet_mask(spec, mask)
@@ -246,6 +249,12 @@ class MXPlacementResources:
         tokens = hidden.shape[0]
         valid = tokens <= spec.max_local_num_tokens and not (mask & route._INVALID_ROUTE_INPUT_MASK)
         logical = logical_source(mask)
+        replay = (prepare_output_replay(self, hidden, ids, probs, supplied_counts, mask, stream)
+                  if phase_invariant_source(mask) and spec.apply_probs_before_fc2 and spec.dispatch_mode == 'push'
+                  else None)
+        if replay is not None and replay.keep_state:
+            # TN needs the true column quantization. Send the original BF16 rows once.
+            mask &= ~route._SOURCE_FP8_PACKET_MASK
         permuted = None
         if valid and logical:
             if not (mask & route._SOURCE_FP8_PACKET_MASK) and route._can_fuse_count(hidden, spec, supplied_counts):
@@ -259,6 +268,8 @@ class MXPlacementResources:
         counts, payload, invalid = route._dynamic_route_payload(
             hidden, flat_ids, spec, supplied_counts, mask, workspace, stream=stream,
         )
+        if replay is not None:
+            payload = replay.contribute(payload)
         workspace.wait_for_reuse(stream=stream)
         gathered, work = route._start_dynamic_gather(payload, spec)
         try:
@@ -269,6 +280,8 @@ class MXPlacementResources:
         finally:
             if work is not None:
                 work.wait()
+        if replay is not None:
+            gathered = replay.resolve(gathered)
         active_spec = parent._route_spec(spec.ep_size * planner.width)
         if invalid:
             # Preserve collective participation and reject the same wire on every device.
@@ -305,6 +318,7 @@ class MXPlacementResources:
         return route.PreparedTopKRoute(
             routed, mapping, counts, metadata.combine_size.reshape(spec.ep_size, planner.width), metadata,
             maximum_received_slots=cap, weight_binding=MXBindings(placement, self.pool.prefetch, self.pool),
+            checkpoint_record=replay,
         )
 
     def _select(self, hidden, gathered, summary, raw, source_rows, mask, stream, *, snapshot=None, use_snapshot=False):

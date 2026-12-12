@@ -165,7 +165,7 @@ __aicore__ inline void ExecuteMxGmmTask(const Task& task, GM_ADDR* inputs,
   auto table = reinterpret_cast<__gm__ MxGmmDescriptor*>(inputs[task.inputs[3].input_position]);
   MxGmmDescriptor r = LoadMxGmmDescriptor(table + task.extra_value_0);
   if (!IsMxGmmDescriptorValid(r) || r.x_scale_position >= launch->buffer_count ||
-      r.w_scale_position >= launch->buffer_count || (r.flags & ~(MX_GMM_DYNAMIC_GROUP | MX_GMM_PREZEROED_OUTPUT)) != 0 ||
+      r.w_scale_position >= launch->buffer_count ||
       ((r.flags & MX_GMM_PREZEROED_OUTPUT) && r.layout != static_cast<uint32_t>(MxLayout::TN))) {
     AscendC::Trap();
   }

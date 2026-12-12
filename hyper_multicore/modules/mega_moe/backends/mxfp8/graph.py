@@ -28,6 +28,7 @@ from hyper_multicore.tasks.quantization_mxfp8 import (MX_QUANT_TASK, MX_SWIGLU_T
 from hyper_multicore.tasks.activation import encode_activation_bound
 from hyper_multicore.tasks.swiglu_mxfp8 import Mxfp8SwiGLUFillConfig
 from hyper_multicore.tasks.utils import add_dynamic_data, add_terminate, advance_tsv_vector_only
+from .row_waves import expand_row_waves
 from ...spec import MegaMoeSpec
 from ...probability import ProbabilityLayout, probability_stride
 from ...task_options import MegaMoeTransportPayload
@@ -170,7 +171,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
                        home_experts: int | None = None, gradient_helpers: bool = False,
                        row_only_input: bool = False, packed_input: bool = False,
                        packet_row_offsets: bool = False, packet_fold_empty: bool = False,
-                       local_compute: bool = False) -> MXFP8Runtime:
+                       local_compute: bool = False, row_waves: bool = False, split_input: bool = False,
+                       split_activation: bool = False, wave_lookahead: bool = False) -> MXFP8Runtime:
     """Wire per-expert dependencies; preserve adopted math, transport and task boundaries."""
     activation_parameters = spec.activation_parameters
     validate_mxfp8_activation(activation_parameters)
@@ -210,6 +212,16 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
     h, width, capacity, cubes = spec.hidden_size, spec.intermediate_size, spec.receive_capacity, spec.num_cube_cores
     prioritize_routed = (spec.prioritize_routed_backward and not forward and home_experts is None
                          and spec.dispatch_mode == 'push')
+    if split_input and (not row_waves or not forward):
+        raise ValueError("MX input waves require the forward projection pipeline")
+    if wave_lookahead and not (split_input or split_activation):
+        raise ValueError("MX vector waves require paired quantization and activation tasks")
+    if split_activation and (forward or row_waves or spec.architecture != 3510 or local_compute or
+                             spec.dispatch_mode != 'push' or not (activation_first or prioritize_routed)):
+        raise ValueError("MX dY waves require an A5 Push activation-first or dX-first backward")
+    if row_waves and (spec.architecture != 3510 or spec.dispatch_mode != 'push' or local_compute or
+                      spec.schedule_policy not in ('auto', TWO_EXPERT_PIPELINE) or not (forward or prioritize_routed)):
+        raise ValueError("MX row waves require the A5 Push pipeline and full dX priority in backward")
     vectors = 2 * cubes
     glist, gtable, qtable = (6, 25, 26) if forward else (19, 31, 32)
     types = {MX_QUANT_TASK: OpType.QUANTIZE, MX_SWIGLU_TASK: OpType.SWIGLU_QUANT,
@@ -268,7 +280,13 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
             left = 'quant_dy'
         graph.add_edge(left, right)
     graph.propagate_splits(values)
-    tasks = 1 + sum(op.task_num for op in graph.topological_sort())
+    projections = ('up', 'swiglu_quant', 'down') if forward else ('da', 'swiglu_grad_quant', 'dx')
+    waves = dict(zip(projections, (0, 1, 2))) if row_waves else {}
+    if split_input:
+        waves['quant_x'] = -1
+    if split_activation:
+        waves = {'quant_dy': -1, 'da': 0, 'swiglu_grad_quant': 1}
+    tasks = 1 + sum(op.task_num * (2 if op.name in waves else 1) for op in graph.topological_sort())
     event_capacity = mega_moe_event_capacity(spec.num_experts, spec.ep_size, compute_stages=6)
     cfg = allocate_runtime_config(tasks, event_capacity, spec.local_experts, num_workers=2 * cubes)
     init_task_split_value(values)
@@ -287,6 +305,13 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
             if op.predecessors and op.name not in ('dw1', 'dw2'):
                 values.pre_pre_event_num = event_bases[op.predecessors[0].name]
         op.fill_config.fill(cfg, op, values)
+        if op.name in waves:
+            stage = waves[op.name]
+            expand_row_waves(cfg, op, values, stage, quants if stage in (-1, 1) else gmms,
+                             split_input=split_input or split_activation, split_activation=split_activation)
+            if split_activation and stage == -1:
+                dy_fences = [cfg.all_tasks[start + offset].trigger_event
+                             for offset in range(0, op.task_num, vectors)]
         if local_compute and op.name in ('quant_x', 'quant_dy'):
             for index in range(start, values.pre_task_num):
                 cfg.all_tasks[index].dependent_event = EVENT_INVALID_ID
@@ -315,7 +340,14 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
             dx_join_tasks = range(start, values.pre_task_num)
         if activation_first and op.name == 'dw2':
             dw2_start = start
-        if activation_first and op.name == 'da':
+        if split_activation and op.name == 'dw2' and activation_first:
+            for offset in range(op.task_num):
+                cfg.all_tasks[start + offset].dependent_event = dy_fences[2 * (offset // cubes) + 1]
+        if split_activation and op.name == 'da':
+            # Each dA consumes its own quantized rows, independently of dW2.
+            for offset in range(op.task_num):
+                cfg.all_tasks[start + offset].dependent_event = dy_fences[offset // cubes]
+        elif activation_first and op.name == 'da':
             # Both consume the same dY quantization. Leave the full TN fence
             # on dW2 for return helpers while SwiGLU can start as dW2 runs.
             for offset in range(op.task_num):
@@ -334,7 +366,7 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
     validate_runtime_config(cfg, values, cubes)
     cfg = configure_expert_queues(cfg, graph, spec, forward=forward, mx_gradient_helpers=gradient_helpers,
                                   mx_activation_first=activation_first, dx_join_tasks=dx_join_tasks,
-                                  local_compute=local_compute)
+                                  local_compute=local_compute, row_waves=row_waves, wave_lookahead=wave_lookahead)
     gradient_ready = _mx_gradient_ready_events(cfg, spec.local_experts, cubes) if gradient_helpers else ()
     native_operator = 'HyperMegaMoeMxfp8' if forward else 'HyperMegaMoeMxfp8Grad'
     extra = (2 + int(local_compute and not forward)) if probability_port else 0

@@ -62,6 +62,11 @@ def logical_source(mask):
     return bool(mask & _MULTI_OWNER and mask & _LOGICAL_SOURCE)
 
 
+def phase_invariant_source(mask):
+    """Return whether identical checkpoint inputs also imply identical physical rows."""
+    return logical_source(mask) and not mask & (_LIMIT_TRAINING | _FORWARD_ONLY)
+
+
 class MXFixedReplicaRoute:
     """Use one fixed guest slot per rank and keep complete reduction groups at home."""
 
