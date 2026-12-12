@@ -30,7 +30,7 @@ experts = MegaMoeExperts(
 
 要求显式 EP 组（至少 2 rank）、各 rank 有效配置一致，以及芯片对应的融合梯度回传制品。A5 BF16 为 `ascend950`，执行器按当前 SHMEM heap 核验 owner 与 guest 之间的双向 MTE 可达性。A3 BF16 为 `ascend910_93`。活跃副本使用普通 `forward` 入口。
 
-A5 MXFP8 使用 `MegaMoeNumericsOptions(partial_weight_grad_dtype="float32")`，FP32 原属参数、TN 累加和公开 dW 使用 FP32。运行时设置 `HCCL_OP_EXPANSION_MODE=AICPU_CacheDisable`、`HYPER_MULTICORE_SHMEM_DATA_ENGINE=mte_udma`，UDMA QP 数支持 8、16、32。内部切点按 64 行对齐，显式接收硬限继续生效。重算拉取当前列轴权重，反向使用当前行轴权重。
+A5 MXFP8 使用 `MegaMoeNumericsOptions(partial_weight_grad_dtype="float32")`，FP32 原属参数、TN 累加和公开 dW 使用 FP32。运行时设置 `HCCL_OP_EXPANSION_MODE=AICPU_CacheDisable`、`HYPER_MULTICORE_SHMEM_DATA_ENGINE=mte_udma`。全组将 `HYPER_MULTICORE_SHMEM_UDMA_QP_NUM` 设为 5、8、16 或 32，QP0 用于 token，QP1 到 QP4 用于副本。内部切点按 64 行对齐，显式接收硬限继续生效。重算拉取当前列轴权重，反向使用当前行轴权重。
 
 A5 MXFP8 首次实际选出副本时，于权重预取流建立 EP 组内全部 peer 的双向 HCCL 通道。相同通信组和设备上的各层复用已建立的通道，首个活跃调用承担预热成本。
 

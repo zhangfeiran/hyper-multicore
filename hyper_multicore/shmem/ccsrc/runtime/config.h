@@ -37,7 +37,8 @@ enum class DataEngine : uint8_t {
 };
 
 constexpr bool IsValidUdmaQpCount(DataEngine engine, uint32_t count) {
-  return count == 1U || (engine == DataEngine::MteUdma && (count == 8U || count == 16U || count == 32U));
+  return count == 1U ||
+         (engine == DataEngine::MteUdma && (count == 5U || count == 8U || count == 16U || count == 32U));
 }
 
 /** @brief Validated, framework-independent Runtime configuration. */

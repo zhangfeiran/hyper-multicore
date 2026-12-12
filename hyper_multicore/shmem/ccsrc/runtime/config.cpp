@@ -127,7 +127,7 @@ Result<Config> ParseConfig(const ConfigInput &input) {
     config.udma_qp_num = qp_count.value();
     if (!IsValidUdmaQpCount(config.data_engine, config.udma_qp_num)) {
       return Result<Config>::Failure(InvalidConfig(std::string(kUdmaQpNumEnv) +
-                                    " must be 1, 8, 16 or 32; multiple QPs require mte_udma"));
+                                    " must be 1, 5, 8, 16 or 32. Multiple QPs require mte_udma"));
     }
   }
 

@@ -17,6 +17,15 @@ def _inputs():
     return placement, 2, 6, tuple(range(60, 67)), 5120 * 3584, storage, 21, 8
 
 
+def test_minimum_qp_set_keeps_token_and_helper_queues_disjoint():
+    args = _inputs()
+    v = pack_mx_gradient_return(*args[:-1], 5, device_edges=True)
+    assert v == pack_mx_gradient_return(*args, device_edges=True)
+    assert struct.unpack_from("<32Q", v, 23 * 8) == (1, 2, 3, 4) * 8
+    with pytest.raises(ValueError, match="four unowned"):
+        pack_mx_gradient_return(*args[:-1], 4, device_edges=True)
+
+
 @pytest.mark.parametrize("mode,version", [("auto", 10), ("pipeline", 11), ("mapped", 12)])
 def test_device_record_modes_keep_addresses_epoch_events_and_qps(mode, version):
     """Switch the reader only and retain the W13 release of both projections."""

@@ -57,7 +57,7 @@ def pack_mx_gradient_return(placement, rank, home, events, elements, storage, ep
         raise ValueError("MX gradient return requires a converged copy-table width")
     if not 0 < epoch < (1 << 31) or any(event <= 0 for event in events):
         raise ValueError("MX gradient return requires a fresh epoch and positive producer events")
-    if qp_count not in (8, 16, 32):
+    if qp_count not in (5, 8, 16, 32):
         raise ValueError("MX gradient return requires four unowned QPs per peer")
     if elements <= 0 or elements % 8 or not 0 < storage.chunk_elements <= (1 << 19) or storage.chunk_elements % 8:
         raise ValueError("MX gradient return requires aligned FP32 chunks")
@@ -176,8 +176,8 @@ class MXGradientPool(SharedExpertPool):
             first, second, auxiliary = self.leased_banks[:3]
             if self.cache_generation is None:
                 state = shmem.debug_state()['config']
-                if state['data_engine'] != 'mte_udma' or state['udma_qp_num'] not in (8, 16, 32):
-                    raise ValueError("Active MX gradients require at least eight UDMA QPs")
+                if state['data_engine'] != 'mte_udma' or state['udma_qp_num'] not in (5, 8, 16, 32):
+                    raise ValueError("Active MX gradients require token QP0 and dedicated helper QPs 1 through 4")
                 self._qp_count = state['udma_qp_num']
                 flags_words = 3 * self.flag_words + self._completion_words
                 auxiliary.view(torch.int32)[:flags_words].zero_()

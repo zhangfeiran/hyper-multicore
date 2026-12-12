@@ -188,8 +188,8 @@ class _MegaMoeExecutionResources:
                     if transport is None:
                         transport = "udma" if active_udma else "mte"
                         self.spec = replace(self.spec, transport_engine=transport)
-                    if mx_placement and (transport != "udma" or config["udma_qp_num"] not in (8, 16, 32)):
-                        raise ValueError("MXFP8 HotReplica requires mte_udma and 8, 16 or 32 UDMA QPs")
+                    if mx_placement and (transport != "udma" or config["udma_qp_num"] not in (5, 8, 16, 32)):
+                        raise ValueError("MXFP8 HotReplica requires mte_udma and 5, 8, 16 or 32 UDMA QPs")
                 if transport == "udma":
                     moe_transport.require_queue_backend()
                 if device_replica_planner:
