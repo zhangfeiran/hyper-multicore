@@ -564,3 +564,86 @@ def test_logical_device_route_keeps_map_private(monkeypatch):
 
     monkeypatch.setattr(ops, "logical_replica_route", render)
     assert planner.prepare_logical("payload", 31, 5120) == ("wire", "copies", "offsets", "sizes")
+
+
+def test_search_requires_logical_wire_and_uses_matching_operator(monkeypatch):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import (
+        logical_source, phase_invariant_source, replica_share_mask,
+    )
+    from hyper_multicore.torch import ops
+
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_REPLICA_SHARE", "multi_owner_search")
+    monkeypatch.delenv("HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE", raising=False)
+    with pytest.raises(ValueError, match="logical source order"):
+        replica_share_mask()
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE", "1")
+    mask = replica_share_mask()
+    assert logical_source(mask) and phase_invariant_source(mask | 1)
+    planner = object.__new__(MXDeviceReplicaRoute)
+    planner.native_inputs = "nodes", "edges", 253952, 4096, 8
+    planner.cap = 65536
+    monkeypatch.setattr(ops, "logical_replica_route", lambda *args, search=False: search)
+    assert planner.prepare_logical("payload", 31, 5120)
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_REPLICA_SHARE", "multi_owner_fill")
+    assert mask == replica_share_mask() | (256 << 20)
+    assert not planner.prepare_logical("payload", 31, 5120)
+
+
+@pytest.mark.parametrize("grad", [0, 1])
+def test_parallel_search_reduces_load_with_two_cuts_and_another_expert(monkeypatch, grad):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import replica_share_mask
+
+    totals = torch.tensor([1587, 132, 69, 582, 3, 130, 389, 69, 325, 196, 65, 259, 258, 448, 132, 256])
+    counts = torch.stack([totals // 3, totals - totals // 3, totals * 0, totals * 0]).int()
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE", "1")
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_REPLICA_SHARE", "multi_owner_fill")
+    _, original = _render(counts, 4096, flags=replica_share_mask() | grad)
+    assert original.sum((0, 2)).max() == 1474
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_REPLICA_SHARE", "multi_owner_search")
+    copies, layout = _render(counts, 4096, flags=replica_share_mask() | grad)
+    assert copies == [-1, 0, 0, 3]
+    assert layout.sum((0, 2)).tolist() == [1225, 1218, 1229, 1228]
+    assert layout.sum(0)[:, -1].tolist() == [0, 627, 384, 134]
+    assert layout.sum(0)[0].tolist() == [576, 132, 69, 448, 0]
+    assert torch.equal(layout.sum((1, 2)), counts.sum(1))
+    # Sparse edges cannot be invented when no other assignment fits.
+    edges = [[int(i == 0 and j == 1) for j in range(4)] for i in range(4)]
+    copy, sparse = _render(counts, 1228, edges=edges, flags=replica_share_mask() | grad)
+    assert copy[2:] == [-1, -1] and sparse.sum((0, 2)).max() > 1228
+
+
+@pytest.mark.parametrize("peers", [16, 32, 48, 64])
+def test_parallel_search_preserves_balanced_and_does_not_worsen_feasible_plan(monkeypatch, peers):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import _cpu_replica_plan, replica_share_mask
+
+    nodes = tuple(i // 8 for i in range(peers))
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE", "1")
+    gen = torch.Generator().manual_seed(710 + peers)
+    for mode in ("empty", "balanced", "tied", "uneven"):
+        counts = torch.full((peers, peers * 6), 0 if mode == "empty" else 64, dtype=torch.int32)
+        if mode == "tied":
+            counts[:, [0, 6]] += 660
+        if mode == "uneven":
+            counts = torch.randint(0, 128, counts.shape, generator=gen, dtype=torch.int32)
+            counts[:, :3] *= 5
+
+        def score(policy):
+            monkeypatch.setenv("HYPER_MULTICORE_A5_MX_REPLICA_SHARE", policy)
+            copies, keep = _cpu_replica_plan(counts, nodes, (), 6, 65536, replica_share_mask())
+            total = counts.sum(0).tolist()
+            loads = counts.view(peers, peers, 6).sum((0, 2)).tolist()
+            for cut, guest, expert in sorted(zip(keep.tolist(), range(peers), copies.tolist()), reverse=True):
+                if expert < 0:
+                    continue
+                assert 0 <= cut < total[expert] and cut % 64 == 0
+                assert copies[expert // 6] == -1 and expert // 6 != guest
+                rows = total[expert] - cut
+                loads[guest] += rows
+                loads[expert // 6] -= rows
+                total[expert] = cut
+            assert min(loads) >= 0 and max(loads) <= 65536 and sum(loads) == counts.sum()
+            return max(loads), (copies >= 0).sum().item()
+
+        winner = score("multi_owner_search")
+        assert winner <= score("multi_owner_fill")
+        assert (winner[1] == 0) == (mode in ("empty", "balanced"))

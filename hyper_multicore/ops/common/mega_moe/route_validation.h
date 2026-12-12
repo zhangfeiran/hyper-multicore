@@ -32,6 +32,7 @@ struct BoundedRouteValidation {
     static constexpr int32_t forward_only = 32 << policy_shift;
     static constexpr int32_t logical_source = 64 << policy_shift;
     static constexpr int32_t slot_window = 128 << policy_shift;
+    static constexpr int32_t parallel_search = 256 << policy_shift;
 
     int32_t max_source_tokens;
     int32_t max_receive_rows;
@@ -49,7 +50,8 @@ struct BoundedRouteValidation {
         const bool valid_multi = (flags & prefer_whole) ? argument == mapped_peers :
             (argument == cuts || argument == elastic || argument == (elastic | limit_training) ||
              argument == (elastic | one_expert) || argument == (elastic | one_expert | forward_only) ||
-             argument == (elastic | one_expert | slot_window));
+             argument == (elastic | one_expert | slot_window) ||
+             (ordered && argument == (elastic | one_expert | parallel_search)));
         const int32_t tokens = wire.GetValue(base + 1);
         if (wire.GetValue(base) != 0 || tokens < 0 || tokens > max_source_tokens ||
             (flags & ~participation_mask) != 0 || flags != wire.GetValue(2) ||

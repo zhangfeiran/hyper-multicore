@@ -35,6 +35,8 @@ extern "C" decltype(HmcLaunchBoundedReplicaPlan_arch2201) HmcLaunchParallelRepli
 extern "C" decltype(HmcLaunchBoundedReplicaPlan_arch3510) HmcLaunchParallelReplicaPlan_arch3510;
 extern "C" decltype(HmcLaunchBoundedReplicaPlan_arch2201) HmcLaunchSplitReplicaPlan_arch2201;
 extern "C" decltype(HmcLaunchBoundedReplicaPlan_arch3510) HmcLaunchSplitReplicaPlan_arch3510;
+extern "C" decltype(HmcLaunchBoundedReplicaPlan_arch2201) HmcLaunchSearchReplicaPlan_arch2201;
+extern "C" decltype(HmcLaunchBoundedReplicaPlan_arch3510) HmcLaunchSearchReplicaPlan_arch3510;
 extern "C" void HmcLaunchReplicaSlotIds_arch2201(unsigned, void *, uint8_t *, uint8_t *, uint8_t *, uint8_t *,
                                                  int32_t, int32_t, int32_t, int32_t, int32_t, bool);
 extern "C" decltype(HmcLaunchReplicaSlotIds_arch2201) HmcLaunchReplicaSlotIds_arch3510;
@@ -258,7 +260,7 @@ std::tuple<at::Tensor, at::Tensor> BoundedRouteOffsets(
   return {offsets, sizes};
 }
 
-template <bool Parallel, bool Split = false>
+template <bool Parallel, bool Split = false, bool Search = false>
 std::tuple<OptionalTensor, OptionalTensor, OptionalTensor> BoundedReplicaPlan(
     const at::Tensor& payload, const at::Tensor& nodes, const at::Tensor& edges,
     int64_t rank, int64_t ub, int64_t cap, int64_t source_cap, int64_t top_k) {
@@ -297,8 +299,14 @@ std::tuple<OptionalTensor, OptionalTensor, OptionalTensor> BoundedReplicaPlan(
   auto wire = compact ? at::Tensor() : at::empty({peers, pitch}, payload.options());
   auto copies = at::empty({peers, 1}, payload.options());
   at::Tensor mapping;
+  static_assert(!Search || (Parallel && Split));
+  constexpr unsigned trials = Search ? 32 : 0;
   if constexpr (Parallel) {
-    const auto map_words = (fields * experts + 15) / 16 * 16 + peers;
+    // A trial owns its copies, K64 cut points and one score cache line.
+    // Keep all scratch outside the logical source map visible to callers.
+    const auto stride = (peers + 15) / 16 * 16;
+    const auto scratch = Search ? stride + trials * (2 * stride + 16) : peers;
+    const auto map_words = (fields * experts + 15) / 16 * 16 + scratch;
     wire = wire.narrow(1, 0, width);
     mapping = at::empty({map_words}, payload.options()).narrow(0, 0, fields * experts).view({fields, experts});
   } else {
@@ -306,21 +314,24 @@ std::tuple<OptionalTensor, OptionalTensor, OptionalTensor> BoundedReplicaPlan(
   }
   const auto stream = c10_npu::getCurrentNPUStream().stream(false);
   auto run = [=]() -> int {
-    auto launch = Split ?
+    auto launch = Search ?
+        SelectUtility(payload.get_device(), HMC_UTILITY_ARCH22(HmcLaunchSearchReplicaPlan),
+                      HMC_UTILITY_ARCH35(HmcLaunchSearchReplicaPlan)) : Split ?
         SelectUtility(payload.get_device(), HMC_UTILITY_ARCH22(HmcLaunchSplitReplicaPlan),
                       HMC_UTILITY_ARCH35(HmcLaunchSplitReplicaPlan)) : Parallel ?
         SelectUtility(payload.get_device(), HMC_UTILITY_ARCH22(HmcLaunchParallelReplicaPlan),
                       HMC_UTILITY_ARCH35(HmcLaunchParallelReplicaPlan)) :
         SelectUtility(payload.get_device(), HMC_UTILITY_ARCH22(HmcLaunchBoundedReplicaPlan),
                       HMC_UTILITY_ARCH35(HmcLaunchBoundedReplicaPlan));
-    const unsigned blocks = Parallel ? (experts + 15) / 16 : 1;
+    const unsigned blocks = Search ? trials : (Parallel ? (experts + 15) / 16 : 1);
     launch(blocks, stream, static_cast<uint8_t*>(payload.data_ptr()), static_cast<uint8_t*>(nodes.data_ptr()),
            static_cast<uint8_t*>(edges.data_ptr()), compact ? nullptr : static_cast<uint8_t*>(wire.data_ptr()),
            static_cast<uint8_t*>(copies.data_ptr()), static_cast<uint8_t*>(mapping.data_ptr()),
            peers, experts / peers, rank, cap, source_cap, top_k, words * 4);
     return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
   };
-  const char* name = Split ? "HmcSplitReplicaPlan" : (Parallel ? "HmcParallelReplicaPlan" : "HmcBoundedReplicaPlan");
+  const char* name = Search ? "HmcSearchReplicaPlan" :
+      (Split ? "HmcSplitReplicaPlan" : (Parallel ? "HmcParallelReplicaPlan" : "HmcBoundedReplicaPlan"));
   at_npu::native::OpCommand::RunOpApi(name, run);
   if (compact) return {std::nullopt, copies, mapping};
   return {wire, copies, mapping};
@@ -328,10 +339,12 @@ std::tuple<OptionalTensor, OptionalTensor, OptionalTensor> BoundedReplicaPlan(
 
 // Keep the source order private to this invocation. The offset kernel can
 // only consume the validated plan which generated its own physical wire.
+template <bool Search>
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> LogicalReplicaRoute(
     const at::Tensor& payload, const at::Tensor& nodes, const at::Tensor& edges,
     int64_t rank, int64_t ub, int64_t cap, int64_t source_cap, int64_t top_k, int64_t hidden_size) {
-  auto [wire, copies, map] = BoundedReplicaPlan<true, true>(payload, nodes, edges, rank, ub, cap, source_cap, top_k);
+  auto [wire, copies, map] =
+      BoundedReplicaPlan<true, true, Search>(payload, nodes, edges, rank, ub, cap, source_cap, top_k);
   auto [offsets, sizes, unused] = RouteMetadata(*wire, rank, ub, hidden_size, false,
                                                 {source_cap, cap, top_k}, true, *map);
   return {*wire, *copies, offsets, sizes};
@@ -386,6 +399,8 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
         "int max_source_tokens, int top_k) -> (Tensor?, Tensor?, Tensor?)");
   m.def("logical_replica_route_k64(Tensor payload, Tensor nodes, Tensor edges, int rank, int ub, int cap, "
         "int max_source_tokens, int top_k, int hidden_size) -> (Tensor, Tensor, Tensor, Tensor)");
+  m.def("searched_replica_route_k64(Tensor payload, Tensor nodes, Tensor edges, int rank, int ub, int cap, "
+        "int max_source_tokens, int top_k, int hidden_size) -> (Tensor, Tensor, Tensor, Tensor)");
 }
 TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) {
   m.impl("route_offsets", RouteOffsets);
@@ -395,7 +410,8 @@ TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) {
   m.impl("bounded_replica_plan_k64", BoundedReplicaPlan<false>);
   m.impl("parallel_replica_plan_k64", BoundedReplicaPlan<true>);
   m.impl("split_replica_plan_k64", (BoundedReplicaPlan<true, true>));
-  m.impl("logical_replica_route_k64", LogicalReplicaRoute);
+  m.impl("logical_replica_route_k64", LogicalReplicaRoute<false>);
+  m.impl("searched_replica_route_k64", LogicalReplicaRoute<true>);
   m.impl("replica_slot_ids", ReplicaSlotIds);
 }
 

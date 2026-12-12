@@ -25,11 +25,13 @@ _ONE_EXPERT = 16 << _POLICY_SHIFT
 _FORWARD_ONLY = 32 << _POLICY_SHIFT
 _LOGICAL_SOURCE = 64 << _POLICY_SHIFT
 _SLOT_WINDOW = 128 << _POLICY_SHIFT
+_PARALLEL_SEARCH = 256 << _POLICY_SHIFT
 _SPLIT_POLICIES = {
     "multi_owner_split": 0,
     "multi_owner_elastic": _SOFT_TARGET,
     "multi_owner_phase": _SOFT_TARGET | _LIMIT_TRAINING,
     "multi_owner_fill": _SOFT_TARGET | _ONE_EXPERT,
+    "multi_owner_search": _SOFT_TARGET | _ONE_EXPERT | _PARALLEL_SEARCH,
     "multi_owner_window": _SOFT_TARGET | _ONE_EXPERT | _SLOT_WINDOW,
     "multi_owner_forward": _SOFT_TARGET | _ONE_EXPERT | _FORWARD_ONLY,
 }
@@ -49,6 +51,8 @@ def replica_share_mask():
         mask = pairs | _MULTI_OWNER | _MAPPED_PEERS | _SECOND_GUEST | _SPLIT_POLICIES[policy]
         if os.environ.get("HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE") == "1":
             mask |= _LOGICAL_SOURCE
+        elif mask & _PARALLEL_SEARCH:
+            raise ValueError("multi_owner_search requires logical source order")
         return mask
     if policy == "two_pairs":
         return pairs
@@ -197,6 +201,35 @@ def _multi_owner_plan(totals, nodes, access, initial, home, cap, *, prefer_whole
     return chosen
 
 
+def _choose_replica_bound(totals, nodes, access, loads, home, cap, original):
+    """Compare legal K64 plans by actual peak, then edge count, then trial order."""
+    def score(edges):
+        physical = loads.copy()
+        remaining = totals.copy()
+        for guest, expert, keep in edges:
+            moved = remaining[expert] - keep
+            remaining[expert] = keep
+            physical[guest] += moved
+            physical[expert // home] -= moved
+        return max(physical), len(edges)
+
+    # A single expert occupies at most three ranks. The two coldest possible
+    # guests cannot forward their home rows, even if all peers are reachable.
+    total = sum(loads)
+    width = 64 * len(nodes)
+    start = max((total + width - 1) // width, (max(totals) + sum(sorted(loads)[:2]) + 191) // 192)
+    stride = max(1, (total + 128 * width - 1) // (128 * width))
+    best = original
+    for index in range(31):
+        limit = (start + index * stride) * 64
+        if limit > cap or not total:
+            break
+        plan = _multi_owner_plan(totals, nodes, access, loads, home, limit, mapped=True, split=True)
+        if plan is not None and (best is None or score(plan) < score(best)):
+            best = plan
+    return best
+
+
 def _cpu_replica_plan(counts, nodes, access, home, cap, flags=0):
     """CPU reference for exercising the tensor renderer without an NPU runtime."""
     totals = counts.sum(0).tolist()
@@ -234,6 +267,9 @@ def _cpu_replica_plan(counts, nodes, access, home, cap, flags=0):
             edges = _multi_owner_plan(totals, nodes, access, loads, home, cap, prefer_whole=True, mapped=True)
         if edges is None and mapped:
             edges = _multi_owner_plan(totals, nodes, access, loads, home, cap, prefer_whole=True)
+        if flags & _PARALLEL_SEARCH:
+            edges = _choose_replica_bound(totals, nodes, access, loads, home, cap, edges)
+        if edges is None and mapped:
             # The original augmenting path remains available on the MTE graph.
             nodes = (0,) * len(nodes)
         if edges is not None:
@@ -364,9 +400,10 @@ class MXDeviceReplicaRoute:
     def prepare_logical(self, gathered, rank, hidden_size):
         """Preserve logical source order through both phases of the exchange."""
         nodes, edges, ub, source_cap, top_k = self.native_inputs
-        return multicore_ops.logical_replica_route(
-            gathered, nodes, edges, rank, ub, self.cap, source_cap, top_k, hidden_size,
-        )
+        args = gathered, nodes, edges, rank, ub, self.cap, source_cap, top_k, hidden_size
+        if os.environ.get("HYPER_MULTICORE_A5_MX_REPLICA_SHARE") == "multi_owner_search":
+            return multicore_ops.logical_replica_route(*args, search=True)
+        return multicore_ops.logical_replica_route(*args)
 
     def prepare(self, gathered, flat_ids, inverse, rank):
         """Pair overflows with spare capacity and render exact source-rank suffixes."""
