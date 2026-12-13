@@ -22,7 +22,8 @@ from hyper_multicore.scheduler.graph import ComputeGraph, OperatorNode, OpType, 
 from hyper_multicore.scheduler.runtime import allocate_runtime_config
 from hyper_multicore.scheduler.scheduler import revise_task_queue
 from hyper_multicore.tasks.alltoall import AllToAllFillConfig, AllToAllType
-from hyper_multicore.tasks.gmm_mxfp8 import MX_GMM_TASK_TYPE, Mxfp8GmmFillConfig, serialize_mx_gmm_descriptors
+from hyper_multicore.tasks.gmm_mxfp8 import (MX_GMM_LAYOUTS, MX_GMM_TASK_TYPE, Mxfp8GmmFillConfig,
+                                            serialize_mx_gmm_descriptors)
 from hyper_multicore.tasks.quantization_mxfp8 import (MX_QUANT_TASK, MX_SWIGLU_TASK, MX_SWIGLU_GRAD_TASK,
     Mxfp8QuantFillConfig, serialize_mx_quant_descriptors)
 from hyper_multicore.tasks.activation import encode_activation_bound
@@ -177,7 +178,7 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
                        direct_workers: bool = False, ready_head: bool = False,
                        local_empty: bool = False, guest_bands: bool = False,
                        split_dx: bool = False, interleave_guest: bool = False, local_stripes: str = 'off',
-                       reserve_return: bool = False) -> MXFP8Runtime:
+                       reserve_return: bool = False, rotate_cubes: bool = False) -> MXFP8Runtime:
     """Wire per-expert dependencies; preserve adopted math, transport and task boundaries."""
     activation_parameters = spec.activation_parameters
     validate_mxfp8_activation(activation_parameters)
@@ -442,6 +443,19 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
             queue.wait_mode = WAIT_HEAD
             queue.poll_interval_us = 5
         cfg.schedule_info['mx_ready_head_us'] = 5
+    if rotate_cubes:
+        if spec.architecture != 3510:
+            raise ValueError('MX Cube rotation requires A5')
+        # Blaze starts each independent matrix at logical lane zero. Vary
+        # the physical holder of that lane without changing a tile or the
+        # ordering of any worker queue. TN already rotates on the device.
+        for record in gmms:
+            if record.layout != MX_GMM_LAYOUTS['TN']:
+                expert = record.group_list_offset // 8
+                second = (record.flags >> 2) == 2
+                shift = (2 * expert + int(record.n == h) + 4 * second) * record.cube_count // 8
+                record.cube_index = (record.cube_index - shift) % record.cube_count
+        cfg.schedule_info['mx_rotate_cubes'] = True
     gradient_ready = _mx_gradient_ready_events(cfg, spec.local_experts, cubes) if gradient_helpers else ()
     native_operator = 'HyperMegaMoeMxfp8' if forward else 'HyperMegaMoeMxfp8Grad'
     extra = (2 + int(local_compute and not forward)) if probability_port else 0

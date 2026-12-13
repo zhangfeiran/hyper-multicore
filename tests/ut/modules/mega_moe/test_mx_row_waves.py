@@ -3,6 +3,7 @@
 from collections import Counter, OrderedDict
 from dataclasses import replace
 import struct
+from types import SimpleNamespace
 
 import pytest
 
@@ -156,6 +157,52 @@ def test_input_waves_keep_probabilities_and_dispatch(ep, packed):
             assert previous == before['down'][32 * j].trigger_event
     assert len(emitted) == 7 * 7
     assert all(cfg.all_event_num_triggers[k] == v for k, v in emitted.items())
+
+
+def test_rotated_projection_ownership_and_cached_plans(monkeypatch):
+    resources = Resources.__new__(Resources)
+    resources.spec = replace(_spec(True, 1, 0), num_experts=48)
+    resources.workspace = SimpleNamespace(event_experts=56)
+    resources._plans = OrderedDict()
+    resources._plan_cache_size = 4
+    resources._token_capacity = 4096
+    monkeypatch.setenv('HYPER_MULTICORE_A5_MX_ROW_WAVES', 'stream_workers')
+    key = 'HYPER_MULTICORE_A5_MX_CUBE_ROTATION'
+
+    def select(mode):
+        monkeypatch.setenv(key, mode)
+        return resources.plan_for_capacity(65536, 'cpu', route_experts=56, guest_bands=True)
+
+    original = select('off')
+    forward = select('forward')
+    both = select('both')
+    assert select('off') is original
+    assert select('forward') is forward
+    assert select('both') is both
+    assert original.backward.host.gmm_descriptors == forward.backward.host.gmm_descriptors
+    assert both.forward.host.gmm_descriptors == forward.forward.host.gmm_descriptors
+    for direction in ('forward', 'backward'):
+        before = getattr(original, direction).host
+        after = getattr(both, direction).host
+        assert not before.config.schedule_info.get('mx_rotate_cubes')
+        assert after.config.schedule_info['mx_rotate_cubes']
+        assert before.quant_descriptors == after.quant_descriptors
+        assert len(before.gmm_descriptors) == len(after.gmm_descriptors)
+        assert before.gmm_descriptors != after.gmm_descriptors
+        groups = {}
+        for offset in range(0, len(before.gmm_descriptors), 128):
+            old = MxGmmDescriptor.from_buffer_copy(before.gmm_descriptors, offset)
+            new = MxGmmDescriptor.from_buffer_copy(after.gmm_descriptors, offset)
+            slot = old.group_list_offset // 8
+            lanes = groups.setdefault((slot, old.x_scale_position, old.flags), [])
+            lanes.append(new.cube_index)
+            if old.layout != 2:
+                shift = slot * 8 + 4 * (old.n == 5120) + 16 * (old.flags >> 2 == 2)
+                old.cube_index = (old.cube_index - shift) % 32
+            assert bytes(old) == bytes(new)
+        assert groups and all(sorted(x) == list(range(32)) for x in groups.values())
+    with pytest.raises(ValueError, match='CUBE_ROTATION'):
+        select('bad')
 
 
 def test_wave_plan_lifetime(monkeypatch):
