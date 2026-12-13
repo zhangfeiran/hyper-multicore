@@ -1121,6 +1121,38 @@ def _bounded_permutation_input(hidden: torch.Tensor, mask: int) -> torch.Tensor:
     return torch.cat(parts, dim=1)
 
 
+def _source_row_mode(hidden, ids, spec, mask):
+    """Select a logical source transformation without reading any device values."""
+    mode = os.getenv('HYPER_MULTICORE_A5_MX_SOURCE_ROWS', 'off')
+    if mode not in ('off', 'packet', 'bf16', 'both', 'words', 'words_bf16'):
+        raise ValueError('HYPER_MULTICORE_A5_MX_SOURCE_ROWS must be off, packet, bf16, both, words or words_bf16')
+    if (mode == 'off' or spec.architecture != 3510 or spec.top_k != 8
+            or hidden.dtype != torch.bfloat16 or not hidden.is_contiguous()
+            or not 0 < hidden.shape[1] <= 5120 or hidden.shape[1] % 64
+            or ids.numel() * hidden.shape[1] >= 1 << 32):
+        return 'off'
+    kind = 'packet' if mask & _SOURCE_FP8_PACKET_MASK else 'bf16'
+    if mode in ('words', 'words_bf16'):
+        if kind == 'packet':
+            return 'words'
+        return 'narrow' if mode == 'words_bf16' else 'off'
+    return 'narrow' if mode in ('both', kind) else 'off'
+
+
+def _permute_packet_words(packet, ids):
+    """Use the native 16-bit copy path for the whole aligned data-and-scale packet."""
+    rows, inverse = _permute_topk_input(packet.view(torch.bfloat16), ids)
+    return rows.view(torch.int8), inverse
+
+
+def _permute_bounded_input(hidden, ids, spec, mask):
+    """Keep B0's route and wire intact while moving packed rows as 16-bit words."""
+    source = _bounded_permutation_input(hidden, mask)
+    if mask & _SOURCE_FP8_PACKET_MASK and _source_row_mode(hidden, ids, spec, mask) == 'words':
+        return _permute_packet_words(source, ids)
+    return _permute_topk_input(source, ids)
+
+
 def _prepare_bounded_route(
     hidden: torch.Tensor, ids: torch.Tensor, flat_ids: torch.Tensor, spec: MegaMoeSpec,
     supplied_counts: torch.Tensor | None, workspace: MegaMoeWorkspace | None, autograd_mask: int,
@@ -1141,10 +1173,12 @@ def _prepare_bounded_route(
     )
     workspace.wait_for_reuse(stream=stream)
     gathered, work = _start_dynamic_gather(payload, spec)
-    if valid_source and permuted is None:
-        permuted = _permute_topk_input(_bounded_permutation_input(hidden, autograd_mask), ids)
-    if work is not None:
-        work.wait()
+    try:
+        if valid_source and permuted is None:
+            permuted = _permute_bounded_input(hidden, ids, spec, autograd_mask)
+    finally:
+        if work is not None:
+            work.wait()
     metadata = _bounded_route_metadata(gathered, spec, tokens)
     if invalid:
         # The rank has already joined the exchange and the same device check also fails on its peers.

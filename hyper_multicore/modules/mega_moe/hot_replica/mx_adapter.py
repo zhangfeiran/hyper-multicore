@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Bind aligned Ascend950 routes to the shared MegaMoe MXFP8 executor."""
 
-import os
 from collections import OrderedDict
 from dataclasses import dataclass, replace
 
@@ -13,6 +12,7 @@ from hyper_multicore.torch import ops as multicore_ops
 
 from .. import route
 from ..heap_manager import _HeapCapacityError
+from ..route import _permute_packet_words, _source_row_mode
 from .bf16.resources import _get_mega_bank, _release_mega_bank
 from .mx_fixed_route import (
     MXDeviceReplicaRoute, MXFixedReplicaRoute, guest_bands, local_empty_dispatch, logical_source, phase_invariant_source,
@@ -95,30 +95,6 @@ def _source_indices(hidden, ids, spec):
         return ids.new_empty(0, dtype=torch.int32), None
     (_, indices), counts = route._permute_and_count(hidden.new_empty((hidden.shape[0], 16)), ids, spec)
     return indices, counts
-
-
-def _source_row_mode(hidden, ids, spec, mask):
-    """Select a logical source transformation without reading any device values."""
-    mode = os.getenv('HYPER_MULTICORE_A5_MX_SOURCE_ROWS', 'off')
-    if mode not in ('off', 'packet', 'bf16', 'both', 'words', 'words_bf16'):
-        raise ValueError('HYPER_MULTICORE_A5_MX_SOURCE_ROWS must be off, packet, bf16, both, words or words_bf16')
-    if (mode == 'off' or spec.architecture != 3510 or spec.top_k != 8
-            or hidden.dtype != torch.bfloat16 or not hidden.is_contiguous()
-            or not 0 < hidden.shape[1] <= 5120 or hidden.shape[1] % 64
-            or ids.numel() * hidden.shape[1] >= 1 << 32):
-        return 'off'
-    kind = 'packet' if mask & route._SOURCE_FP8_PACKET_MASK else 'bf16'
-    if mode in ('words', 'words_bf16'):
-        if kind == 'packet':
-            return 'words'
-        return 'narrow' if mode == 'words_bf16' else 'off'
-    return 'narrow' if mode in ('both', kind) else 'off'
-
-
-def _permute_packet_words(packet, ids):
-    """Use the native 16-bit copy path for the whole aligned data-and-scale packet."""
-    rows, inverse = route._permute_topk_input(packet.view(torch.bfloat16), ids)
-    return rows.view(torch.int8), inverse
 
 
 def _expand_source_rows(rows, inverse):

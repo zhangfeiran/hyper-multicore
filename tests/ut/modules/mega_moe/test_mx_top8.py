@@ -7,6 +7,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from hyper_multicore.modules.mega_moe import route
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import execution
 from hyper_multicore.modules.mega_moe.hot_replica import mx_adapter
 
@@ -98,3 +99,36 @@ def test_packet_words_preserve_all_bit_patterns():
     with patch.object(mx_adapter.route, '_permute_topk_input', side_effect=permute):
         result, mapping = mx_adapter._permute_packet_words(packet, ids)
     assert mapping is ids and torch.equal(packet.flip(0), result)
+
+
+@pytest.mark.parametrize("mode,arch,k,packed,as_words", [
+    ('off', 3510, 8, True, False),
+    ('words', 3510, 8, True, True),
+    ('words_bf16', 3510, 8, True, True),
+    ('packet', 3510, 8, True, False),
+    ('words', 3510, 8, False, False),
+    ('words', 3510, 4, True, False),
+    ('words', 2201, 8, True, False),
+])
+def test_bounded_b0_row_copy_uses_only_aligned_packets(monkeypatch, mode, arch, k, packed, as_words):
+    monkeypatch.setenv('HYPER_MULTICORE_A5_MX_SOURCE_ROWS', mode)
+    spec = SimpleNamespace(architecture=arch, top_k=k)
+    ids = torch.arange(4 * k).reshape(4, k).int()
+    x = torch.zeros((4, 5120), dtype=torch.bfloat16)
+    source = torch.arange(4 * 5280, dtype=torch.int32).to(torch.int8).view(4, 5280) if packed else x
+    mask = route._SOURCE_FP8_PACKET_MASK if packed else 1
+    inverse = torch.arange(ids.numel(), dtype=torch.int32)
+
+    def reorder(data, topk):
+        assert topk is ids and data.data_ptr() == source.data_ptr()
+        assert data.dtype == (torch.bfloat16 if as_words else source.dtype)
+        assert data.shape[1] == (2640 if as_words else source.shape[1])
+        return data.repeat_interleave(k, 0), inverse
+
+    with patch.object(route, '_bounded_permutation_input', return_value=source) as prepare, \
+            patch.object(route, '_permute_topk_input', side_effect=reorder) as run:
+        rows, mapping = route._permute_bounded_input(x, ids, spec, mask)
+    prepare.assert_called_once_with(x, mask)
+    run.assert_called_once()
+    assert mapping is inverse and rows.dtype == source.dtype
+    assert torch.equal(rows, source.repeat_interleave(k, 0))
