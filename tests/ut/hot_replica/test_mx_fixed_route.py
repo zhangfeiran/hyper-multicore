@@ -606,6 +606,37 @@ def test_spread_layout_is_disjoint_from_parallel_search(monkeypatch, bands):
         assert not spread_sources(search) and not guest_bands(search)
 
 
+@pytest.mark.parametrize("local,remote,allowed,expected", [
+    (128, 128, True, 2), (127, 128, True, 2), (128, 129, True, 1), (127, 128, False, 1),
+])
+def test_domain_uses_only_reachable_peers_in_the_coldest_k64_bucket(monkeypatch, local, remote, allowed, expected):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import (
+        _cpu_replica_plan, guest_bands, replica_share_mask, spread_sources,
+    )
+    key = "HYPER_MULTICORE_A5_MX_REPLICA_SHARE"
+    monkeypatch.setenv(key, "multi_owner_domain_spread_bands")
+    monkeypatch.delenv("HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE", raising=False)
+    with pytest.raises(ValueError, match="logical"):
+        replica_share_mask()
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE", "1")
+    flag = replica_share_mask()
+    assert guest_bands(flag) and spread_sources(flag)
+    rows = torch.tensor([[256, local, remote, 192]])
+    access = [[i != j for j in range(4)] for i in range(4)]
+    access[0][2] = access[2][0] = allowed
+    nodes = (0, 0, 1, 1)
+    for phase in (0, 1):
+        copies, keep = _cpu_replica_plan(rows, nodes, access, 1, 384, flag | phase)
+        assert copies[expected].item() == 0 and keep[expected].item() == 192
+        assert copies.tolist().count(-1) == 3
+    monkeypatch.setenv(key, "multi_owner_spread_bands")
+    assert _cpu_replica_plan(rows, nodes, access, 1, 384, replica_share_mask())[0][1].item() == 0
+    # The parallel planner uses all four bits for a cost and cannot opt into this policy.
+    monkeypatch.setenv(key, "multi_owner_search")
+    search = replica_share_mask() | (11 << 16)
+    assert not guest_bands(search) and not spread_sources(search)
+
+
 @pytest.mark.parametrize("suffix", ["", "_bands", "_spread", "_spread_bands"])
 def test_recenter_keeps_the_ordered_route_mask(monkeypatch, suffix):
     from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import (

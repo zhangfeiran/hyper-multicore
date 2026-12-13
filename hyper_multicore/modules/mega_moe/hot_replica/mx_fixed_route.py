@@ -38,6 +38,7 @@ _SPLIT_POLICIES = {
     "multi_owner_bands": _SOFT_TARGET | _ONE_EXPERT | (1 << _VOLUME_SHIFT),
     "multi_owner_spread": _SOFT_TARGET | _ONE_EXPERT | (2 << _VOLUME_SHIFT),
     "multi_owner_spread_bands": _SOFT_TARGET | _ONE_EXPERT | (3 << _VOLUME_SHIFT),
+    "multi_owner_domain_spread_bands": _SOFT_TARGET | _ONE_EXPERT | (11 << _VOLUME_SHIFT),
     "multi_owner_recenter": _SOFT_TARGET | _ONE_EXPERT | (4 << _VOLUME_SHIFT),
     "multi_owner_recenter_bands": _SOFT_TARGET | _ONE_EXPERT | (5 << _VOLUME_SHIFT),
     "multi_owner_recenter_spread": _SOFT_TARGET | _ONE_EXPERT | (6 << _VOLUME_SHIFT),
@@ -174,7 +175,7 @@ class MXFixedReplicaRoute:
 
 
 def _multi_owner_plan(totals, nodes, access, initial, home, cap, *, prefer_whole=False, mapped=False, split=False,
-                      stop_at_limit=False, slot_target=0):
+                      stop_at_limit=False, slot_target=0, prefer_domain=False):
     """Keep the shortest minimum-peak prefix. Return None to retry the sparse matcher."""
     loads = initial.copy()
     received = set()
@@ -199,7 +200,11 @@ def _multi_owner_plan(totals, nodes, access, initial, home, cap, *, prefer_whole
         guests = (i for i, rows in enumerate(loads)
                   if rows < min(peak, cap) and not degree[i] and i not in received
                   and (mapped or nodes[i] == nodes[owner]) and (not access or access[owner][i]))
-        guest = min(guests, key=lambda i: (loads[i], nodes[i] != nodes[owner]), default=None)
+        if prefer_domain:
+            guest = min(guests, key=lambda i: ((loads[i] + 63) // 64, nodes[i] == nodes[owner], loads[i]),
+                        default=None)
+        else:
+            guest = min(guests, key=lambda i: (loads[i], nodes[i] != nodes[owner]), default=None)
         if guest is None:
             break
         cold = loads[guest]
@@ -328,6 +333,8 @@ def _cpu_replica_plan(counts, nodes, access, home, cap, flags=0):
     if flags & _MULTI_OWNER:
         mapped = bool(flags & _MAPPED_PEERS)
         split = bool(flags & _SECOND_GUEST)
+        domain = (logical_source(flags) and not flags & _PARALLEL_SEARCH
+                  and (flags & _VOLUME_MASK) == 11 << _VOLUME_SHIFT)
         # Allocation and scheduling have separate limits. A tight target can
         # fail on real skew, so roll back before retrying at physical capacity.
         goal = cap
@@ -345,11 +352,18 @@ def _cpu_replica_plan(counts, nodes, access, home, cap, flags=0):
                     edges = _multi_owner_plan(totals, nodes, access, loads, home, fill, mapped=True, split=True,
                                               slot_target=slot)
                 if edges is None:
-                    edges = _multi_owner_plan(totals, nodes, access, loads, home, fill, mapped=True, split=True)
+                    edges = _multi_owner_plan(totals, nodes, access, loads, home, fill, mapped=True, split=True,
+                                              prefer_domain=domain)
+                    if edges is None and domain:
+                        edges = _multi_owner_plan(totals, nodes, access, loads, home, fill, mapped=True, split=True)
         if edges is None:
             edges = _multi_owner_plan(totals, nodes, access, loads, home, goal,
                                       stop_at_limit=bool(flags & _LIMIT_TRAINING and flags & 1),
-                                      prefer_whole=bool(flags & _PREFER_WHOLE), mapped=mapped, split=split)
+                                      prefer_whole=bool(flags & _PREFER_WHOLE), mapped=mapped, split=split,
+                                      prefer_domain=domain)
+        if edges is None and domain:
+            # An endpoint preference cannot make a previously feasible route fail.
+            edges = _multi_owner_plan(totals, nodes, access, loads, home, goal, mapped=True, split=True)
         if edges is None and goal < cap:
             edges = _multi_owner_plan(totals, nodes, access, loads, home, cap, mapped=True, split=True)
         if edges is None and split:
