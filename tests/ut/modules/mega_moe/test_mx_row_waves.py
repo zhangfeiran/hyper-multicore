@@ -354,6 +354,44 @@ def test_two_guest_bands_have_disjoint_arrival_and_return_events(ep, phase, spar
                 assert one.extra_value_0 == two.extra_value_0 == ((15 if forward else 16) if sparse else 0)
 
 
+@pytest.mark.parametrize("ep", [8, 48, 64])
+def test_guest_dx_releases_only_produced_rows(ep):
+    spec = replace(_spec(True, ep - 1, 0), ep_size=ep, num_experts=ep * 7, apply_probs_before_fc2=True)
+    opts = dict(forward=False, home_experts=6, split_activation=True, gradient_helpers=True,
+                direct_workers=True, wave_lookahead=True, guest_bands=True)
+    base = build_mxfp8_runtime(spec, **opts)
+    run = build_mxfp8_runtime(spec, split_dx=True, **opts)
+    cfg = run.config
+    assert cfg.schedule_info["mx_guest_dx_bands"]
+    assert run.gradient_ready_events == base.gradient_ready_events
+    assert cfg.task_num == base.config.task_num + 7 * 32
+    stages, before = _stages(run), _stages(base)
+    assert len(stages['dx']) == 7 * 64
+    queues = explain_schedule(cfg)["queues"]
+    owner = {tid: (q["kind"], q["worker"], i) for q in queues for i, tid in enumerate(q["tasks"])}
+    assert sorted(owner) == list(range(cfg.task_num + 1))
+    first_dx = cfg.schedule_info['stages']['dx'][0]
+    for e in range(7):
+        target = stages['dw1'][e * 32].trigger_event
+        work = stages['dx'][e * 64:(e + 1) * 64]
+        assert {t.dependent_event for t in work} == {target} == {
+            t.dependent_event for t in before['dx'][e * 32:(e + 1) * 32]}
+        for lane in range(32):
+            a = owner[first_dx + e * 64 + lane]
+            b = owner[first_dx + e * 64 + 32 + lane]
+            assert a[:2] == b[:2] and a[2] + 1 == b[2]
+        events = [work[i].trigger_event for i in (0, 32)]
+        assert all(t.trigger_event == events[i // 32] for i, t in enumerate(work))
+        assert len(set(events)) == (2 if e == 6 else 1)
+        assert all(cfg.all_event_num_triggers[k] == (32 if e == 6 else 64) for k in events)
+        for peer in range(ep):
+            assert stages['combine'][7 * peer + e].dependent_event == events[0]
+            if e == 6:
+                assert stages['combine'][7 * ep + peer].dependent_event == events[1]
+    with pytest.raises(ValueError, match='guest bands'):
+        build_mxfp8_runtime(spec, split_dx=True, **dict(opts, guest_bands=False))
+
+
 def test_two_guest_bands_require_lane_order():
     spec = replace(_spec(True, 3, 1), apply_probs_before_fc2=True)
     with pytest.raises(ValueError, match='FIFO'):

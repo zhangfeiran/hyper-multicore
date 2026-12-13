@@ -175,7 +175,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
                        local_compute: bool = False, row_waves: bool = False, split_input: bool = False,
                        split_activation: bool = False, wave_lookahead: bool = False,
                        direct_workers: bool = False, ready_head: bool = False,
-                       local_empty: bool = False, guest_bands: bool = False) -> MXFP8Runtime:
+                       local_empty: bool = False, guest_bands: bool = False,
+                       split_dx: bool = False) -> MXFP8Runtime:
     """Wire per-expert dependencies; preserve adopted math, transport and task boundaries."""
     activation_parameters = spec.activation_parameters
     validate_mxfp8_activation(activation_parameters)
@@ -237,6 +238,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
     if guest_bands and (not direct_workers or spec.ready_depth or spec.dispatch_mode != 'push' or
                         not (split_input if forward else split_activation)):
         raise ValueError("Guest bands require paired FIFO direct workers with A5 Push")
+    if split_dx and (forward or not guest_bands or not activation_first):
+        raise ValueError("Two dX deliveries require the activation-first backward with guest bands")
     vectors = cubes - REPLICA_HELPERS if direct_workers else 2 * cubes
     glist, gtable, qtable = (6, 25, 26) if forward else (19, 31, 32)
     types = {MX_QUANT_TASK: OpType.QUANTIZE, MX_SWIGLU_TASK: OpType.SWIGLU_QUANT,
@@ -301,6 +304,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
         waves['quant_x'] = -1
     if split_activation:
         waves = {'quant_dy': -1, 'da': 0, 'swiglu_grad_quant': 1}
+        if split_dx:
+            waves['dx'] = 2
     tasks = 1 + sum(op.task_num * (2 if op.name in waves else 1) for op in graph.topological_sort())
     if guest_bands:
         tasks += 2 * spec.ep_size
@@ -361,7 +366,7 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
             for index in range(start, values.pre_task_num):
                 cfg.all_tasks[index].extra_value_0 = 15 if forward else 16
         if guest_bands:
-            bind_guest_bands(cfg, op, values, forward)
+            bind_guest_bands(cfg, op, values, split_output=forward or split_dx)
         if prioritize_routed and op.name in ('dw1', 'dw2'):
             for index in range(start, values.pre_task_num):
                 cfg.all_tasks[index].dependent_event = _dx_join_event(values)
@@ -404,6 +409,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
         cfg.schedule_info['mx_local_empty_dispatch'] = True
     if guest_bands:
         cfg.schedule_info['mx_guest_bands'] = True
+    if split_dx:
+        cfg.schedule_info['mx_guest_dx_bands'] = True
     if ready_head:
         if (spec.architecture != 3510 or spec.dispatch_mode != 'push' or spec.transport_engine != 'udma'
                 or local_compute or not cfg.ready_event or any(q.ready_depth for q in cfg.worker_queues)):

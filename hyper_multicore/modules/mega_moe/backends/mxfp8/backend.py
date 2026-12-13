@@ -152,10 +152,10 @@ class Resources(_MegaMoeExecutionResources):
             capacity = limit
         priority = route_experts is None and self.spec.prioritize_routed_backward
         waves = os.getenv('HYPER_MULTICORE_A5_MX_ROW_WAVES', 'off')
-        if waves not in ('off', 'stream_train', 'stream_workers'):
+        if waves not in ('off', 'stream_train', 'stream_workers', 'stream_bands_dx'):
             raise ValueError("Unsupported HYPER_MULTICORE_A5_MX_ROW_WAVES policy")
         streamed = waves != 'off'
-        direct = waves == 'stream_workers'
+        direct = waves in ('stream_workers', 'stream_bands_dx')
         ready_head = os.getenv('HYPER_MULTICORE_A5_MX_READY_HEAD') == '1'
         key = (coverage, capacity, route_experts, priority, row_only_input, packed_input,
                packet_row_offsets, packet_fold_empty, waves, ready_head, local_empty, guest_bands)
@@ -172,7 +172,7 @@ class Resources(_MegaMoeExecutionResources):
                                           gradient_helpers=home_experts is not None,
                                           split_activation=streamed, wave_lookahead=streamed,
                                           direct_workers=direct, ready_head=ready_head, local_empty=local_empty,
-                                          guest_bands=guest_bands)
+                                          guest_bands=guest_bands, split_dx=waves == 'stream_bands_dx')
             self._plans[key] = _MXFP8Plan(spec, _device_runtime(forward, device, spec),
                                         _device_runtime(backward, device, spec))
         self._plans.move_to_end(key)

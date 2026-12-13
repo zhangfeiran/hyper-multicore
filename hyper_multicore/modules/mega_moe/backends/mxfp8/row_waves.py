@@ -43,7 +43,9 @@ def expand_row_waves(cfg, op, values, stage, records, *, split_input=False, spli
         second.task_index = first.task_index + width
         first.task_split_num = second.task_split_num = 2 * count
         second.extra_value_0 = _pair(records, first.extra_value_0, vector)
-        if stage > 0:
+        # In the activation-first backward both dX ranges keep the original
+        # full dW1 fence. The second activation has no private completion.
+        if stage > 0 and not (stage == 2 and split_activation):
             second.dependent_event = extra + (stage - 1) * experts + expert
         elif stage == 0 and split_input:
             second.dependent_event = extra + 2 * experts + expert
@@ -70,19 +72,19 @@ def expand_row_waves(cfg, op, values, stage, records, *, split_input=False, spli
         output.split_num = op.task_num
 
 
-def bind_guest_bands(cfg, op, values, forward):
+def bind_guest_bands(cfg, op, values, *, split_output):
     """Route two guest pieces with distinct rendezvous and the original QP0 owner."""
     local, peers = values.single_rank_expert_num, values.ep
     extra = values.all_event_num + 3 + 2 * ATOMIC_ADD_VALUE_LEN + 3 * local
     if extra + 2 + ATOMIC_ADD_VALUE_LEN > cfg.event_capacity:
         raise ValueError("Guest bands exceed the event workspace")
     start = values.pre_task_num - op.task_num
-    if op.name in ('quant_x', 'quant_dy', 'down'):
+    if op.name in ('quant_x', 'quant_dy') or (split_output and op.name in ('down', 'dx')):
         width = op.task_num // (2 * local)
         for i in range(width):
             first = cfg.all_tasks[values.pre_task_num - 2 * width + i]
             second = cfg.all_tasks[values.pre_task_num - width + i]
-            if op.name == 'down':
+            if op.name in ('down', 'dx'):
                 # The two independent half projections can release Combine separately.
                 first.trigger_event = extra + 1
                 cfg.all_event_num_triggers[extra + 1] = width
@@ -104,7 +106,7 @@ def bind_guest_bands(cfg, op, values, forward):
         if op.name == 'dispatch':
             second.trigger_event = extra
             cfg.all_event_num_triggers[extra] = peers
-        elif forward:
+        elif split_output:
             first.dependent_event = extra + 1
         # Keep the peer and expert identity, including self-copy ownership.
         # Only the offset-table index is different. The extra vector tasks

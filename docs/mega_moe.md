@@ -499,6 +499,14 @@ A5 MXFP8 设备副本反向通过 `HYPER_MULTICORE_A5_MX_GRAD_RETURN` 选择 FP3
 可将 FIFO 队列入核时的就绪检查间隔设为 5 微秒，普通任务依赖仍按原有间隔等待。
 这两个开关需要匹配的 Python 和 Ascend950 内核一起启用。
 
+在上述设备副本图中，`HYPER_MULTICORE_A5_MX_REPLICA_SHARE=multi_owner_bands`
+或 `multi_owner_spread_bands` 为借入槽提供两段独立的传输。两段交给同一个 peer 的
+QP0，保留各自的就绪计数。默认的 `stream_workers` 分别交付两段 Down，等待完整 dX
+后交付反向结果。可将 `HYPER_MULTICORE_A5_MX_ROW_WAVES` 改为 `stream_bands_dx`，
+让借入槽的第一段 dX 完成后立即启动对应的反向 Combine。此时每个专家的 dX 分两段
+计算，两段仍等待该专家的完整 dW1。常驻专家仍在两段 dX 都就绪后交付一次。各 rank
+须采用相同配置，不能与无分段的借槽方案混用。
+
 可选的 `HYPER_MULTICORE_A5_MX_CHECKPOINT_OUTPUT=state_once` 会增加显存占用，改变重算工作量。
 它要求 FC2 前乘、逻辑顺序、有界设备规划和前向与重算一致的落位策略。每次可重入检查点
 调用使用新的 `hot_replica.checkpoint.wrap_checkpoint(function, parameter_version)`。
