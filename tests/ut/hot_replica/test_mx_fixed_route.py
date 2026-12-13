@@ -566,6 +566,22 @@ def test_logical_device_route_keeps_map_private(monkeypatch):
     assert planner.prepare_logical("payload", 31, 5120) == ("wire", "copies", "offsets", "sizes")
 
 
+def test_local_empty_dispatch_is_in_the_logical_wire(monkeypatch):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import (
+        local_empty_dispatch, replica_share_mask,
+    )
+    key = "HYPER_MULTICORE_A5_MX_REPLICA_SHARE"
+    monkeypatch.setenv(key, "multi_owner_sparse")
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE", "0")
+    with pytest.raises(ValueError, match="logical source order"):
+        replica_share_mask()
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE", "1")
+    mode = replica_share_mask()
+    monkeypatch.setenv(key, "multi_owner_fill")
+    assert mode == replica_share_mask() | (1 << 29)
+    assert local_empty_dispatch(mode) and not local_empty_dispatch(replica_share_mask())
+
+
 def test_search_requires_logical_wire_and_uses_matching_operator(monkeypatch):
     from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import (
         logical_source, phase_invariant_source, replica_share_mask,

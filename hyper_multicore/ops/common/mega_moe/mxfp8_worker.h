@@ -83,7 +83,19 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
       case 146:
         MulticoreMx::ExecuteMxQuantTask(task, input_list, launch); break;
       case 105:
-      case 141:
+      case 141: {
+        GM_ADDR incoming = nullptr;
+        const uint32_t port = task.extra_value_0;
+        if (port != 0) {
+          const bool forward = MulticoreMx::HasMxReplicaTail(launch->buffer_count, MulticoreMx::kMxForwardWeightPort);
+          if ((!forward && !MulticoreMx::HasMxReplicaTail(launch->buffer_count, MulticoreMx::kMxBackwardReturnPort)) ||
+              port != (forward ? 15U : 16U) || port >= launch->buffer_count ||
+              task.inputs[3].input_position != 4 || launch->buffer_bytes[port] < launch->experts * sizeof(int32_t)) {
+            AscendC::Trap();
+            return;
+          }
+          incoming = input_list[port];
+        }
         if (task.inputs[1].data_type == 1) {
           if (task.task_type != TaskType::TASK_SHMEM_PUT_MEM_SIGNAL) AscendC::Trap();
           const int64_t packet_width = MulticoreMx::MxSourcePacketWidth(launch->hidden);
@@ -93,15 +105,17 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
           const bool fold_empty = task.extra_value_1 & kPacketEmptyCredits;
           if (task.extra_value_1 & kPacketRowOffsets) {
             MulticoreMoE::ExecuteTransfer<uint8_t, true>(
-                task, input_list, input_list[TILING_IDX], input_list[EVENT_IDX], packet_width, fold_empty);
+                task, input_list, input_list[TILING_IDX], input_list[EVENT_IDX], packet_width, fold_empty, incoming);
           } else {
             MulticoreMoE::ExecuteTransfer<uint8_t>(
-                task, input_list, input_list[TILING_IDX], input_list[EVENT_IDX], packet_width, fold_empty);
+                task, input_list, input_list[TILING_IDX], input_list[EVENT_IDX], packet_width, fold_empty, incoming);
           }
         } else {
-          MulticoreMoE::ExecuteTransfer<bfloat16_t>(task, input_list, input_list[TILING_IDX], input_list[EVENT_IDX]);
+          MulticoreMoE::ExecuteTransfer<bfloat16_t>(
+              task, input_list, input_list[TILING_IDX], input_list[EVENT_IDX], 0, false, incoming);
         }
         break;
+      }
 #endif
       default: AscendC::Trap();
     }

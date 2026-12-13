@@ -36,7 +36,7 @@ __aicore__ inline void TransferProbability(const MulticoreRuntime::TaskDesc &tas
 template <typename T, bool OffsetsInRows = false>
 __aicore__ inline void ExecuteTransfer(const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs,
                                       GM_ADDR metadata, GM_ADDR events, int64_t row_width = 0,
-                                      bool fold_empty_push = false) {
+                                      bool fold_empty_push = false, GM_ADDR incoming_sizes = nullptr) {
   using MulticoreRuntime::GetShmemTransferEngine;
   using MulticoreRuntime::TaskType;
   auto topology = reinterpret_cast<__gm__ int64_t *>(metadata);
@@ -48,6 +48,7 @@ __aicore__ inline void ExecuteTransfer(const MulticoreRuntime::TaskDesc &task, G
   if (peer >= ep) AscendC::Trap();
   const auto engine = static_cast<plane::TransferEngine>(static_cast<uint32_t>(GetShmemTransferEngine(task)) >> 4);
   const bool pull = task.task_type == TaskType::TASK_SHMEM_GET_MEM;
+  if (incoming_sizes && (pull || fragments != 1 || engine != plane::TransferEngine::Udma)) AscendC::Trap();
   auto sizes = reinterpret_cast<__gm__ int32_t *>(inputs[task.inputs[3].input_position]);
   const int64_t unit = OffsetsInRows ? hidden : 1;
   const int64_t total = static_cast<int64_t>(sizes[task.inputs[3].base_ptr_offset]) * unit;
@@ -87,6 +88,19 @@ __aicore__ inline void ExecuteTransfer(const MulticoreRuntime::TaskDesc &task, G
       credits = tile < valid_tiles;
       if (tile == 0 && valid_tiles < static_cast<uint64_t>(fragments)) {
         credits += static_cast<uint32_t>(fragments - valid_tiles);
+      }
+    }
+    if (incoming_sizes) {
+      if (peer == plane::my_pe()) {
+        // The self task always owes one credit. The receiver knows which
+        // remote senders owe no bytes to this slot, including the scalar plane.
+        auto incoming = reinterpret_cast<__gm__ const int32_t *>(incoming_sizes);
+        const int64_t width = experts / ep, slot = task.task_index % width;
+        for (int64_t src = 0; src < ep; ++src) {
+          if (src != peer && incoming[src * width + slot] == 0) ++credits;
+        }
+      } else if (total == 0) {
+        return;
       }
     }
     if (credits != 0) {

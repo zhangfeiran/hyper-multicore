@@ -302,6 +302,35 @@ def test_direct_quant_workers(ep, phase):
 
 @pytest.mark.parametrize("ep", [8, 48])
 @pytest.mark.parametrize("phase", ["F", "R", "B"])
+def test_receiver_credits_only_mark_unsplit_dispatch(ep, phase):
+    """Every self task has the original per-slot event, regardless of its own row count."""
+    spec = replace(_spec(True, ep - 1, 0), ep_size=ep, num_experts=ep * 7, apply_probs_before_fc2=True)
+    forward = phase != "B"
+    opts = dict(forward=forward, home_experts=6, row_only_input=phase == "F", packed_input=phase == "F",
+                row_waves=forward, split_input=forward, split_activation=not forward, gradient_helpers=not forward,
+                direct_workers=True, wave_lookahead=True)
+    baseline, candidate = [build_mxfp8_runtime(spec, local_empty=k, **opts) for k in (False, True)]
+    base, cfg = baseline.config, candidate.config
+    assert cfg.schedule_info["mx_local_empty_dispatch"]
+    assert bytes(cfg.all_event_num_triggers) == bytes(base.all_event_num_triggers)
+    assert explain_schedule(cfg)["queues"] == explain_schedule(base)["queues"]
+    assert baseline.gradient_ready_events == candidate.gradient_ready_events
+    assert cfg.task_num == base.task_num
+    for i in range(cfg.task_num):
+        task = cfg.all_tasks[i]
+        if i < ep * 7:
+            assert task.task_type == TaskType.TASK_SHMEM_PUT_MEM_SIGNAL
+            assert task.inputs[3].input_position == 4 and task.inputs[3].base_ptr_offset == i
+            assert task.trigger_event == i + 1 and cfg.all_event_num_triggers[i + 1] == ep
+            assert task.extra_value_0 == (15 if forward else 16)
+            task.extra_value_0 = 0
+        assert bytes(task) == bytes(base.all_tasks[i])
+    with pytest.raises(ValueError, match="Local empty"):
+        build_mxfp8_runtime(replace(spec, dispatch_split=2048), local_empty=True, **opts)
+
+
+@pytest.mark.parametrize("ep", [8, 48])
+@pytest.mark.parametrize("phase", ["F", "R", "B"])
 def test_ready_head_interval(ep, phase):
     """Only admission polling changes. The task waits and ready generation are identical."""
     spec = replace(_spec(True, ep - 1, 0), ep_size=ep, num_experts=ep * 7, apply_probs_before_fc2=True)

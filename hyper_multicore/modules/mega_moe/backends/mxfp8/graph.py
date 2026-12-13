@@ -174,7 +174,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
                        packet_row_offsets: bool = False, packet_fold_empty: bool = False,
                        local_compute: bool = False, row_waves: bool = False, split_input: bool = False,
                        split_activation: bool = False, wave_lookahead: bool = False,
-                       direct_workers: bool = False, ready_head: bool = False) -> MXFP8Runtime:
+                       direct_workers: bool = False, ready_head: bool = False,
+                       local_empty: bool = False) -> MXFP8Runtime:
     """Wire per-expert dependencies; preserve adopted math, transport and task boundaries."""
     activation_parameters = spec.activation_parameters
     validate_mxfp8_activation(activation_parameters)
@@ -196,6 +197,10 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
         raise ValueError("Row offsets require packed MXFP8 Dispatch")
     if packet_fold_empty and not packed_input:
         raise ValueError("Empty credit folding requires packed MXFP8 Dispatch")
+    if local_empty and (spec.architecture != 3510 or spec.dispatch_mode != "push" or
+                        spec.transport_engine != "udma" or not spec.device_replica_planner or
+                        home_experts is None or spec.dispatch_split < spec.local_num_tokens):
+        raise ValueError("Local empty Dispatch requires one A5 UDMA Push task per device replica slot and peer")
     packet_options = _PACKED_DISPATCH_ROW_OFFSETS if packet_row_offsets else 0
     if packet_fold_empty:
         packet_options |= _PACKED_DISPATCH_EMPTY_CREDITS
@@ -343,6 +348,13 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
         if packet_options and op.name == 'dispatch':
             for index in range(start, values.pre_task_num):
                 cfg.all_tasks[index].extra_value_1 |= packet_options
+        if local_empty and op.name == 'dispatch':
+            # The reverse transfer sizes are the counts received from each source.
+            # The self task accounts for skipped remote credits on its own event.
+            if op.task_num != spec.num_experts:
+                raise ValueError("Local empty Dispatch requires a single fragment")
+            for index in range(start, values.pre_task_num):
+                cfg.all_tasks[index].extra_value_0 = 15 if forward else 16
         if prioritize_routed and op.name in ('dw1', 'dw2'):
             for index in range(start, values.pre_task_num):
                 cfg.all_tasks[index].dependent_event = _dx_join_event(values)
@@ -378,6 +390,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
                                   mx_activation_first=activation_first, dx_join_tasks=dx_join_tasks,
                                   local_compute=local_compute, row_waves=row_waves, wave_lookahead=wave_lookahead,
                                   direct_workers=direct_workers)
+    if local_empty:
+        cfg.schedule_info['mx_local_empty_dispatch'] = True
     if ready_head:
         if (spec.architecture != 3510 or spec.dispatch_mode != 'push' or spec.transport_engine != 'udma'
                 or local_compute or not cfg.ready_event or any(q.ready_depth for q in cfg.worker_queues)):

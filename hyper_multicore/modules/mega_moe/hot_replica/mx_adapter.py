@@ -12,7 +12,8 @@ from .. import route
 from ..heap_manager import _HeapCapacityError
 from .bf16.resources import _get_mega_bank, _release_mega_bank
 from .mx_fixed_route import (
-    MXDeviceReplicaRoute, MXFixedReplicaRoute, logical_source, phase_invariant_source, replica_share_mask,
+    MXDeviceReplicaRoute, MXFixedReplicaRoute, local_empty_dispatch, logical_source, phase_invariant_source,
+    replica_share_mask,
 )
 from .mx_gradient import MXGradientPool
 from .mx_checkpoint import prepare_output_replay
@@ -37,6 +38,7 @@ class MXBindings:
     placement: _LoweredPlacement
     prefetch: MXDeviceWeightPrefetch | MXWeightPrefetch
     gradients: MXGradientPool
+    local_empty_dispatch: bool = False
 
 
 @dataclass(frozen=True)
@@ -249,6 +251,10 @@ class MXPlacementResources:
         tokens = hidden.shape[0]
         valid = tokens <= spec.max_local_num_tokens and not (mask & route._INVALID_ROUTE_INPUT_MASK)
         logical = logical_source(mask)
+        if local_empty_dispatch(mask):
+            capability = getattr(torch.ops.hyper_multicore, 'mega_moe_mxfp8_local_empty_dispatch', None)
+            if capability is None or not capability():
+                raise RuntimeError("The loaded MXFP8 provider lacks local empty Dispatch credits")
         replay = (prepare_output_replay(self, hidden, ids, probs, supplied_counts, mask, stream)
                   if phase_invariant_source(mask) and spec.apply_probs_before_fc2 and spec.dispatch_mode == 'push'
                   else None)
@@ -317,7 +323,8 @@ class MXPlacementResources:
         self.statistics["placements"] += 1
         return route.PreparedTopKRoute(
             routed, mapping, counts, metadata.combine_size.reshape(spec.ep_size, planner.width), metadata,
-            maximum_received_slots=cap, weight_binding=MXBindings(placement, self.pool.prefetch, self.pool),
+            maximum_received_slots=cap,
+            weight_binding=MXBindings(placement, self.pool.prefetch, self.pool, local_empty_dispatch(mask)),
             checkpoint_record=replay,
         )
 

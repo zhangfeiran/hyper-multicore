@@ -28,11 +28,13 @@ _FORWARD_ONLY = 32 << _POLICY_SHIFT
 _LOGICAL_SOURCE = 64 << _POLICY_SHIFT
 _SLOT_WINDOW = 128 << _POLICY_SHIFT
 _PARALLEL_SEARCH = 256 << _POLICY_SHIFT
+_LOCAL_EMPTY = 512 << _POLICY_SHIFT
 _SPLIT_POLICIES = {
     "multi_owner_split": 0,
     "multi_owner_elastic": _SOFT_TARGET,
     "multi_owner_phase": _SOFT_TARGET | _LIMIT_TRAINING,
     "multi_owner_fill": _SOFT_TARGET | _ONE_EXPERT,
+    "multi_owner_sparse": _SOFT_TARGET | _ONE_EXPERT | _LOCAL_EMPTY,
     "multi_owner_search": _SOFT_TARGET | _ONE_EXPERT | _PARALLEL_SEARCH,
     "multi_owner_volume": _SOFT_TARGET | _ONE_EXPERT | _PARALLEL_SEARCH,
     "multi_owner_window": _SOFT_TARGET | _ONE_EXPERT | _SLOT_WINDOW,
@@ -66,7 +68,7 @@ def replica_share_mask(spec=None):
         mask = pairs | _MULTI_OWNER | _MAPPED_PEERS | _SECOND_GUEST | _SPLIT_POLICIES[policy]
         if os.environ.get("HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE") == "1":
             mask |= _LOGICAL_SOURCE
-        elif mask & _PARALLEL_SEARCH:
+        elif mask & (_PARALLEL_SEARCH | _LOCAL_EMPTY):
             raise ValueError(f"{policy} requires logical source order")
         if policy == "multi_owner_volume":
             mask |= _replica_volume_units(spec) << _VOLUME_SHIFT
@@ -81,6 +83,11 @@ def replica_share_mask(spec=None):
 def logical_source(mask):
     """Use logical row order only with the multi-owner policy."""
     return bool(mask & _MULTI_OWNER and mask & _LOGICAL_SOURCE)
+
+
+def local_empty_dispatch(mask):
+    """Use receiver credits only on the negotiated logical multi-owner wire."""
+    return logical_source(mask) and bool(mask & _LOCAL_EMPTY)
 
 
 def phase_invariant_source(mask):
