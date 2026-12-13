@@ -109,7 +109,9 @@ struct MxDeviceWeightReady {
   uint64_t copies, credit;
 };
 
-// Forward only. The backward helpers reuse the same QPs for gradient return.
+// Modes 1 and 2 are forward-only. Mode 3 transfers QP ownership to the
+// backward gradient readers after both projections finish on the sender.
+constexpr uint64_t kMxBackwardWeightBatch = 3;
 struct MxUdmaWeightReady {
   MxDeviceWeightReady base;
   uint64_t mode;
@@ -120,7 +122,7 @@ __aicore__
 #endif
 inline bool IsMxDeviceWeight(uint64_t bytes, uint32_t port) {
   return bytes == sizeof(MxDeviceWeightReady) ||
-         (port == kMxForwardWeightPort && bytes == sizeof(MxUdmaWeightReady));
+         ((port == kMxForwardWeightPort || port == kMxBackwardWeightPort) && bytes == sizeof(MxUdmaWeightReady));
 }
 
 static_assert(sizeof(MxWeightReady) == kMxHostWeightWords * sizeof(uint64_t));

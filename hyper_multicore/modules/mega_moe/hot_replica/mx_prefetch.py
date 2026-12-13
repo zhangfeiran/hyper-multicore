@@ -21,12 +21,12 @@ MX_WEIGHT_HELPERS = 4
 
 def _device_weight_descriptor(epoch, ready, projection_bytes, home, slots, copies, *, backward):
     policy = os.environ.get("HYPER_MULTICORE_A5_MX_WEIGHT_PREFETCH", "mte")
-    modes = {"mte": 0, "udma": 1, "batch": 2}
+    modes = {"mte": 0, "udma": 1, "batch": 2, "batch_both": 3 if backward else 2}
     if policy not in modes:
-        raise ValueError("MX weight prefetch must be mte, udma or batch")
+        raise ValueError("MX weight prefetch must be mte, udma, batch or batch_both")
     record = struct.pack("<7Q", epoch, ready, ready + projection_bytes,
                          home, slots, copies, ready + 2 * projection_bytes)
-    if backward or policy == "mte":
+    if (backward and policy != "batch_both") or policy == "mte":
         return record
     if slots != 1:
         raise ValueError("MX UDMA prefetch requires one guest slot per peer")

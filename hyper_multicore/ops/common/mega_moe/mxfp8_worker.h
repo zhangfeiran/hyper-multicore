@@ -56,12 +56,28 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
       AssignGradientTeams(down, launch->ep, launch->experts / launch->ep - 1, team);
     }
     if (team.id >= team.count) return;
+    const bool handoff = team.count > 1 &&
+        launch->buffer_bytes[MulticoreMx::kMxBackwardWeightPort] == sizeof(MulticoreMx::MxUdmaWeightReady);
+    if (handoff) {
+      // Prefetch and return use QP lane+1 on every peer. Team zero has
+      // already drained both weight projections in PrefetchMxWeights().
+      // Its W2 completion slots are otherwise unused with the joint ACK.
+      // The later W13 done value is also a valid witness for a late reader.
+      if (down[9] == 0 || down[9] % kReplicaFlagLineBytes || down[9] != up[9] ||
+          !down[3] || down[3] >= INT32_MAX || up[3] != down[3] + 1) AscendC::Trap();
+      const uint64_t fence = down[9] + team.lane * kReplicaFlagLineBytes;
+      if (team.id == 0) {
+        PublishReplicaEpoch(reinterpret_cast<GM_ADDR>(fence), down[3]);
+      } else {
+        WaitReplicaEpoch(fence, down[3]);
+      }
+    }
     // Both projections use the same edges. Each helper finishes its W2 reads
     // before W13; W13's final ACK therefore releases both guest banks.
     ReturnMxProjection(table + table[1], table[2] - table[1], launch->ep,
-                       launch->experts / launch->ep, table[0] == 2, team);
+                       launch->experts / launch->ep, table[0] == 2, team, handoff);
     ReturnMxProjection(table + table[2], words - table[2], launch->ep,
-                       launch->experts / launch->ep, true, team);
+                       launch->experts / launch->ep, true, team, handoff);
 #endif
   }
 
@@ -204,7 +220,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
 
   __aicore__ inline void ReturnMxProjection(__gm__ const uint64_t *record, uint64_t words, uint32_t ep,
                                            uint32_t local_experts, bool acknowledge,
-                                           MulticoreMx::MxGradientTeam team) {
+                                           MulticoreMx::MxGradientTeam team, bool handoff) {
     constexpr uint32_t helpers = MulticoreMx::kMxReplicaHelpers;
     const uint32_t rank = record[1], slots = record[2], epoch = record[3], worker = team.lane;
     const bool device_edges = IsDeviceGradientRecord(record[0]);
@@ -251,6 +267,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
       if (!skip_empty || !EmptyHomeExpert(edge.home_expert)) WaitForDependency(edge.event, 5);
       WaitReplicaEpoch(reinterpret_cast<uint64_t>(ready) + (edge.peer * slots + edge.slot) * kReplicaFlagLineBytes, epoch);
       const uint32_t qp = record[qp_offset + edge.peer * helpers + worker];
+      if (handoff && qp != worker + 1) AscendC::Trap();
       auto dst = output + edge.home_expert * elements * sizeof(float);
       auto src = guest + edge.slot * elements * sizeof(float);
       if (record[0] == MulticoreMx::kMxMappedGradientRecord) {

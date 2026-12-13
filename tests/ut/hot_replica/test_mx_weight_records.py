@@ -24,6 +24,16 @@ def test_forward_weight_mode(monkeypatch, policy, mode):
     assert _device_weight_descriptor(*args, backward=False) == expected
 
 
+def test_backward_batch_requires_one_slot_and_explicit_queue_handoff(monkeypatch):
+    monkeypatch.setenv(_KEY, "batch_both")
+    args = (47, 512, 256, 6, 1, 4096)
+    for backward, mode in ((False, 2), (True, 3)):
+        expected = struct.pack("<8Q", 47, 512, 768, 6, 1, 4096, 1024, mode)
+        assert _device_weight_descriptor(*args, backward=backward) == expected
+        with pytest.raises(ValueError, match="one guest"):
+            _device_weight_descriptor(1, 512, 512, 6, 2, 4096, backward=backward)
+
+
 def test_unsupported_weight_descriptor(monkeypatch):
     monkeypatch.setenv(_KEY, "batch")
     with pytest.raises(ValueError, match="one guest"):
