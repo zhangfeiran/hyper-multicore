@@ -736,6 +736,37 @@ def test_home_prefix_recenter_preserves_peers_and_rebalances_two_cuts(monkeypatc
     assert not guest_bands(price) and not spread_sources(price) and not home_prefix(price)
 
 
+@pytest.mark.parametrize("selector,name,reference", [
+    (8, "multi_owner_local_sources", "multi_owner_prefix_spread_bands"),
+    (10, "multi_owner_local_recenter", "multi_owner_prefix_recenter_bands"),
+])
+def test_node_local_sources_keep_negotiated_sizes(monkeypatch, selector, name, reference):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import (
+        _cpu_replica_plan, _local_sources, guest_bands, home_prefix, replica_share_mask, spread_sources,
+    )
+    key = "HYPER_MULTICORE_A5_MX_REPLICA_SHARE"
+    monkeypatch.setenv(key, name)
+    monkeypatch.delenv("HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE", raising=False)
+    with pytest.raises(ValueError, match="logical"):
+        replica_share_mask()
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE", "1")
+    mask = replica_share_mask()
+    monkeypatch.setenv(key, reference)
+    before = replica_share_mask()
+    assert mask != before and (mask >> 16) & 15 == selector
+    assert _local_sources(mask) and not _local_sources(before)
+    assert guest_bands(mask) and home_prefix(mask) and spread_sources(mask)
+    counts = torch.tensor([[1409, 192, 128, 64, 32, 24, 32, 32]], dtype=torch.int32)
+    args = (counts, (9, 2, 5, 2), (), 2, 1024)
+    for phase in (0, 1):
+        original = _cpu_replica_plan(*args, before | phase)
+        current = _cpu_replica_plan(*args, mask | phase)
+        assert all(torch.equal(a, b) for a, b in zip(original, current, strict=True))
+    monkeypatch.setenv(key, "multi_owner_search")
+    price = replica_share_mask() | (selector << 16)
+    assert not _local_sources(price) and not guest_bands(price) and not home_prefix(price)
+
+
 @pytest.mark.parametrize("suffix", ["", "_bands", "_spread", "_spread_bands"])
 def test_recenter_keeps_the_ordered_route_mask(monkeypatch, suffix):
     from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import (

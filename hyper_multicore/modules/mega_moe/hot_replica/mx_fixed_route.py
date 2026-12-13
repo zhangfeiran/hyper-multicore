@@ -39,6 +39,8 @@ _SPLIT_POLICIES = {
     "multi_owner_spread": _SOFT_TARGET | _ONE_EXPERT | (2 << _VOLUME_SHIFT),
     "multi_owner_spread_bands": _SOFT_TARGET | _ONE_EXPERT | (3 << _VOLUME_SHIFT),
     "multi_owner_domain_spread_bands": _SOFT_TARGET | _ONE_EXPERT | (11 << _VOLUME_SHIFT),
+    "multi_owner_local_sources": _SOFT_TARGET | _ONE_EXPERT | (8 << _VOLUME_SHIFT),
+    "multi_owner_local_recenter": _SOFT_TARGET | _ONE_EXPERT | (10 << _VOLUME_SHIFT),
     "multi_owner_prefix_recenter_bands": _SOFT_TARGET | _ONE_EXPERT | (9 << _VOLUME_SHIFT),
     "multi_owner_link_balance": _SOFT_TARGET | _ONE_EXPERT | (13 << _VOLUME_SHIFT),
     "multi_owner_prefix_spread_bands": _SOFT_TARGET | _ONE_EXPERT | (15 << _VOLUME_SHIFT),
@@ -98,9 +100,17 @@ def logical_source(mask):
     return bool(mask & _MULTI_OWNER and mask & _LOGICAL_SOURCE)
 
 
+def _local_sources(mask):
+    return logical_source(mask) and not mask & _PARALLEL_SEARCH and (mask & _VOLUME_MASK) in (
+        8 << _VOLUME_SHIFT, 10 << _VOLUME_SHIFT
+    )
+
+
 def guest_bands(mask):
     """Match the physical layout selector in BoundedRouteValidation."""
-    return logical_source(mask) and not mask & _PARALLEL_SEARCH and bool(mask & (1 << _VOLUME_SHIFT))
+    return _local_sources(mask) or (
+        logical_source(mask) and not mask & _PARALLEL_SEARCH and bool(mask & (1 << _VOLUME_SHIFT))
+    )
 
 
 def _balance_links(mask):
@@ -108,12 +118,12 @@ def _balance_links(mask):
 
 
 def _prefix_recenter(mask):
-    return guest_bands(mask) and (mask & _VOLUME_MASK) == 9 << _VOLUME_SHIFT
+    return guest_bands(mask) and (mask & _VOLUME_MASK) in (9 << _VOLUME_SHIFT, 10 << _VOLUME_SHIFT)
 
 
 def home_prefix(mask):
     """All ordered home layouts use the same physical descriptor."""
-    return _prefix_recenter(mask) or _balance_links(mask) or (
+    return _local_sources(mask) or _prefix_recenter(mask) or _balance_links(mask) or (
         guest_bands(mask) and (mask & _VOLUME_MASK) == _VOLUME_MASK
     )
 
