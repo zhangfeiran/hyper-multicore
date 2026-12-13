@@ -14,9 +14,8 @@ template <typename Tensor>
 #ifdef __NPU_ARCH__
 __aicore__
 #endif
-inline void GuestBandRows(Tensor counts, Tensor bands, int32_t peers, int32_t pitch,
-                          int32_t slot, int32_t start, int32_t rows) {
-    const int32_t cut = static_cast<int32_t>(MulticoreMx::MxRowWaveCut(rows));
+inline void SplitK64Intervals(Tensor counts, Tensor bands, int32_t peers, int32_t pitch,
+                              int32_t slot, int32_t start, int32_t rows, int32_t cut, bool spread) {
     int32_t cursor = rows, base = 0, slack = 0;
     bool early = false;
     // Keep the final partial group at the end. Each eligible interval
@@ -37,7 +36,7 @@ inline void GuestBandRows(Tensor counts, Tensor bands, int32_t peers, int32_t pi
         slack += movable;
         if (toggle) early = !early;
     }
-    const bool mix = rows >= 4096 && base <= cut && cut <= base + slack;
+    const bool mix = spread && base <= cut && cut <= base + slack;
     const int32_t width = slack ? slack / 64 : 1;
     const int32_t target = (cut - base) / 64;
     int32_t a = start, b = start + cut, assigned = 0, seen = 0;
@@ -63,6 +62,40 @@ inline void GuestBandRows(Tensor counts, Tensor bands, int32_t peers, int32_t pi
         cursor += n;
         a += first;
         b += n - first;
+    }
+}
+
+template <typename Tensor>
+#ifdef __NPU_ARCH__
+__aicore__
+#endif
+inline void GuestBandRows(Tensor counts, Tensor bands, int32_t peers, int32_t pitch,
+                          int32_t slot, int32_t start, int32_t rows) {
+    SplitK64Intervals(counts, bands, peers, pitch, slot, start, rows,
+                      static_cast<int32_t>(MulticoreMx::MxRowWaveCut(rows)), rows >= 4096);
+}
+
+// Recursively partition the source intervals. Keep the original owner and
+// guest totals. Each source sends at most one contiguous run to each slot.
+// The output is private to the logical-offset path (one record per source).
+template <typename Tensor>
+#ifdef __NPU_ARCH__
+__aicore__
+#endif
+inline void SpreadReplicaRows(Tensor counts, Tensor parts, Tensor guests, int32_t peers,
+                              int32_t rows, int32_t lower, int32_t upper) {
+    SplitK64Intervals(counts, parts, peers, 8, 0, 0, rows, lower, true);
+    if (upper < rows) {
+        SplitK64Intervals(parts, guests, peers, 8, 5, 0, rows - lower, upper - lower, true);
+    }
+    for (int32_t s = 0; s < peers; ++s) {
+        const int32_t i = 8 * s;
+        const int32_t owner_last = parts.GetValue(i) > 0;
+        const int32_t swap_guests = upper < rows && guests.GetValue(i) > 0;
+        parts.SetValue(i, parts.GetValue(i + 4));
+        parts.SetValue(i + 1, upper < rows ? guests.GetValue(i + 4) : parts.GetValue(i + 5));
+        parts.SetValue(i + 2, owner_last);
+        parts.SetValue(i + 3, swap_guests);
     }
 }
 }  // namespace hyper_multicore::moe_route

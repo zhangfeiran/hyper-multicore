@@ -585,6 +585,27 @@ def test_banded_layout_is_distinct_from_parallel_price(monkeypatch):
     assert not local_empty_dispatch(a) and local_empty_dispatch(b)
 
 
+@pytest.mark.parametrize("bands", [False, True])
+def test_spread_layout_is_disjoint_from_parallel_search(monkeypatch, bands):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import (
+        guest_bands, replica_share_mask, spread_sources,
+    )
+    key = "HYPER_MULTICORE_A5_MX_REPLICA_SHARE"
+    monkeypatch.setenv(key, "multi_owner_spread_bands" if bands else "multi_owner_spread")
+    monkeypatch.delenv("HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE", raising=False)
+    with pytest.raises(ValueError, match="logical"):
+        replica_share_mask()
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE", "1")
+    mask = replica_share_mask()
+    assert spread_sources(mask) and guest_bands(mask) == bands
+    monkeypatch.setenv(key, "multi_owner_fill")
+    assert mask == replica_share_mask() | ((2 + int(bands)) << 16)
+    monkeypatch.setenv(key, "multi_owner_search")
+    for value in range(16):
+        search = replica_share_mask() | (value << 16)
+        assert not spread_sources(search) and not guest_bands(search)
+
+
 def test_local_empty_dispatch_is_in_the_logical_wire(monkeypatch):
     from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import (
         local_empty_dispatch, replica_share_mask,

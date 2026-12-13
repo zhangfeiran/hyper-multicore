@@ -13,7 +13,7 @@ from ..heap_manager import _HeapCapacityError
 from .bf16.resources import _get_mega_bank, _release_mega_bank
 from .mx_fixed_route import (
     MXDeviceReplicaRoute, MXFixedReplicaRoute, guest_bands, local_empty_dispatch, logical_source, phase_invariant_source,
-    replica_share_mask,
+    replica_share_mask, spread_sources,
 )
 from .mx_gradient import MXGradientPool
 from .mx_checkpoint import prepare_output_replay
@@ -296,7 +296,7 @@ class MXPlacementResources:
             flat_ids = flat_ids[:0]
         if logical:
             virtual_wire, copies, offsets, sizes = planner.prepare_logical(
-                gathered, spec.rank_id, spec.hidden_size, bands=bands)
+                gathered, spec.rank_id, spec.hidden_size, bands=bands, spread=spread_sources(mask))
             metadata = route._unpack_route_offsets(
                 offsets, sizes, active_spec, active_spec.receive_capacity, guest_bands=bands)
             metadata = metadata.with_active_experts(False, tokens, active_spec.local_num_tokens)

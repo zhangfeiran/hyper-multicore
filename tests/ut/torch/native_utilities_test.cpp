@@ -125,6 +125,18 @@ extern "C" void HmcLaunchSplitReplicaPlan_arch3510(unsigned blocks, void*, uint8
   RecordLaunch(3510);
 }
 
+extern "C" void HmcLaunchSpreadReplicaPlan_arch2201(unsigned blocks, void*, uint8_t*, uint8_t*, uint8_t*,
+    uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) {
+  if (blocks != 24) throw std::logic_error("expected spread expert stripes");
+  RecordLaunch(2201);
+}
+
+extern "C" void HmcLaunchSpreadReplicaPlan_arch3510(unsigned blocks, void*, uint8_t*, uint8_t*, uint8_t*,
+    uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) {
+  if (blocks != 24) throw std::logic_error("expected spread expert stripes");
+  RecordLaunch(3510);
+}
+
 extern "C" void HmcLaunchSearchReplicaPlan_arch2201(unsigned blocks, void*, uint8_t*, uint8_t*, uint8_t*,
     uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) {
   if (blocks != 32) throw std::logic_error("expected 32 independent replica trials");
@@ -189,11 +201,14 @@ int main(int argc, char** argv) {
     const bool split = std::string(argv[3]) == "split";
     const bool parallel = std::string(argv[3]) == "parallel" || split;
     const bool search = std::string(argv[3]) == "search";
-    const bool bands = std::string(argv[3]) == "bands";
-    if (std::string(argv[3]) == "logical" || search || bands) {
+    const bool spread = std::string(argv[3]) == "spread" || std::string(argv[3]) == "spread_bands";
+    const bool bands = std::string(argv[3]) == "bands" || std::string(argv[3]) == "spread_bands";
+    if (std::string(argv[3]) == "logical" || search || bands || spread) {
       using Ordered = std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>(
           const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
-      auto name = bands ? "hyper_multicore::banded_replica_route_k64" :
+      auto name = spread && bands ? "hyper_multicore::spread_banded_replica_route_k64" :
+                  spread ? "hyper_multicore::spread_replica_route_k64" :
+                  bands ? "hyper_multicore::banded_replica_route_k64" :
                   search ? "hyper_multicore::searched_replica_route_k64" : "hyper_multicore::logical_replica_route_k64";
       auto op = c10::Dispatcher::singleton().findSchemaOrThrow(name, "").typed<Ordered>();
       auto [wire, copies, off, sz] = op.redispatch(key, at::zeros({64, 387}, options), at::zeros({64}, options),
@@ -251,7 +266,8 @@ int main(int argc, char** argv) {
     }
   }
   const bool ordered = std::string(argv[3]) == "logical" || std::string(argv[3]) == "search" ||
-                       std::string(argv[3]) == "bands";
+                       std::string(argv[3]) == "bands" || std::string(argv[3]) == "spread" ||
+                       std::string(argv[3]) == "spread_bands";
   const auto expected = ordered && !raised ? 2 : 1;
   if (launch_test::launch_calls != expected || launch_test::status_reads != expected ||
       launch_test::callback_status != launch_test::injected_status || raised != (launch_test::injected_status != 0)) {

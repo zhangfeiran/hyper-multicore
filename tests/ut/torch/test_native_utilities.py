@@ -129,7 +129,8 @@ class TestNativeUtilities(unittest.TestCase):
         """
         with tempfile.TemporaryDirectory(prefix="hmc-native-utilities-") as directory:
             executable = _compile_native_utilities(Path(directory))
-            for operation in ("route", "replica", "parallel", "offsets", "ids", "split", "logical", "search", "bands"):
+            for operation in ("route", "replica", "parallel", "offsets", "ids", "split", "logical", "search", "bands",
+                              "spread", "spread_bands"):
                 for arch, status in ((2201, 0), (2201, 17), (3510, 0), (3510, 17), (9999, 0)):
                     with self.subTest(arch=arch, status=status, operation=operation):
                         result = subprocess.run([str(executable), str(status), str(arch), operation],

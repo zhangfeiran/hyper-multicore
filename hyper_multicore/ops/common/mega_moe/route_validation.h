@@ -38,9 +38,12 @@ struct BoundedRouteValidation {
     static constexpr int32_t local_empty_dispatch = 512 << policy_shift;
 
     // The four-bit parameter is a row price only for parallel bound search.
-    // For ordered fill it selects the physical layout of the single guest slot.
+    // For ordered fill two bits describe the layout within and across slots.
     __aicore__ static inline bool GuestBands(int32_t flags) {
-        return !(flags & parallel_search) && (flags & volume_mask) == (1 << volume_shift);
+        return !(flags & parallel_search) && (flags & (1 << volume_shift));
+    }
+    __aicore__ static inline bool SpreadSources(int32_t flags) {
+        return !(flags & parallel_search) && (flags & (2 << volume_shift));
     }
 
     int32_t max_source_tokens;
@@ -67,7 +70,8 @@ struct BoundedRouteValidation {
             (flags & ~participation_mask) != 0 || flags != wire.GetValue(2) ||
             ordered != logical || (ordered && !(argument & second_guest)) ||
             ((flags & volume_mask) && !(argument & parallel_search) &&
-             !(ordered && GuestBands(flags) && (argument & ~local_empty_dispatch) == (elastic | one_expert))) ||
+             !(ordered && (flags & volume_mask) <= (3 << volume_shift) &&
+               (argument & ~local_empty_dispatch) == (elastic | one_expert))) ||
             ((flags & optional_edge) && !(flags & balanced_share)) ||
             ((flags & second_edge) && !(flags & optional_edge)) ||
             ((flags & prefer_whole) && !multi) ||

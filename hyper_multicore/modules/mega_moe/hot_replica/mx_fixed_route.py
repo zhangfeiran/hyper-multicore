@@ -36,6 +36,8 @@ _SPLIT_POLICIES = {
     "multi_owner_fill": _SOFT_TARGET | _ONE_EXPERT,
     # Without parallel search this field selects the guest layout, not a price.
     "multi_owner_bands": _SOFT_TARGET | _ONE_EXPERT | (1 << _VOLUME_SHIFT),
+    "multi_owner_spread": _SOFT_TARGET | _ONE_EXPERT | (2 << _VOLUME_SHIFT),
+    "multi_owner_spread_bands": _SOFT_TARGET | _ONE_EXPERT | (3 << _VOLUME_SHIFT),
     "multi_owner_sparse_bands": _SOFT_TARGET | _ONE_EXPERT | (1 << _VOLUME_SHIFT) | _LOCAL_EMPTY,
     "multi_owner_sparse": _SOFT_TARGET | _ONE_EXPERT | _LOCAL_EMPTY,
     "multi_owner_search": _SOFT_TARGET | _ONE_EXPERT | _PARALLEL_SEARCH,
@@ -90,7 +92,12 @@ def logical_source(mask):
 
 def guest_bands(mask):
     """Match the physical layout selector in BoundedRouteValidation."""
-    return logical_source(mask) and not mask & _PARALLEL_SEARCH and mask & _VOLUME_MASK == 1 << _VOLUME_SHIFT
+    return logical_source(mask) and not mask & _PARALLEL_SEARCH and bool(mask & (1 << _VOLUME_SHIFT))
+
+
+def spread_sources(mask):
+    """Distribute complete K64 groups from each source across the chosen receivers."""
+    return logical_source(mask) and not mask & _PARALLEL_SEARCH and bool(mask & (2 << _VOLUME_SHIFT))
 
 
 def local_empty_dispatch(mask):
@@ -431,10 +438,12 @@ class MXDeviceReplicaRoute:
         packed = _upload_route_tensor(torch.tensor(home_slots + guest_slots + unused, dtype=torch.int64), device)
         self.home_slots, self.guest_slots, self.unused = packed.split((spec.num_experts, self.peers, self.peers))
 
-    def prepare_logical(self, gathered, rank, hidden_size, *, bands=False):
+    def prepare_logical(self, gathered, rank, hidden_size, *, bands=False, spread=False):
         """Preserve logical source order through both phases of the exchange."""
         nodes, edges, ub, source_cap, top_k = self.native_inputs
         args = gathered, nodes, edges, rank, ub, self.cap, source_cap, top_k, hidden_size
+        if spread:
+            return multicore_ops.logical_replica_route(*args, bands=bands, spread=True)
         if bands:
             return multicore_ops.logical_replica_route(*args, bands=True)
         if os.environ.get("HYPER_MULTICORE_A5_MX_REPLICA_SHARE") in ("multi_owner_search", "multi_owner_volume"):
