@@ -51,9 +51,9 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     if (UsesGradientTeams(down[0]) || UsesGradientTeams(up[0])) {
       if (table[0] != 3 || down[0] != up[0] || down[1] != up[1] || down[2] != 1 || up[2] != 1 ||
           !down[10] || down[10] != up[10] || down[11] != up[11] || (down[11] != 2 && down[11] != 4) ||
-          (down[0] == MulticoreMx::kMxAdaptiveGradientRecord && down[11] != 4) ||
+          (down[0] != MulticoreMx::kMxTeamGradientRecord && down[11] != 4) ||
           launch->ep == 0 || launch->experts / launch->ep < 2) AscendC::Trap();
-      team.count = GradientTeams(down, launch->ep, launch->experts / launch->ep - 1);
+      AssignGradientTeams(down, launch->ep, launch->experts / launch->ep - 1, team);
     }
     if (team.id >= team.count) return;
     // Both projections use the same edges. Each helper finishes its W2 reads
@@ -139,7 +139,8 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
   };
 
   __aicore__ inline bool UsesGradientTeams(uint64_t version) {
-    return version == MulticoreMx::kMxTeamGradientRecord || version == MulticoreMx::kMxAdaptiveGradientRecord;
+    return version == MulticoreMx::kMxTeamGradientRecord || version == MulticoreMx::kMxAdaptiveGradientRecord ||
+           version == MulticoreMx::kMxGroupedGradientRecord;
   }
 
   __aicore__ inline bool IsDeviceGradientRecord(uint64_t version) {
@@ -172,25 +173,28 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
             incoming ? 0 : static_cast<uint32_t>(row[2]), static_cast<uint32_t>(row[incoming ? 2 : 3])};
   }
 
-  __aicore__ inline uint32_t GradientTeams(const __gm__ uint64_t *record, uint32_t ep, uint32_t home) {
-    // No host readback. A repeated home must retain deterministic peer order.
-    // Non-owners, single edges, and graphs without spare workers use team 0 only.
-    if (home > 64 || vector_num < 2 + (record[11] - 1) * 2 * MulticoreMx::kMxReplicaHelpers) return 1;
+  __aicore__ inline void AssignGradientTeams(const __gm__ uint64_t *record, uint32_t ep, uint32_t home,
+                                             MulticoreMx::MxGradientTeam &team) {
+    // No host readback. Large expert sets keep the ordered single-team path.
+    if (home > 64) return;
+    const bool grouped = record[0] == MulticoreMx::kMxGroupedGradientRecord;
+    if (!grouped && vector_num < 2 + (record[11] - 1) * 2 * MulticoreMx::kMxReplicaHelpers) return;
     const auto copies = reinterpret_cast<const __gm__ int32_t *>(record[10]);
-    uint64_t seen = 0;
-    uint32_t degree = 0;
+    MulticoreMx::MxGradientTargets targets;
     for (uint32_t peer = 0; peer < ep; ++peer) {
       const int32_t expert = copies[peer];
       if (expert < 0 || expert / home != record[1]) continue;
-      const uint64_t bit = 1ULL << (expert % home);
-      if (seen & bit) return 1;
-      seen |= bit;
-      ++degree;
+      targets.Add(expert % home);
+      if (!grouped && targets.repeated) return;
     }
-    // With fewer than four outgoing edges the transport workers can start
-    // too late. Keep both banks on the original four helpers in that case.
-    if (degree < 2 || (record[0] == MulticoreMx::kMxAdaptiveGradientRecord && degree < record[11])) return 1;
-    return degree < record[11] ? degree : record[11];
+    if (grouped) {
+      targets.Assign(team, vector_num);
+      return;
+    }
+    if (targets.edges < 2 || (record[0] == MulticoreMx::kMxAdaptiveGradientRecord && targets.edges < record[11])) {
+      return;
+    }
+    team.count = targets.edges < record[11] ? targets.edges : record[11];
   }
 
   __aicore__ inline bool EmptyHomeExpert(uint32_t expert) {
@@ -241,7 +245,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     uint32_t ordinal = 0;
     for (uint32_t i = 0; i < owned_count; ++i) {
       const auto edge = ReadGradientEdge(record, i, ep, home, false);
-      if (edge.peer == ep || ordinal++ % team.count != team.id) continue;
+      if (edge.peer == ep || !MulticoreMx::MxGradientAssigned(team, edge.home_expert, ordinal++)) continue;
       // Only bounded TN has already zeroed the empty home outputs on this stream.
       // Its prezeroed K=0 task never touches the output, even when still queued.
       if (!skip_empty || !EmptyHomeExpert(edge.home_expert)) WaitForDependency(edge.event, 5);
@@ -276,7 +280,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
       ordinal = 0;
       for (uint32_t i = 0; i < owned_count; ++i) {
         const auto edge = ReadGradientEdge(record, i, ep, home, false);
-        if (edge.peer == ep || ordinal++ % team.count != team.id) continue;
+        if (edge.peer == ep || !MulticoreMx::MxGradientAssigned(team, edge.home_expert, ordinal++)) continue;
         aclshmemx_signal_op(reinterpret_cast<__gm__ int32_t *>(ack +
             (rank * slots + edge.slot) * kReplicaFlagLineBytes), epoch, ACLSHMEM_SIGNAL_SET, edge.peer);
       }

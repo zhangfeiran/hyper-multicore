@@ -65,13 +65,13 @@ def test_skip_empty_rejects_incompatible_routes(device, slots):
         pack_mx_gradient_return(*args, device_edges=device, skip_empty=True)
 
 
-@pytest.mark.parametrize("mode,teams", [("pair", 2), ("parallel", 4), ("adaptive", 4)])
+@pytest.mark.parametrize("mode,teams", [("pair", 2), ("parallel", 4), ("adaptive", 4), ("grouped", 4)])
 def test_parallel_return_is_bounded_and_keeps_full_tn_fences_and_peer_qps(mode, teams):
     """Team partitioning changes neither producer fences nor the QP0 owner."""
     args = _inputs()
     ref = pack_mx_gradient_return(*args, device_edges=True)
     raw = pack_mx_gradient_return(*args, device_edges=True, read_mode=mode, skip_empty=True)
-    version = 14 if mode == "adaptive" else 13
+    version = {"adaptive": 14, "grouped": 17}.get(mode, 13)
     assert raw == struct.pack("<Q", version) + ref[8:88] + struct.pack("<Q", teams) + ref[96:]
     with pytest.raises(ValueError, match="bounded"):
         pack_mx_gradient_return(*args, device_edges=True, read_mode=mode)
