@@ -22,9 +22,9 @@ from .planner.plan import _replica_transfers
 GRADIENT_HELPERS = MX_WEIGHT_HELPERS
 # Keep the table, full-K event vector and QP layout intact. Old workers reject
 # experimental record identifiers before publishing any gradient flags.
-_GRADIENT_TEAMS = {"pair": 2, "parallel": 4, "adaptive": 4, "grouped": 4}
+_GRADIENT_TEAMS = {"pair": 2, "parallel": 4, "adaptive": 4, "grouped": 4, "twin_up": 4, "twin_both": 4}
 _DEVICE_GRADIENT_RECORDS = {"auto": 10, "pipeline": 11, "mapped": 12, "pair": 13, "parallel": 13,
-                            "adaptive": 14, "grouped": 17}
+                            "adaptive": 14, "grouped": 17, "twin_up": 18, "twin_both": 19}
 
 
 @dataclass(frozen=True)

@@ -234,7 +234,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
 
   __aicore__ inline bool UsesGradientTeams(uint64_t version) {
     return version == MulticoreMx::kMxTeamGradientRecord || version == MulticoreMx::kMxAdaptiveGradientRecord ||
-           version == MulticoreMx::kMxGroupedGradientRecord;
+           MulticoreMx::MxGroupedReturn(version);
   }
 
   __aicore__ inline bool IsDeviceGradientRecord(uint64_t version) {
@@ -271,7 +271,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
                                              MulticoreMx::MxGradientTeam &team) {
     // No host readback. Large expert sets keep the ordered single-team path.
     if (home > 64) return;
-    const bool grouped = record[0] == MulticoreMx::kMxGroupedGradientRecord;
+    const bool grouped = MulticoreMx::MxGroupedReturn(record[0]);
     if (!grouped && vector_num < 2 + (record[11] - 1) * 2 * MulticoreMx::kMxReplicaHelpers) return;
     const auto copies = reinterpret_cast<const __gm__ int32_t *>(record[10]);
     MulticoreMx::MxGradientTargets targets;
@@ -337,7 +337,37 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
       }
     }
     uint32_t ordinal = 0;
-    for (uint32_t i = 0; i < owned_count; ++i) {
+    uint32_t begin = 0;
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+    // Team records require the joint ACK, so only W13 has acknowledge set.
+    if (MulticoreMx::MxGradientPair::Enabled(record[0], team.count, acknowledge)) {
+      MulticoreMx::MxGradientPair pair;
+      for (uint32_t i = 0; i < owned_count; ++i) {
+        const auto edge = ReadGradientEdge(record, i, ep, home, false);
+        if (edge.peer != ep && MulticoreMx::MxGradientAssigned(team, edge.home_expert, ordinal++)) {
+          pair.Add(i);
+        }
+      }
+      ordinal = 0;
+      if (pair.count == 2) {
+        // Bounded device tables have one guest slot per peer. The two
+        // entries reference the same remote slot on distinct devices.
+        const auto a = ReadGradientEdge(record, pair.first, ep, home, false);
+        const auto b = ReadGradientEdge(record, pair.second, ep, home, false);
+        const uint32_t qp = record[qp_offset + a.peer * helpers + worker];
+        if (qp != worker + 1 || qp != record[qp_offset + b.peer * helpers + worker]) AscendC::Trap();
+        if (!EmptyHomeExpert(a.home_expert)) WaitForDependency(a.event, 5);
+        if (a.home_expert != b.home_expert && !EmptyHomeExpert(b.home_expert)) WaitForDependency(b.event, 5);
+        WaitReplicaEpoch(reinterpret_cast<uint64_t>(ready) + a.peer * kReplicaFlagLineBytes, epoch);
+        WaitReplicaEpoch(reinterpret_cast<uint64_t>(ready) + b.peer * kReplicaFlagLineBytes, epoch);
+        AddTwoReplicaGradientsUdma(output + a.home_expert * elements * sizeof(float),
+                                  output + b.home_expert * elements * sizeof(float), guest, elements,
+                                  a.peer, b.peer, worker, helpers, scratch, chunk, qp);
+        begin = owned_count;
+      }
+    }
+#endif
+    for (uint32_t i = begin; i < owned_count; ++i) {
       const auto edge = ReadGradientEdge(record, i, ep, home, false);
       if (edge.peer == ep || !MulticoreMx::MxGradientAssigned(team, edge.home_expert, ordinal++)) continue;
       // Only bounded TN has already zeroed the empty home outputs on this stream.

@@ -14,6 +14,17 @@ constexpr uint32_t kMxMappedGradientRecord = 12;
 constexpr uint32_t kMxTeamGradientRecord = 13;
 constexpr uint32_t kMxAdaptiveGradientRecord = 14;
 constexpr uint32_t kMxGroupedGradientRecord = 17;
+constexpr uint32_t kMxTwinUpGradientRecord = 18;
+constexpr uint32_t kMxTwinBothGradientRecord = 19;
+
+#ifdef __NPU_ARCH__
+__aicore__
+#endif
+inline bool MxGroupedReturn(uint64_t version) {
+  return version == kMxGroupedGradientRecord || version == kMxTwinUpGradientRecord ||
+         version == kMxTwinBothGradientRecord;
+}
+
 constexpr uint32_t kMxMaxGradientTeams = 4;
 constexpr uint32_t kMxForwardWeightPort = 31;
 constexpr uint32_t kMxBackwardWeightPort = 37;
@@ -86,6 +97,29 @@ inline bool MxGradientAssigned(const MxGradientTeam &team, uint32_t expert, uint
   if (team.targets) return (team.targets & (1ULL << expert)) != 0;
   return ordinal % team.count == team.id;
 }
+
+// The eligibility check and ACK must use the same ordered assignment. A
+// third contribution disables paired reads, even for a repeated expert.
+struct MxGradientPair {
+  uint32_t count = 0, first = 0, second = 0;
+
+#ifdef __NPU_ARCH__
+  __aicore__
+#endif
+  inline void Add(uint32_t peer) {
+    if (count == 0) first = peer;
+    if (count == 1) second = peer;
+    ++count;
+  }
+
+#ifdef __NPU_ARCH__
+  __aicore__
+#endif
+  static inline bool Enabled(uint64_t version, uint32_t teams, bool up) {
+    return teams == kMxMaxGradientTeams &&
+           (version == kMxTwinBothGradientRecord || (up && version == kMxTwinUpGradientRecord));
+  }
+};
 
 // The original four even helpers own team 0. Odd AIV 1 owns termination.
 // Other odd workers may join only after their final QP0 operation and quiet.
