@@ -32,7 +32,7 @@ experts = MegaMoeExperts(
 
 A5 MXFP8 使用 `MegaMoeNumericsOptions(partial_weight_grad_dtype="float32")`，FP32 原属参数、TN 累加和公开 dW 使用 FP32。运行时设置 `HCCL_OP_EXPANSION_MODE=AICPU_CacheDisable`、`HYPER_MULTICORE_SHMEM_DATA_ENGINE=mte_udma`。全组将 `HYPER_MULTICORE_SHMEM_UDMA_QP_NUM` 设为 5、8、16 或 32，QP0 用于 token，QP1 到 QP4 用于副本。内部切点按 64 行对齐，显式接收硬限继续生效。重算拉取当前列轴权重，反向使用当前行轴权重。
 
-A5 MXFP8 首次实际选出副本时，于权重预取流建立 EP 组内全部 peer 的双向 HCCL 通道。相同通信组和设备上的各层复用已建立的通道，首个活跃调用承担预热成本。
+使用 Host 规划的 A5 MXFP8 路径在首次实际选出副本时，于权重预取流建立 EP 组内全部 peer 的双向 HCCL 通道。相同通信组和设备上的各层复用已建立的通道，首个活跃调用承担预热成本。使用有界设备规划时，权重在设备上预取。启用方式见 [Ascend950 MXFP8 分段传输示例](mega_moe.md#ascend950-mxfp8-分段传输示例)。
 
 ## 接口说明
 

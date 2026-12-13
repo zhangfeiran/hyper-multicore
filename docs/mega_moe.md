@@ -567,6 +567,72 @@ experts = MegaMoeExperts(
 参数、checkpoint 与优化器状态由外层模型管理，接入方式见
 [Checkpoint 与参数归属](../examples/README.md#checkpoint与参数归属)。
 
+### Ascend950 MXFP8 分段传输示例
+
+以下组合适用于同一超节点内的 Ascend950、32 Cube、MXFP8 Push 和有界设备规划。
+以 EP16、96 个专家、Top8、每卡 4096 个 token、隐藏维 5120、中间维 1792 为例。
+权重沿用 MXFP8 的 EIO 绑定，根参数、TN 累加及公开权重梯度使用 FP32。
+在所有 rank 上用相同版本的原生库，在创建 SHMEM 和执行器前设置环境。
+从没有其他实验选项的新进程启动，保留训练器的通信组、引导地址和自适应堆。
+
+```bash
+export HCCL_OP_EXPANSION_MODE=AICPU_CacheDisable
+export HYPER_MULTICORE_SHMEM_DATA_ENGINE=mte_udma
+export HYPER_MULTICORE_SHMEM_UDMA_QP_NUM=5
+export HYPER_MULTICORE_A5_MX_REPLICA_SHARE=multi_owner_prefix_spread_bands
+export HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE=1
+export HYPER_MULTICORE_A5_MX_PARALLEL_PLAN=1
+export HYPER_MULTICORE_A5_MX_PARALLEL_OFFSETS=1
+export HYPER_MULTICORE_A5_MX_FUSED_SLOT_IDS=1
+export HYPER_MULTICORE_A5_MX_SOURCE_FP8_PACKET=1
+export HYPER_MULTICORE_A5_MX_FORWARD_ROW_QUANT_X=1
+export HYPER_MULTICORE_A5_MX_PACKET_ROW_OFFSETS=1
+export HYPER_MULTICORE_A5_MX_PACKET_FOLD_EMPTY=1
+export HYPER_MULTICORE_A5_MX_SOURCE_ROWS=words
+export HYPER_MULTICORE_A5_MX_TOKEN_IO=both
+export HYPER_MULTICORE_A5_MX_ROW_WAVES=stream_workers
+export HYPER_MULTICORE_A5_MX_READY_HEAD=1
+export HYPER_MULTICORE_A5_MX_OUTPUT_WAVES=home
+export HYPER_MULTICORE_A5_MX_LOCAL_STRIPES=combine
+export HYPER_MULTICORE_A5_MX_CUBE_ROTATION=both
+export HYPER_MULTICORE_A5_MX_DX_FENCE=activation
+export HYPER_MULTICORE_A5_MX_RESERVE_RETURN=1
+export HYPER_MULTICORE_A5_MX_WEIGHT_PREFETCH=batch_both
+export HYPER_MULTICORE_A5_MX_GRAD_RETURN=grouped_empty
+```
+
+将下列选项传入使用 `precision="mxfp8"` 的 `MegaMoeExperts`。前乘会改变模型数学，
+仅在模型原本就要求先乘路由概率再执行 FC2 时启用。接收上限按实际路由和可用显存确定。
+
+```python
+from hyper_multicore import MegaMoeNumericsOptions
+from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
+
+numerics_options = MegaMoeNumericsOptions(
+    apply_probs_before_fc2=True, partial_weight_grad_dtype="float32",
+)
+tuning_options = MegaMoeTuningOptions(
+    dispatch_mode="push", dispatch_split=4096, combine_split=4096,
+    initial_capacity_factor=5.0, max_source_tokens=4096, max_receive_rows=65536,
+    scheduler=MegaMoeSchedulerOptions(prioritize_routed_backward=True),
+    device_replica_planner=True,
+)
+```
+
+- `multi_owner_prefix_spread_bands` 按 K64 分组安排来源，常驻专家的首段到齐后可开始计算。
+  `OUTPUT_WAVES=home` 让完成的 Down 首段沿原有对端队列回送。每个 peer 的 token 仍由一个 QP0 发起。
+- `SOURCE_ROWS=words` 在无保存前向把数据和尺度组成的 FP8 行包按 16 位搬运。
+  `TOKEN_IO=both` 使用有序 Top8 归并和对应的反向展开。重算与反向仍按原始精度生成列量化数据。
+- `batch_both` 在前向和反向分别按投影批量提交权重。`grouped_empty` 将同一目标的梯度
+  按原对端顺序累加，不同目标可分组并行。两次投影读完后才确认释放。
+  高扇出时可单独评估 `twin_both_empty`，让同组的两个对端读取重叠，保留归并次序。
+- 需要在同一负载桶内分摊同机与跨机连接时，可把选址改成 `multi_owner_link_balance`。
+  这会改变实际接收方。上例使用完整重算，首次重算复用的显存代价和接入方式见
+  [HotReplica](hot_replica.md)。
+
+回退时在全组新进程恢复原先的环境和执行器选项。改变并行规模后重新核对双向可达性、
+实际接收行数、空槽与重复目标、FP32 梯度以及自适应堆扩容是否已在预热中完成。
+
 ### Ascend950 MXFP8 原属反向调度
 
 MXFP8 Push 的原属反向还可试用
