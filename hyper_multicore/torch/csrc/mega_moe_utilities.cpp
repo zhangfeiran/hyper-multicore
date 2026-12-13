@@ -137,7 +137,7 @@ extern "C" decltype(HmcLaunchRouteMetadata_arch2201) HmcLaunchParallelRouteMetad
 extern "C" decltype(HmcLaunchRouteMetadata_arch3510) HmcLaunchParallelRouteMetadata_arch3510;
 extern "C" void HmcLaunchLogicalRouteMetadata_arch2201(
     unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t,
-    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint8_t*);
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint8_t*, int32_t);
 extern "C" decltype(HmcLaunchLogicalRouteMetadata_arch2201) HmcLaunchLogicalRouteMetadata_arch3510;
 namespace {
 struct RouteBounds {
@@ -149,7 +149,7 @@ struct RouteBounds {
 std::tuple<at::Tensor, at::Tensor, at::Tensor> RouteMetadata(const at::Tensor& counts, int64_t rank, int64_t ub,
                                                           int64_t hidden_size, bool include_summary,
                                                           RouteBounds bounds = {}, bool parallel = false,
-                                                          const at::Tensor& logical_map = {}) {
+                                                          const at::Tensor& logical_map = {}, bool bands = false) {
   TORCH_CHECK(counts.dim() == 2 && counts.scalar_type() == at::kInt && counts.stride(1) == 1,
               "expected row-contiguous int32 [source,expert]");
   const bool bounded = bounds.max_receive_rows != 0;
@@ -160,11 +160,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> RouteMetadata(const at::Tensor& c
   TORCH_CHECK(row_stride >= counts.size(1) && row_stride <= INT32_MAX, "invalid count row stride");
   const auto span = (p - 1) * row_stride + counts.size(1);
   TORCH_CHECK(span <= INT32_MAX, "count matrix span exceeds the native bound");
-  const auto local = e / p, stride = (e + 31) / 32 * 32;
+  const auto local = e / p, stride = (e + (bands ? p : 0) + 31) / 32 * 32;
+  TORCH_CHECK(!bands || (parallel && logical_map.defined() && local >= 2), "invalid banded guest geometry");
   auto aligned = [](int64_t x) { return (x + 7) / 8 * 8; };
   const auto pitch = aligned(local);
   const auto extra = logical_map.defined() ? 2 * aligned(e - p) : 0;
-  const auto stripe = std::max(8 + aligned(e + 3) + extra, p * pitch) + 3 * stride + 4 * pitch;
+  const auto stripe = std::max(8 + aligned(e + 3) + extra, p * pitch + (bands ? 8 * p : 0)) +
+                      3 * stride + 4 * pitch;
   const auto bytes = (parallel ? std::max(stripe, 2 * p * pitch) : aligned(span) + 3 * stride + 2 * pitch) * 4;
   TORCH_CHECK(ub > 0 && bytes <= ub / 4 * 3 && bytes <= INT32_MAX, "route offset scratch exceeds device UB");
   TORCH_CHECK(!parallel || (bounded && !include_summary && p <= 4095 && row_stride <= INT32_MAX / 4 &&
@@ -204,7 +206,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> RouteMetadata(const at::Tensor& c
   auto sizes = at::empty({copies * 2 * stride}, counts.options());
   // The callback owns the aligned peer rows until both launches have been enqueued.
   // Do not retain scratch in the route saved for backward.
-  auto aux = parallel ? at::empty({2 * p, pitch}, offsets.options()) :
+  auto aux = parallel ? at::empty({2 * p * pitch + (bands ? 8 * p : 0)}, offsets.options()) :
              include_summary ? at::empty({p, 8}, offsets.options()) : at::Tensor();
   const auto stream = c10_npu::getCurrentNPUStream().stream(false);
   auto run = [=]() -> int {
@@ -215,7 +217,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> RouteMetadata(const at::Tensor& c
               static_cast<uint8_t*>(sizes.data_ptr()), static_cast<uint8_t*>(aux.data_ptr()),
               p, e, rank, stride, group, programs, bytes, row_stride, hidden_size,
               bounds.max_source_tokens, bounds.max_receive_rows, bounds.top_k,
-              static_cast<uint8_t*>(logical_map.data_ptr()));
+              static_cast<uint8_t*>(logical_map.data_ptr()), bands);
       return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
     }
     auto launch = parallel ?
@@ -339,14 +341,14 @@ std::tuple<OptionalTensor, OptionalTensor, OptionalTensor> BoundedReplicaPlan(
 
 // Keep the source order private to this invocation. The offset kernel can
 // only consume the validated plan which generated its own physical wire.
-template <bool Search>
+template <bool Search, bool Bands = false>
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> LogicalReplicaRoute(
     const at::Tensor& payload, const at::Tensor& nodes, const at::Tensor& edges,
     int64_t rank, int64_t ub, int64_t cap, int64_t source_cap, int64_t top_k, int64_t hidden_size) {
   auto [wire, copies, map] =
       BoundedReplicaPlan<true, true, Search>(payload, nodes, edges, rank, ub, cap, source_cap, top_k);
   auto [offsets, sizes, unused] = RouteMetadata(*wire, rank, ub, hidden_size, false,
-                                                {source_cap, cap, top_k}, true, *map);
+                                                {source_cap, cap, top_k}, true, *map, Bands);
   return {*wire, *copies, offsets, sizes};
 }
 
@@ -401,6 +403,8 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
         "int max_source_tokens, int top_k, int hidden_size) -> (Tensor, Tensor, Tensor, Tensor)");
   m.def("searched_replica_route_k64(Tensor payload, Tensor nodes, Tensor edges, int rank, int ub, int cap, "
         "int max_source_tokens, int top_k, int hidden_size) -> (Tensor, Tensor, Tensor, Tensor)");
+  m.def("banded_replica_route_k64(Tensor payload, Tensor nodes, Tensor edges, int rank, int ub, int cap, "
+        "int max_source_tokens, int top_k, int hidden_size) -> (Tensor, Tensor, Tensor, Tensor)");
 }
 TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) {
   m.impl("route_offsets", RouteOffsets);
@@ -412,6 +416,7 @@ TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) {
   m.impl("split_replica_plan_k64", (BoundedReplicaPlan<true, true>));
   m.impl("logical_replica_route_k64", LogicalReplicaRoute<false>);
   m.impl("searched_replica_route_k64", LogicalReplicaRoute<true>);
+  m.impl("banded_replica_route_k64", LogicalReplicaRoute<false, true>);
   m.impl("replica_slot_ids", ReplicaSlotIds);
 }
 

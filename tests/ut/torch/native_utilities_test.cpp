@@ -62,22 +62,23 @@ extern "C" void HmcLaunchParallelRouteMetadata_arch3510(unsigned, void*, uint8_t
   CheckStripes(3510, rows, ep, e, bytes, stride, source, bound, top_k);
 }
 
-static void CheckLogical(int arch, uint8_t* rows, int ep, int e, int bytes, int stride, uint8_t* map) {
+static void CheckLogical(int arch, uint8_t* rows, int ep, int e, int bytes, int stride, uint8_t* map, int bands) {
   if (!map || !rows || ep != 64 || e != 448 || stride != 464 ||
-      bytes != (8 + 456 + 2 * 384 + 3 * 448 + 4 * 8) * 4) throw std::logic_error("wrong logical stripes");
+      bytes != (8 + 456 + 2 * 384 + 3 * (bands ? 512 : 448) + 4 * 8) * 4)
+    throw std::logic_error("wrong logical stripes");
   RecordLaunch(arch);
 }
 
 extern "C" void HmcLaunchLogicalRouteMetadata_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t* rows,
     int32_t ep, int32_t e, int32_t, int32_t, int32_t, int32_t, int32_t bytes, int32_t stride,
-    int32_t, int32_t, int32_t, int32_t, uint8_t* map) {
-  CheckLogical(2201, rows, ep, e, bytes, stride, map);
+    int32_t, int32_t, int32_t, int32_t, uint8_t* map, int32_t bands) {
+  CheckLogical(2201, rows, ep, e, bytes, stride, map, bands);
 }
 
 extern "C" void HmcLaunchLogicalRouteMetadata_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t* rows,
     int32_t ep, int32_t e, int32_t, int32_t, int32_t, int32_t, int32_t bytes, int32_t stride,
-    int32_t, int32_t, int32_t, int32_t, uint8_t* map) {
-  CheckLogical(3510, rows, ep, e, bytes, stride, map);
+    int32_t, int32_t, int32_t, int32_t, uint8_t* map, int32_t bands) {
+  CheckLogical(3510, rows, ep, e, bytes, stride, map, bands);
 }
 
 extern "C" void HmcLaunchMxRouteSummary_arch3510(unsigned, void*, const int32_t*, int64_t*, uint32_t, uint32_t, bool) {
@@ -188,15 +189,18 @@ int main(int argc, char** argv) {
     const bool split = std::string(argv[3]) == "split";
     const bool parallel = std::string(argv[3]) == "parallel" || split;
     const bool search = std::string(argv[3]) == "search";
-    if (std::string(argv[3]) == "logical" || search) {
+    const bool bands = std::string(argv[3]) == "bands";
+    if (std::string(argv[3]) == "logical" || search || bands) {
       using Ordered = std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>(
           const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
-      auto name = search ? "hyper_multicore::searched_replica_route_k64" : "hyper_multicore::logical_replica_route_k64";
+      auto name = bands ? "hyper_multicore::banded_replica_route_k64" :
+                  search ? "hyper_multicore::searched_replica_route_k64" : "hyper_multicore::logical_replica_route_k64";
       auto op = c10::Dispatcher::singleton().findSchemaOrThrow(name, "").typed<Ordered>();
       auto [wire, copies, off, sz] = op.redispatch(key, at::zeros({64, 387}, options), at::zeros({64}, options),
           at::ones({64, 64}, options), 0, 253952, 65536, 4096, 8, 5120);
-      if (wire.size(1) != 451 || copies.numel() != 64 || off.numel() != 2 * (4 * 448 + 7) ||
-          sz.numel() != 4 * 448) return 11;
+      const int stride = bands ? 512 : 448;
+      if (wire.size(1) != 451 || copies.numel() != 64 || off.numel() != 2 * (4 * stride + 7) ||
+          sz.numel() != 4 * stride) return 11;
     } else if (std::string(argv[3]) == "ids") {
       using Slots = at::Tensor(const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t, int64_t);
       auto slots = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::replica_slot_ids", "").typed<Slots>();
@@ -246,7 +250,9 @@ int main(int argc, char** argv) {
       return 1;
     }
   }
-  const auto expected = (std::string(argv[3]) == "logical" || std::string(argv[3]) == "search") && !raised ? 2 : 1;
+  const bool ordered = std::string(argv[3]) == "logical" || std::string(argv[3]) == "search" ||
+                       std::string(argv[3]) == "bands";
+  const auto expected = ordered && !raised ? 2 : 1;
   if (launch_test::launch_calls != expected || launch_test::status_reads != expected ||
       launch_test::callback_status != launch_test::injected_status || raised != (launch_test::injected_status != 0)) {
     std::cerr << "launch status was not propagated to RunOpApi\n";

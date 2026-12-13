@@ -85,12 +85,23 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
       case 105:
       case 141: {
         GM_ADDR incoming = nullptr;
+        const uint64_t offset = task.inputs[3].base_ptr_offset;
+        const uint64_t entries = launch->experts + (offset >= launch->experts ? launch->ep : 0);
+        if (offset >= launch->experts &&
+            (task.num_inputs != 4 || offset >= entries ||
+             task.inputs[0].base_ptr_offset != offset || task.inputs[2].base_ptr_offset != offset ||
+             launch->buffer_bytes[task.inputs[0].input_position] < entries * sizeof(int64_t) ||
+             launch->buffer_bytes[task.inputs[2].input_position] < entries * sizeof(int64_t) ||
+             launch->buffer_bytes[task.inputs[3].input_position] < entries * sizeof(int32_t))) {
+          AscendC::Trap();
+          return;
+        }
         const uint32_t port = task.extra_value_0;
         if (port != 0) {
           const bool forward = MulticoreMx::HasMxReplicaTail(launch->buffer_count, MulticoreMx::kMxForwardWeightPort);
           if ((!forward && !MulticoreMx::HasMxReplicaTail(launch->buffer_count, MulticoreMx::kMxBackwardReturnPort)) ||
               port != (forward ? 15U : 16U) || port >= launch->buffer_count ||
-              task.inputs[3].input_position != 4 || launch->buffer_bytes[port] < launch->experts * sizeof(int32_t)) {
+              task.inputs[3].input_position != 4 || launch->buffer_bytes[port] < entries * sizeof(int32_t)) {
             AscendC::Trap();
             return;
           }

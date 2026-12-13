@@ -28,7 +28,7 @@ from hyper_multicore.tasks.quantization_mxfp8 import (MX_QUANT_TASK, MX_SWIGLU_T
 from hyper_multicore.tasks.activation import encode_activation_bound
 from hyper_multicore.tasks.swiglu_mxfp8 import Mxfp8SwiGLUFillConfig
 from hyper_multicore.tasks.utils import add_dynamic_data, add_terminate, advance_tsv_vector_only
-from .row_waves import expand_row_waves
+from .row_waves import bind_guest_bands, expand_row_waves
 from ...spec import MegaMoeSpec
 from ...probability import ProbabilityLayout, probability_stride
 from ...task_options import MegaMoeTransportPayload
@@ -175,7 +175,7 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
                        local_compute: bool = False, row_waves: bool = False, split_input: bool = False,
                        split_activation: bool = False, wave_lookahead: bool = False,
                        direct_workers: bool = False, ready_head: bool = False,
-                       local_empty: bool = False) -> MXFP8Runtime:
+                       local_empty: bool = False, guest_bands: bool = False) -> MXFP8Runtime:
     """Wire per-expert dependencies; preserve adopted math, transport and task boundaries."""
     activation_parameters = spec.activation_parameters
     validate_mxfp8_activation(activation_parameters)
@@ -234,6 +234,9 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
             or home_experts != spec.local_experts - 1 or spec.transport_engine != 'udma'
             or not (forward or activation_first)):
         raise ValueError("MX direct workers require the bounded replica pipeline with paired vector waves")
+    if guest_bands and (not direct_workers or spec.ready_depth or spec.dispatch_mode != 'push' or
+                        not (split_input if forward else split_activation)):
+        raise ValueError("Guest bands require paired FIFO direct workers with A5 Push")
     vectors = cubes - REPLICA_HELPERS if direct_workers else 2 * cubes
     glist, gtable, qtable = (6, 25, 26) if forward else (19, 31, 32)
     types = {MX_QUANT_TASK: OpType.QUANTIZE, MX_SWIGLU_TASK: OpType.SWIGLU_QUANT,
@@ -299,6 +302,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
     if split_activation:
         waves = {'quant_dy': -1, 'da': 0, 'swiglu_grad_quant': 1}
     tasks = 1 + sum(op.task_num * (2 if op.name in waves else 1) for op in graph.topological_sort())
+    if guest_bands:
+        tasks += 2 * spec.ep_size
     event_capacity = mega_moe_event_capacity(spec.num_experts, spec.ep_size, compute_stages=6)
     cfg = allocate_runtime_config(tasks, event_capacity, spec.local_experts, num_workers=2 * cubes)
     init_task_split_value(values)
@@ -355,6 +360,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
                 raise ValueError("Local empty Dispatch requires a single fragment")
             for index in range(start, values.pre_task_num):
                 cfg.all_tasks[index].extra_value_0 = 15 if forward else 16
+        if guest_bands:
+            bind_guest_bands(cfg, op, values, forward)
         if prioritize_routed and op.name in ('dw1', 'dw2'):
             for index in range(start, values.pre_task_num):
                 cfg.all_tasks[index].dependent_event = _dx_join_event(values)
@@ -380,7 +387,10 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
     if not local_compute:
         combine = graph.get_op('combine')
         add_terminate(cfg, values, combine.task_num)
-        revise_task_queue(cfg, values, dispatch_vectors, combine_vector_start - dispatch_vectors, combine.task_num)
+        # RATR reorders only the original rectangular peer table. Appended
+        # guest pieces have already been ordered by bind_guest_bands.
+        base_combine = combine.task_num - (spec.ep_size if guest_bands else 0)
+        revise_task_queue(cfg, values, dispatch_vectors, combine_vector_start - dispatch_vectors, base_combine)
     add_dynamic_data(cfg, values, glist)
     cfg.task_num = sum(op.task_num for op in graph.topological_sort())
     cfg.atomic_add_values[0] = 1
@@ -392,6 +402,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
                                   direct_workers=direct_workers)
     if local_empty:
         cfg.schedule_info['mx_local_empty_dispatch'] = True
+    if guest_bands:
+        cfg.schedule_info['mx_guest_bands'] = True
     if ready_head:
         if (spec.architecture != 3510 or spec.dispatch_mode != 'push' or spec.transport_engine != 'udma'
                 or local_compute or not cfg.ready_event or any(q.ready_depth for q in cfg.worker_queues)):

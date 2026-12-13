@@ -300,6 +300,67 @@ def test_direct_quant_workers(ep, phase):
         build_mxfp8_runtime(spec, direct_workers=True, **dict(opts, wave_lookahead=False))
 
 
+@pytest.mark.parametrize("ep", [8, 48, 64])
+@pytest.mark.parametrize("phase", ["F", "R", "B"])
+@pytest.mark.parametrize("sparse", [False, True])
+def test_two_guest_bands_have_disjoint_arrival_and_return_events(ep, phase, sparse):
+    spec = replace(_spec(True, ep - 1, 0), ep_size=ep, num_experts=ep * 7, apply_probs_before_fc2=True)
+    forward = phase != "B"
+    opts = dict(forward=forward, home_experts=6, row_only_input=phase == "F", packed_input=phase == "F",
+                row_waves=forward, split_input=forward, split_activation=not forward, gradient_helpers=not forward,
+                direct_workers=True, wave_lookahead=True, local_empty=sparse)
+    base, candidate = [build_mxfp8_runtime(spec, guest_bands=bands, **opts) for bands in (False, True)]
+    cfg = candidate.config
+    assert cfg.schedule_info["mx_guest_bands"]
+    assert base.gradient_ready_events == candidate.gradient_ready_events
+    assert cfg.task_num == base.config.task_num + 2 * ep
+    tasks = cfg.all_tasks[:cfg.task_num]
+    queues = explain_schedule(cfg)["queues"]
+    owner = {tid: (q["kind"], q["worker"], i) for q in queues for i, tid in enumerate(q["tasks"])}
+    assert sorted(owner) == list(range(cfg.task_num + 1))  # includes the final termination fence
+    stages = cfg.schedule_info["stages"]
+    start, count = stages['quant_input']
+    q0 = start + count - 56
+    q1 = q0 + 28
+    event = tasks[q1].dependent_event
+    assert event != tasks[q0].dependent_event == ep * 7
+    assert cfg.all_event_num_triggers[event] == ep
+    for i in range(28):
+        assert tasks[q1 + i].dependent_event == event
+        assert owner[q0 + i][:2] == owner[q1 + i][:2] and owner[q0 + i][2] < owner[q1 + i][2]
+    if forward:
+        start, count = stages["down"]
+        down = [tasks[start + count - width].trigger_event for width in (64, 32)]
+        assert down[0] != down[1] and all(cfg.all_event_num_triggers[e] == 32 for e in down)
+    else:
+        start, count = stages["dw_down"]
+        assert all(tasks[i].dependent_event == tasks[q1].trigger_event for i in range(start + count - 32, start + count))
+    for peer in range(ep):
+        for base_id in (0, cfg.task_num - 8 * ep):
+            a, b = base_id + peer * 7 + 6, base_id + 7 * ep + peer
+            one, two = tasks[a], tasks[b]
+            assert owner[a][:2] == owner[b][:2] and owner[a][2] < owner[b][2]
+            assert one.task_index == two.task_index == 7 * peer + 6
+            assert all(two.inputs[j].base_ptr_offset == ep * 7 + peer for j in (0, 2, 3))
+            if base_id:
+                assert one.trigger_event == two.trigger_event
+                assert cfg.all_event_num_triggers[two.trigger_event] == 8 * ep
+                if forward:
+                    assert [one.dependent_event, two.dependent_event] == down
+                else:
+                    assert one.dependent_event == two.dependent_event
+            else:
+                assert one.trigger_event == 7 * (peer + 1) and two.trigger_event == event
+                assert one.extra_value_0 == two.extra_value_0 == ((15 if forward else 16) if sparse else 0)
+
+
+def test_two_guest_bands_require_lane_order():
+    spec = replace(_spec(True, 3, 1), apply_probs_before_fc2=True)
+    with pytest.raises(ValueError, match='FIFO'):
+        build_mxfp8_runtime(spec, forward=False, home_experts=6, gradient_helpers=True, direct_workers=True,
+                            split_activation=True, wave_lookahead=True, guest_bands=True)
+
+
 @pytest.mark.parametrize("ep", [8, 48])
 @pytest.mark.parametrize("phase", ["F", "R", "B"])
 def test_receiver_credits_only_mark_unsplit_dispatch(ep, phase):

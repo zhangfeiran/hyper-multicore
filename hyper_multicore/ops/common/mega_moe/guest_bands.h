@@ -1,0 +1,68 @@
+// Copyright 2026 Huawei Technologies Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <cstdint>
+#include "contracts/mx_row_wave.h"
+
+namespace hyper_multicore::moe_route {
+// One 32-byte record per source. The two logical offsets are relative to
+// the sender's original interval. Physical offsets are absolute row indices.
+// Split each interval at most once. Two sources sharing a K64 group must
+// send that entire group in the same wave, in the original order.
+template <typename Tensor>
+#ifdef __NPU_ARCH__
+__aicore__
+#endif
+inline void GuestBandRows(Tensor counts, Tensor bands, int32_t peers, int32_t pitch,
+                          int32_t slot, int32_t start, int32_t rows) {
+    const int32_t cut = static_cast<int32_t>(MulticoreMx::MxRowWaveCut(rows));
+    int32_t cursor = rows, base = 0, slack = 0;
+    bool early = false;
+    // Keep the final partial group at the end. Each eligible interval
+    // changes wave once, so only complete groups may move between waves.
+    for (int32_t s = peers - 1; s >= 0; --s) {
+        const int32_t n = counts.GetValue(s * pitch + slot);
+        const int32_t hi = cursor;
+        cursor -= n;
+        const int64_t left = (static_cast<int64_t>(cursor) + 63) / 64 * 64;
+        const int32_t right = hi / 64 * 64;
+        const bool toggle = n > 0 && left <= right;
+        const int32_t fixed = toggle ? (early ? hi - right : static_cast<int32_t>(left) - cursor) : (early ? n : 0);
+        const int32_t movable = toggle ? right - static_cast<int32_t>(left) : 0;
+        bands.SetValue(8 * s, fixed);
+        bands.SetValue(8 * s + 1, movable / 64);
+        bands.SetValue(8 * s + 2, static_cast<int32_t>(toggle && early));
+        base += fixed;
+        slack += movable;
+        if (toggle) early = !early;
+    }
+    const bool mix = rows >= 4096 && base <= cut && cut <= base + slack;
+    const int32_t width = slack ? slack / 64 : 1;
+    const int32_t target = (cut - base) / 64;
+    int32_t a = start, b = start + cut, assigned = 0, seen = 0;
+    for (int32_t s = 0; s < peers; ++s) {
+        const int32_t n = counts.GetValue(s * pitch + slot);
+        const int32_t i = 8 * s;
+        int32_t first = cut <= cursor ? 0 : (cut - cursor < n ? cut - cursor : n);
+        const bool reverse = mix && bands.GetValue(i + 2);
+        if (mix) {
+            seen += bands.GetValue(i + 1);
+            const int32_t upto = static_cast<int32_t>((static_cast<int64_t>(seen) * target + width / 2) / width);
+            first = bands.GetValue(i) + (upto - assigned) * 64;
+            assigned = upto;
+        }
+        bands.SetValue(i, reverse ? n - first : 0);
+        bands.SetValue(i + 1, reverse ? 0 : first);
+        bands.SetValue(i + 2, a);
+        bands.SetValue(i + 3, b);
+        bands.SetValue(i + 4, first);
+        bands.SetValue(i + 5, n - first);
+        bands.SetValue(i + 6, 0);
+        bands.SetValue(i + 7, 0);
+        cursor += n;
+        a += first;
+        b += n - first;
+    }
+}
+}  // namespace hyper_multicore::moe_route

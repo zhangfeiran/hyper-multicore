@@ -107,7 +107,8 @@ class MXFP8Execution:
                                            route_experts=route_experts, row_only_input=row_only_input or packed_input,
                                            packed_input=packed_input, packet_row_offsets=packet_row_offsets,
                                            packet_fold_empty=packet_fold_empty,
-                                           local_empty=bool(binding and binding.local_empty_dispatch))
+                                           local_empty=bool(binding and binding.local_empty_dispatch),
+                                           guest_bands=bool(binding and binding.banded))
         spec = plan.spec
         transport = metadata.for_kernel(spec.hidden_size)
         dispatch = transport

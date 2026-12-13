@@ -372,9 +372,10 @@ def _packed_route_ub(
 
 def _unpack_route_offsets(
     off: torch.Tensor, sz: torch.Tensor, spec: MegaMoeSpec, expert_capacity: int,
+    *, guest_bands: bool = False,
 ) -> RouteMetadata:
     """Describe row and element offsets as views of this invocation's native output."""
-    experts, local = spec.num_experts, spec.local_experts
+    experts, local = spec.num_experts + (spec.ep_size if guest_bands else 0), spec.local_experts
     stride = (experts + 31) // 32 * 32
     units = 1 if off.numel() == 4 * stride + local else 2
     offsets = off.split(((experts, stride - experts) * 4 + (local,)) * units)

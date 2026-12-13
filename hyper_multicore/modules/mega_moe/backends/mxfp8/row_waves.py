@@ -68,3 +68,50 @@ def expand_row_waves(cfg, op, values, stage, records, *, split_input=False, spli
     op.task_num = 2 * count
     for output in op.outputs:
         output.split_num = op.task_num
+
+
+def bind_guest_bands(cfg, op, values, forward):
+    """Route two guest pieces with distinct rendezvous and the original QP0 owner."""
+    local, peers = values.single_rank_expert_num, values.ep
+    extra = values.all_event_num + 3 + 2 * ATOMIC_ADD_VALUE_LEN + 3 * local
+    if extra + 2 + ATOMIC_ADD_VALUE_LEN > cfg.event_capacity:
+        raise ValueError("Guest bands exceed the event workspace")
+    start = values.pre_task_num - op.task_num
+    if op.name in ('quant_x', 'quant_dy', 'down'):
+        width = op.task_num // (2 * local)
+        for i in range(width):
+            first = cfg.all_tasks[values.pre_task_num - 2 * width + i]
+            second = cfg.all_tasks[values.pre_task_num - width + i]
+            if op.name == 'down':
+                # The two independent half projections can release Combine separately.
+                first.trigger_event = extra + 1
+                cfg.all_event_num_triggers[extra + 1] = width
+                cfg.all_event_num_triggers[second.trigger_event] = width
+            else:
+                # Each direct worker owns both halves in FIFO order. The last
+                # dY trigger still proves that all first-half tasks completed.
+                second.dependent_event = extra
+        return
+    if op.name not in ('dispatch', 'combine'):
+        return
+    if op.task_num != values.all_expert_num:
+        raise ValueError("Guest bands require one original fragment per slot and peer")
+    for peer in range(peers):
+        first = cfg.all_tasks[start + (peer + 1) * local - 1]
+        second = TaskDescC.from_buffer_copy(first)
+        for j in (0, 2, 3):
+            second.inputs[j].base_ptr_offset = op.task_num + peer
+        if op.name == 'dispatch':
+            second.trigger_event = extra
+            cfg.all_event_num_triggers[extra] = peers
+        elif forward:
+            first.dependent_event = extra + 1
+        # Keep the peer and expert identity, including self-copy ownership.
+        # Only the offset-table index is different. The extra vector tasks
+        # follow the original RATR order, rotated to this rank.
+        cfg.all_tasks[values.pre_task_num + peer] = second
+        cfg.vector_task_indices[values.pre_vector_task_num + peer] = (
+            values.pre_task_num + (peer + values.rank_id) % peers)
+    cfg.task_index_num[1] += peers
+    advance_tsv_vector_only(values, peers)
+    op.task_num += peers

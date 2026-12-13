@@ -34,6 +34,9 @@ _SPLIT_POLICIES = {
     "multi_owner_elastic": _SOFT_TARGET,
     "multi_owner_phase": _SOFT_TARGET | _LIMIT_TRAINING,
     "multi_owner_fill": _SOFT_TARGET | _ONE_EXPERT,
+    # Without parallel search this field selects the guest layout, not a price.
+    "multi_owner_bands": _SOFT_TARGET | _ONE_EXPERT | (1 << _VOLUME_SHIFT),
+    "multi_owner_sparse_bands": _SOFT_TARGET | _ONE_EXPERT | (1 << _VOLUME_SHIFT) | _LOCAL_EMPTY,
     "multi_owner_sparse": _SOFT_TARGET | _ONE_EXPERT | _LOCAL_EMPTY,
     "multi_owner_search": _SOFT_TARGET | _ONE_EXPERT | _PARALLEL_SEARCH,
     "multi_owner_volume": _SOFT_TARGET | _ONE_EXPERT | _PARALLEL_SEARCH,
@@ -68,7 +71,7 @@ def replica_share_mask(spec=None):
         mask = pairs | _MULTI_OWNER | _MAPPED_PEERS | _SECOND_GUEST | _SPLIT_POLICIES[policy]
         if os.environ.get("HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE") == "1":
             mask |= _LOGICAL_SOURCE
-        elif mask & (_PARALLEL_SEARCH | _LOCAL_EMPTY):
+        elif mask & (_PARALLEL_SEARCH | _LOCAL_EMPTY | _VOLUME_MASK):
             raise ValueError(f"{policy} requires logical source order")
         if policy == "multi_owner_volume":
             mask |= _replica_volume_units(spec) << _VOLUME_SHIFT
@@ -83,6 +86,11 @@ def replica_share_mask(spec=None):
 def logical_source(mask):
     """Use logical row order only with the multi-owner policy."""
     return bool(mask & _MULTI_OWNER and mask & _LOGICAL_SOURCE)
+
+
+def guest_bands(mask):
+    """Match the physical layout selector in BoundedRouteValidation."""
+    return logical_source(mask) and not mask & _PARALLEL_SEARCH and mask & _VOLUME_MASK == 1 << _VOLUME_SHIFT
 
 
 def local_empty_dispatch(mask):
@@ -423,10 +431,12 @@ class MXDeviceReplicaRoute:
         packed = _upload_route_tensor(torch.tensor(home_slots + guest_slots + unused, dtype=torch.int64), device)
         self.home_slots, self.guest_slots, self.unused = packed.split((spec.num_experts, self.peers, self.peers))
 
-    def prepare_logical(self, gathered, rank, hidden_size):
+    def prepare_logical(self, gathered, rank, hidden_size, *, bands=False):
         """Preserve logical source order through both phases of the exchange."""
         nodes, edges, ub, source_cap, top_k = self.native_inputs
         args = gathered, nodes, edges, rank, ub, self.cap, source_cap, top_k, hidden_size
+        if bands:
+            return multicore_ops.logical_replica_route(*args, bands=True)
         if os.environ.get("HYPER_MULTICORE_A5_MX_REPLICA_SHARE") in ("multi_owner_search", "multi_owner_volume"):
             return multicore_ops.logical_replica_route(*args, search=True)
         return multicore_ops.logical_replica_route(*args)

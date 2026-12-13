@@ -96,8 +96,9 @@ __aicore__ inline void ExecuteTransfer(const MulticoreRuntime::TaskDesc &task, G
         // remote senders owe no bytes to this slot, including the scalar plane.
         auto incoming = reinterpret_cast<__gm__ const int32_t *>(incoming_sizes);
         const int64_t width = experts / ep, slot = task.task_index % width;
+        const bool tail = task.inputs[3].base_ptr_offset >= experts;
         for (int64_t src = 0; src < ep; ++src) {
-          if (src != peer && incoming[src * width + slot] == 0) ++credits;
+          if (src != peer && incoming[tail ? experts + src : src * width + slot] == 0) ++credits;
         }
       } else if (total == 0) {
         return;

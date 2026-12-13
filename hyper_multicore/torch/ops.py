@@ -1091,10 +1091,14 @@ def bounded_route_offsets(
 def logical_replica_route(
     payload: torch.Tensor, nodes: torch.Tensor, edges: torch.Tensor, rank: int, ub_bytes: int,
     max_receive_rows: int, max_source_tokens: int, top_k: int, hidden_size: int, *, search: bool = False,
+    bands: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Render a split plan and its offsets for a buffer sorted by logical expert."""
     _load_native()
-    route = (torch.ops.hyper_multicore.searched_replica_route_k64 if search else
+    if bands and search:
+        raise ValueError("Banded MX routes require ordered fill")
+    route = (torch.ops.hyper_multicore.banded_replica_route_k64 if bands else
+             torch.ops.hyper_multicore.searched_replica_route_k64 if search else
              torch.ops.hyper_multicore.logical_replica_route_k64)
     return route(
         payload, nodes, edges, rank, ub_bytes, max_receive_rows, max_source_tokens, top_k, hidden_size,

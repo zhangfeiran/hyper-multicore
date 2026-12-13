@@ -12,7 +12,7 @@ from .. import route
 from ..heap_manager import _HeapCapacityError
 from .bf16.resources import _get_mega_bank, _release_mega_bank
 from .mx_fixed_route import (
-    MXDeviceReplicaRoute, MXFixedReplicaRoute, local_empty_dispatch, logical_source, phase_invariant_source,
+    MXDeviceReplicaRoute, MXFixedReplicaRoute, guest_bands, local_empty_dispatch, logical_source, phase_invariant_source,
     replica_share_mask,
 )
 from .mx_gradient import MXGradientPool
@@ -39,6 +39,7 @@ class MXBindings:
     prefetch: MXDeviceWeightPrefetch | MXWeightPrefetch
     gradients: MXGradientPool
     local_empty_dispatch: bool = False
+    banded: bool = False
 
 
 @dataclass(frozen=True)
@@ -251,6 +252,7 @@ class MXPlacementResources:
         tokens = hidden.shape[0]
         valid = tokens <= spec.max_local_num_tokens and not (mask & route._INVALID_ROUTE_INPUT_MASK)
         logical = logical_source(mask)
+        bands = guest_bands(mask)
         if local_empty_dispatch(mask):
             capability = getattr(torch.ops.hyper_multicore, 'mega_moe_mxfp8_local_empty_dispatch', None)
             if capability is None or not capability():
@@ -293,8 +295,10 @@ class MXPlacementResources:
             # Preserve collective participation and reject the same wire on every device.
             flat_ids = flat_ids[:0]
         if logical:
-            virtual_wire, copies, offsets, sizes = planner.prepare_logical(gathered, spec.rank_id, spec.hidden_size)
-            metadata = route._unpack_route_offsets(offsets, sizes, active_spec, active_spec.receive_capacity)
+            virtual_wire, copies, offsets, sizes = planner.prepare_logical(
+                gathered, spec.rank_id, spec.hidden_size, bands=bands)
+            metadata = route._unpack_route_offsets(
+                offsets, sizes, active_spec, active_spec.receive_capacity, guest_bands=bands)
             metadata = metadata.with_active_experts(False, tokens, active_spec.local_num_tokens)
             virtual_ids = None
         else:
@@ -321,10 +325,13 @@ class MXPlacementResources:
         routed, mapping = permuted if logical else route._permute_topk_input(permutation_input, placement.virtual_ids)
         self.statistics["invocations"] += 1
         self.statistics["placements"] += 1
+        start = 3 + spec.rank_id * planner.width
+        received = (virtual_wire[:, start:start + planner.width] if bands else
+                    metadata.combine_size.reshape(spec.ep_size, planner.width))
         return route.PreparedTopKRoute(
-            routed, mapping, counts, metadata.combine_size.reshape(spec.ep_size, planner.width), metadata,
+            routed, mapping, counts, received, metadata,
             maximum_received_slots=cap,
-            weight_binding=MXBindings(placement, self.pool.prefetch, self.pool, local_empty_dispatch(mask)),
+            weight_binding=MXBindings(placement, self.pool.prefetch, self.pool, local_empty_dispatch(mask), bands),
             checkpoint_record=replay,
         )
 

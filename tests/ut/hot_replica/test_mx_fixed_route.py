@@ -566,6 +566,25 @@ def test_logical_device_route_keeps_map_private(monkeypatch):
     assert planner.prepare_logical("payload", 31, 5120) == ("wire", "copies", "offsets", "sizes")
 
 
+def test_banded_layout_is_distinct_from_parallel_price(monkeypatch):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import (
+        guest_bands, local_empty_dispatch, replica_share_mask,
+    )
+    key = "HYPER_MULTICORE_A5_MX_REPLICA_SHARE"
+    monkeypatch.setenv(key, "multi_owner_bands")
+    monkeypatch.delenv("HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE", raising=False)
+    with pytest.raises(ValueError, match="logical"):
+        replica_share_mask()
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE", "1")
+    a = replica_share_mask()
+    monkeypatch.setenv(key, "multi_owner_sparse_bands")
+    b = replica_share_mask()
+    monkeypatch.setenv(key, "multi_owner_search")
+    c = replica_share_mask() | (1 << 16)
+    assert guest_bands(a) and guest_bands(b) and not guest_bands(c)
+    assert not local_empty_dispatch(a) and local_empty_dispatch(b)
+
+
 def test_local_empty_dispatch_is_in_the_logical_wire(monkeypatch):
     from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import (
         local_empty_dispatch, replica_share_mask,
