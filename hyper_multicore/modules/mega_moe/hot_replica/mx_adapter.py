@@ -97,16 +97,28 @@ def _source_indices(hidden, ids, spec):
     return indices, counts
 
 
-def _separate_source_rows(hidden, ids, spec, mask):
-    """Allow logical row expansion during the count gather, with no device value reads."""
+def _source_row_mode(hidden, ids, spec, mask):
+    """Select a logical source transformation without reading any device values."""
     mode = os.getenv('HYPER_MULTICORE_A5_MX_SOURCE_ROWS', 'off')
-    if mode not in ('off', 'packet', 'bf16', 'both'):
-        raise ValueError('HYPER_MULTICORE_A5_MX_SOURCE_ROWS must be off, packet, bf16 or both')
+    if mode not in ('off', 'packet', 'bf16', 'both', 'words', 'words_bf16'):
+        raise ValueError('HYPER_MULTICORE_A5_MX_SOURCE_ROWS must be off, packet, bf16, both, words or words_bf16')
+    if (mode == 'off' or spec.architecture != 3510 or spec.top_k != 8
+            or hidden.dtype != torch.bfloat16 or not hidden.is_contiguous()
+            or not 0 < hidden.shape[1] <= 5120 or hidden.shape[1] % 64
+            or ids.numel() * hidden.shape[1] >= 1 << 32):
+        return 'off'
     kind = 'packet' if mask & route._SOURCE_FP8_PACKET_MASK else 'bf16'
-    return (mode in ('both', kind) and spec.architecture == 3510 and spec.top_k == 8
-            and hidden.dtype == torch.bfloat16 and hidden.is_contiguous()
-            and 0 < hidden.shape[1] <= 5120 and hidden.shape[1] % 64 == 0
-            and ids.numel() * hidden.shape[1] < 1 << 32)
+    if mode in ('words', 'words_bf16'):
+        if kind == 'packet':
+            return 'words'
+        return 'narrow' if mode == 'words_bf16' else 'off'
+    return 'narrow' if mode in ('both', kind) else 'off'
+
+
+def _permute_packet_words(packet, ids):
+    """Use the native 16-bit copy path for the whole aligned data-and-scale packet."""
+    rows, inverse = route._permute_topk_input(packet.view(torch.bfloat16), ids)
+    return rows.view(torch.int8), inverse
 
 
 def _expand_source_rows(rows, inverse):
@@ -285,9 +297,11 @@ class MXPlacementResources:
             mask &= ~route._SOURCE_FP8_PACKET_MASK
         permuted = None
         source_map = None
+        row_mode = 'off'
         if valid and logical:
             if route._can_fuse_count(hidden, spec, supplied_counts):
-                if _separate_source_rows(hidden, ids, spec, mask):
+                row_mode = _source_row_mode(hidden, ids, spec, mask)
+                if row_mode == 'narrow':
                     source_map, supplied_counts = _source_indices(hidden, ids, spec)
                 elif not (mask & route._SOURCE_FP8_PACKET_MASK):
                     permuted, supplied_counts = route._permute_and_count(hidden, ids, spec)
@@ -308,8 +322,12 @@ class MXPlacementResources:
             # A logical source needs only local IDs, so its permutation can overlap the gather.
             permutation_input = hidden if invalid else route._bounded_permutation_input(hidden, mask)
             if logical and not invalid and permuted is None:
-                permuted = (route._permute_topk_input(permutation_input, ids) if source_map is None
-                            else _expand_source_rows(permutation_input, source_map))
+                if source_map is not None:
+                    permuted = _expand_source_rows(permutation_input, source_map)
+                elif row_mode == 'words':
+                    permuted = _permute_packet_words(permutation_input, ids)
+                else:
+                    permuted = route._permute_topk_input(permutation_input, ids)
         finally:
             if work is not None:
                 work.wait()

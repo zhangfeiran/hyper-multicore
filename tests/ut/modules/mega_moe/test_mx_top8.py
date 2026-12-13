@@ -56,7 +56,7 @@ def test_top8_offset_guard(monkeypatch):
     assert execution._top8_mode(spec, x[:-8], ids[:-8]) == 'both'
 
 
-@pytest.mark.parametrize('mode', ['off', 'packet', 'bf16', 'both'])
+@pytest.mark.parametrize('mode', ['off', 'packet', 'bf16', 'both', 'words', 'words_bf16'])
 def test_logical_source_modes(monkeypatch, mode):
     key = 'HYPER_MULTICORE_A5_MX_SOURCE_ROWS'
     monkeypatch.setenv(key, mode)
@@ -64,14 +64,15 @@ def test_logical_source_modes(monkeypatch, mode):
     packet = mx_adapter.route._SOURCE_FP8_PACKET_MASK
     x = torch.empty(8, 5120, dtype=torch.bfloat16)
     ids = torch.empty(8, 8, dtype=torch.int32)
-    use = mx_adapter._separate_source_rows
-    assert use(x, ids, spec, packet) == (mode in ('packet', 'both'))
-    assert use(x, ids, spec, 0) == (mode in ('bf16', 'both'))
+    use = mx_adapter._source_row_mode
+    packed = 'narrow' if mode in ('packet', 'both') else 'off'
+    assert use(x, ids, spec, packet) == ('words' if mode.startswith('words') else packed)
+    assert use(x, ids, spec, 0) == ('narrow' if mode in ('bf16', 'both', 'words_bf16') else 'off')
     for bad in (x.float(), x[:, ::2], x[:, :160].contiguous(), torch.empty(8, 6144, dtype=x.dtype)):
-        assert not use(bad, ids, spec, packet)
-    assert not use(x, ids, SimpleNamespace(architecture=2201, top_k=8), 0)
-    assert not use(x, ids, SimpleNamespace(architecture=3510, top_k=4), packet)
-    assert not use(x, torch.empty(1 << 20, device='meta'), spec, 0)
+        assert use(bad, ids, spec, packet) == 'off'
+    assert use(x, ids, SimpleNamespace(architecture=2201, top_k=8), 0) == 'off'
+    assert use(x, ids, SimpleNamespace(architecture=3510, top_k=4), packet) == 'off'
+    assert use(x, torch.empty(1 << 20, device='meta'), spec, 0) == 'off'
     monkeypatch.setenv(key, 'typo')
     with pytest.raises(ValueError, match='SOURCE_ROWS'):
         use(x, ids, spec, packet)
@@ -84,3 +85,16 @@ def test_expand_source_preserves_map():
         output, mapping = mx_adapter._expand_source_rows(rows, inverse)
         assert output is rows and mapping is inverse
         op.assert_called_once_with(rows, inverse, expand=True)
+
+
+def test_packet_words_preserve_all_bit_patterns():
+    packet = torch.arange(65536, dtype=torch.int32).short().view(torch.int8).view(128, 1024)
+    ids = torch.arange(128)
+
+    def permute(words, route_ids):
+        assert words.dtype == torch.bfloat16 and words.data_ptr() == packet.data_ptr()
+        return words.flip(0), route_ids
+
+    with patch.object(mx_adapter.route, '_permute_topk_input', side_effect=permute):
+        result, mapping = mx_adapter._permute_packet_words(packet, ids)
+    assert mapping is ids and torch.equal(packet.flip(0), result)
