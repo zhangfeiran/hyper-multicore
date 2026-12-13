@@ -15,6 +15,8 @@ _PREFER_WHOLE = 1 << 12
 _OPTIONAL_EDGE = 1 << 13
 _BALANCED = 1 << 14
 _SECOND_EDGE = 1 << 15
+_VOLUME_SHIFT = 16
+_VOLUME_MASK = 15 << _VOLUME_SHIFT
 _MULTI_OWNER = 1 << 30
 _POLICY_SHIFT = 20
 _MAPPED_PEERS = 1 << _POLICY_SHIFT
@@ -32,12 +34,25 @@ _SPLIT_POLICIES = {
     "multi_owner_phase": _SOFT_TARGET | _LIMIT_TRAINING,
     "multi_owner_fill": _SOFT_TARGET | _ONE_EXPERT,
     "multi_owner_search": _SOFT_TARGET | _ONE_EXPERT | _PARALLEL_SEARCH,
+    "multi_owner_volume": _SOFT_TARGET | _ONE_EXPERT | _PARALLEL_SEARCH,
     "multi_owner_window": _SOFT_TARGET | _ONE_EXPERT | _SLOT_WINDOW,
     "multi_owner_forward": _SOFT_TARGET | _ONE_EXPERT | _FORWARD_ONLY,
 }
 
 
-def replica_share_mask():
+def _replica_volume_units(spec):
+    """Price both endpoints in K64 rows, using the same F + R + B mix on replay."""
+    if spec is None or spec.ep_size <= 0 or spec.intermediate_size <= 0:
+        raise ValueError("MX replica volume requires a positive EP size and intermediate width")
+    # Three MX weight transfers plus the FP32 return cost 3*H*I*(3*33/32 + 4).
+    # A resident row has one packed Dispatch and five BF16 transfers: H*353/32.
+    # This is an amortized traffic estimate, independent of token capacity.
+    divisor = 64 * 353 * spec.ep_size
+    units = (2 * 681 * spec.intermediate_size + divisor // 2) // divisor
+    return min(15, max(1, units))
+
+
+def replica_share_mask(spec=None):
     """Include the quota policy in the all-rank agreement on the count wire."""
     policy = os.environ.get("HYPER_MULTICORE_A5_MX_REPLICA_SHARE")
     pairs = _BALANCED | _OPTIONAL_EDGE | _SECOND_EDGE
@@ -52,7 +67,9 @@ def replica_share_mask():
         if os.environ.get("HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE") == "1":
             mask |= _LOGICAL_SOURCE
         elif mask & _PARALLEL_SEARCH:
-            raise ValueError("multi_owner_search requires logical source order")
+            raise ValueError(f"{policy} requires logical source order")
+        if policy == "multi_owner_volume":
+            mask |= _replica_volume_units(spec) << _VOLUME_SHIFT
         return mask
     if policy == "two_pairs":
         return pairs
@@ -201,8 +218,8 @@ def _multi_owner_plan(totals, nodes, access, initial, home, cap, *, prefer_whole
     return chosen
 
 
-def _choose_replica_bound(totals, nodes, access, loads, home, cap, original):
-    """Compare legal K64 plans by actual peak, then edge count, then trial order."""
+def _choose_replica_bound(totals, nodes, access, loads, home, cap, original, edge_rows=0):
+    """Compare legal K64 plans by adjusted peak, then edge count, then trial order."""
     def score(edges):
         physical = loads.copy()
         remaining = totals.copy()
@@ -211,7 +228,7 @@ def _choose_replica_bound(totals, nodes, access, loads, home, cap, original):
             remaining[expert] = keep
             physical[guest] += moved
             physical[expert // home] -= moved
-        return max(physical), len(edges)
+        return max(physical) + edge_rows * len(edges), len(edges)
 
     # A single expert occupies at most three ranks. The two coldest possible
     # guests cannot forward their home rows, even if all peers are reachable.
@@ -224,7 +241,8 @@ def _choose_replica_bound(totals, nodes, access, loads, home, cap, original):
         limit = (start + index * stride) * 64
         if limit > cap or not total:
             break
-        plan = _multi_owner_plan(totals, nodes, access, loads, home, limit, mapped=True, split=True)
+        plan = _multi_owner_plan(totals, nodes, access, loads, home, limit, mapped=True, split=True,
+                                 stop_at_limit=bool(edge_rows))
         if plan is not None and (best is None or score(plan) < score(best)):
             best = plan
     return best
@@ -268,7 +286,8 @@ def _cpu_replica_plan(counts, nodes, access, home, cap, flags=0):
         if edges is None and mapped:
             edges = _multi_owner_plan(totals, nodes, access, loads, home, cap, prefer_whole=True)
         if flags & _PARALLEL_SEARCH:
-            edges = _choose_replica_bound(totals, nodes, access, loads, home, cap, edges)
+            edge_rows = ((flags & _VOLUME_MASK) >> _VOLUME_SHIFT) * 64
+            edges = _choose_replica_bound(totals, nodes, access, loads, home, cap, edges, edge_rows)
         if edges is None and mapped:
             # The original augmenting path remains available on the MTE graph.
             nodes = (0,) * len(nodes)
@@ -401,7 +420,7 @@ class MXDeviceReplicaRoute:
         """Preserve logical source order through both phases of the exchange."""
         nodes, edges, ub, source_cap, top_k = self.native_inputs
         args = gathered, nodes, edges, rank, ub, self.cap, source_cap, top_k, hidden_size
-        if os.environ.get("HYPER_MULTICORE_A5_MX_REPLICA_SHARE") == "multi_owner_search":
+        if os.environ.get("HYPER_MULTICORE_A5_MX_REPLICA_SHARE") in ("multi_owner_search", "multi_owner_volume"):
             return multicore_ops.logical_replica_route(*args, search=True)
         return multicore_ops.logical_replica_route(*args)
 

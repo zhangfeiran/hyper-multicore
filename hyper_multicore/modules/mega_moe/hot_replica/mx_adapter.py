@@ -245,7 +245,7 @@ class MXPlacementResources:
                 self._bounded_route = MXFixedReplicaRoute(self.fixed_replica_experts, spec, hidden.device)
         planner = self._bounded_route
         if self.fixed_replica_experts is None:
-            mask |= replica_share_mask()
+            mask |= replica_share_mask(spec)
         tokens = hidden.shape[0]
         valid = tokens <= spec.max_local_num_tokens and not (mask & route._INVALID_ROUTE_INPUT_MASK)
         logical = logical_source(mask)

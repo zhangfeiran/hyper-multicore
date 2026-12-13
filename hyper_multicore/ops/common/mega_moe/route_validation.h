@@ -21,6 +21,8 @@ struct BoundedRouteValidation {
     static constexpr int32_t optional_edge = 1 << 13;
     static constexpr int32_t balanced_share = 1 << 14;
     static constexpr int32_t second_edge = 1 << 15;
+    static constexpr int32_t volume_shift = 16;
+    static constexpr int32_t volume_mask = 15 << volume_shift;
     static constexpr int32_t policy_shift = 20;
     static constexpr int32_t policy_mask = 1023 << policy_shift;
     static constexpr int32_t multi_owner = 1 << 30;
@@ -40,7 +42,7 @@ struct BoundedRouteValidation {
 
     __aicore__ inline int32_t Source(AscendC::LocalTensor<int32_t> wire, int64_t base, bool logical = false) const {
         constexpr int32_t participation_mask = 0x1f | (1 << 8) | balanced_share | optional_edge |
-                                                second_edge | policy_mask | multi_owner | prefer_whole;
+                                                second_edge | volume_mask | policy_mask | multi_owner | prefer_whole;
         const int32_t flags = wire.GetValue(base + 2);
         const bool multi = flags & multi_owner;
         const bool ordered = multi && (flags & logical_source);
@@ -56,6 +58,7 @@ struct BoundedRouteValidation {
         if (wire.GetValue(base) != 0 || tokens < 0 || tokens > max_source_tokens ||
             (flags & ~participation_mask) != 0 || flags != wire.GetValue(2) ||
             ordered != logical || (ordered && !(argument & second_guest)) ||
+            ((flags & volume_mask) && !(argument & parallel_search)) ||
             ((flags & optional_edge) && !(flags & balanced_share)) ||
             ((flags & second_edge) && !(flags & optional_edge)) ||
             ((flags & prefer_whole) && !multi) ||

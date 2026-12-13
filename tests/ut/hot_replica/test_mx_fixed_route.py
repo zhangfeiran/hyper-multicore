@@ -647,3 +647,44 @@ def test_parallel_search_preserves_balanced_and_does_not_worsen_feasible_plan(mo
         winner = score("multi_owner_search")
         assert winner <= score("multi_owner_fill")
         assert (winner[1] == 0) == (mode in ("empty", "balanced"))
+
+
+@pytest.mark.parametrize("peers,intermediate,units", [(8, 1792, 14), (32, 1792, 3), (48, 1792, 2),
+                                                       (128, 128, 1), (8, 8192, 15)])
+def test_volume_policy_encodes_only_an_agreed_search_price(monkeypatch, peers, intermediate, units):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import phase_invariant_source, replica_share_mask
+
+    spec = SimpleNamespace(ep_size=peers, intermediate_size=intermediate)
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE", "1")
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_REPLICA_SHARE", "multi_owner_search")
+    search = replica_share_mask(spec)
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_REPLICA_SHARE", "multi_owner_volume")
+    with pytest.raises(ValueError, match="EP size"):
+        replica_share_mask()
+    assert replica_share_mask(spec) == search | (units << 16)
+    assert phase_invariant_source(replica_share_mask(spec) | 1)
+    monkeypatch.delenv("HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE")
+    with pytest.raises(ValueError, match="logical source order"):
+        replica_share_mask(spec)
+
+
+@pytest.mark.parametrize("excess,bound,expected", [
+    (384, 65536, 0), (896, 65536, 0), (960, 65536, 1), (384, 32768, 1),
+])
+def test_volume_compares_empty_and_partial_at_the_real_receive_limit(monkeypatch, excess, bound, expected):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import _cpu_replica_plan, replica_share_mask
+
+    spec = SimpleNamespace(ep_size=8, intermediate_size=1792)
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE", "1")
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_REPLICA_SHARE", "multi_owner_volume")
+    counts = torch.tensor([1024, 1024, 512, 512, 512, 512], dtype=torch.int32).repeat(8, 8)
+    counts[:, 0] += excess // 8
+    counts[:, 6] -= excess // 8
+    for grad in (0, 1):
+        copies, keep = _cpu_replica_plan(counts, (0,) * 8, (), 6, bound, replica_share_mask(spec) | grad)
+        assert (copies >= 0).sum() == expected
+        if expected:
+            assert copies[1] == 0 and keep[1] == 8192
+        else:
+            assert copies.tolist() == [-1] * 8
+            assert (keep == torch.iinfo(torch.int32).max).all()
