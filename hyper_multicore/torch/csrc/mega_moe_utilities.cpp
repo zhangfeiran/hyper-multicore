@@ -313,7 +313,8 @@ std::tuple<OptionalTensor, OptionalTensor, OptionalTensor> BoundedReplicaPlan(
     const auto stride = (peers + 15) / 16 * 16;
     const auto scratch = Spread ? stride + 8 * peers * peers :
                          Search ? stride + trials * (2 * stride + 16) : peers;
-    const auto map_words = (fields * experts + 15) / 16 * 16 + scratch;
+    // All remote source offsets must see that source's owner/guest orientation.
+    const auto map_words = (Spread ? peers : 1) * ((fields * experts + 15) / 16 * 16) + scratch;
     wire = wire.narrow(1, 0, width);
     mapping = at::empty({map_words}, payload.options()).narrow(0, 0, fields * experts).view({fields, experts});
   } else {
