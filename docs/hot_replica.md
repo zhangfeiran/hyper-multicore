@@ -93,6 +93,16 @@ output = checkpoint(wrap_checkpoint(block, parameter_version), x, use_reentrant=
 
 `parameter_version` 返回原属参数逻辑版本（相同版本表示参数未更新，不可简单用 FSDP 临时地址代替）。原前向与重算须保持有序 Top-K IDs、执行流、诊断模式及 `tokens_per_expert` 传参方式一致。非重入重算无法在 EP 组确认原布局时报错；重入模式未命中时可重新规划。权重/激活复用需满足各自版本与预算条件。
 
+A5 MXFP8 的前乘 Push 在前向和重算使用同一落位规则时，重入式 `wrap_checkpoint` 可在全组显式设置 `HYPER_MULTICORE_A5_MX_CHECKPOINT_OUTPUT`。只在同一参数代际、相同输入及路由、同一执行流且全组投票一致时移交首次快照。下表列出三种一次性移交方式。各模式还保留用于校验的输入和原输出。
+
+| 设置 | 随快照保留 | 首次重算命中后仍需的专家工作 |
+| --- | --- | --- |
+| `up_once` | 第一投影 Up | 分发输入、量化 X、执行 SwiGLU 并量化激活 |
+| `input_once` | Up、X 的列数据及尺度、接收的 FP32 概率 | 用保存的概率执行原 SwiGLU 和激活量化任务 |
+| `state_once` | Up、X 和激活的列数据及尺度、前乘前激活 | 在设备完成原调用的握手，直接复用结果 |
+
+后两种模式的首次前向发送 BF16 输入。预留的行上限与普通重算相同。某一 rank 否决时全组执行完整重算，后续再次进入也执行完整重算。切换到不保存快照的方式时，全组在新的调用前取消该环境变量。
+
 ## 诊断、验证与旧接口迁移
 
 - 原属路径按普通 MegaMoE 采集 [Profiler](diagnostics.md#采集任务时间线) 与 [Tensor Dump](diagnostics.md#采集张量快照)；活跃副本支持 Profiler、暂不支持前向 Tensor Dump（已提交前向的 backward-only dump 会跳过并记录日志）。内部统计见 [HotReplica 设计](design/hot_replica_design.md#诊断与验证)。

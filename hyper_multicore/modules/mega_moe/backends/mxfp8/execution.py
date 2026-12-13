@@ -16,6 +16,7 @@ from .diagnostics import current_mx_profile_scope, mx_profile_capture_enabled, p
 from .launch import (launch_mxfp8_experts, prepare_mxfp8_launch, require_mxfp8_packet_empty_credits,
                      require_mxfp8_packet_row_offsets, require_mxfp8_row_quant_input)
 from .weights import MXFP8PhysicalWeight
+from ...probability_abi import ProbabilityPlane
 from ...route import PreparedTopKRoute
 
 
@@ -150,20 +151,25 @@ class MXFP8Execution:
             # A miss on any source keeps every Down and Combine, including its credits.
             if replay.keep_up:
                 up, weight_placement = replay.projection(self.placement)
-            if replay.keep_state:
+            if replay.rebuild_activation:
+                prefix = forward.checkpoint_input
+            elif replay.keep_state:
                 prefix = forward.checkpoint_state
             else:
                 prefix = forward.checkpoint_activation if replay.keep_up else forward.checkpoint_prefix
             chosen = torch.where(replay.agreed, prefix, forward.runtime)
             forward = replace(forward, runtime=chosen)
         columns = replay.take_columns() if replay is not None else None
+        full_state = columns is not None and not replay.rebuild_activation
         x_row, x_scale, x_col, x_col_scale = _quantized_buffers(
             capacity, spec.hidden_size, spec.local_experts, device,
             row_only=row_only_input or packed_input or columns is not None)
         a_row, a_scale, a_col, a_col_scale = _quantized_buffers(
-            capacity, spec.intermediate_size, spec.local_experts, device, row_only=columns is not None)
+            capacity, spec.intermediate_size, spec.local_experts, device, row_only=full_state)
         if columns is not None:
-            x_col, x_col_scale, a_col, a_col_scale, origin = columns
+            x_col, x_col_scale = columns[:2]
+        if full_state:
+            a_col, a_col_scale, origin = columns[2:]
         if up is None:
             up = torch.empty((capacity, 2 * spec.intermediate_size), dtype=torch.bfloat16, device=device)
         down = torch.empty((capacity, spec.hidden_size), dtype=torch.bfloat16, device=device)
@@ -192,7 +198,13 @@ class MXFP8Execution:
                     torch_npu.npu_scatter_nd_update_(
                         planes.slice(probabilities.numel()), route.unpermute_mapping.view(-1, 1),
                         probabilities.reshape(-1))
-                if columns is None:
+                if replay is not None and replay.rebuild_activation:
+                    received = planes.planes[ProbabilityPlane.RECEIVED, :capacity]
+                    if columns is not None:
+                        # Done before the device-ready handshake. A remote veto
+                        # runs the original Dispatch and overwrites the live rows.
+                        received.copy_(columns[2])
+                if not full_state:
                     origin = up.new_empty((capacity, spec.intermediate_size) if save_state else (0,))
                 auxiliary = (planes.raw, origin)
                 if columns is None and replay is not None and replay.keep_state and replay.agreed is not None:
@@ -208,7 +220,10 @@ class MXFP8Execution:
             if spec.apply_probs_before_fc2:
                 output = _reduce_topk(spec, expert_output, route.unpermute_mapping)
                 if replay is not None:
-                    output = replay.restore(output, up, (x_col, x_col_scale, a_col, a_col_scale, origin))
+                    saved = (x_col, x_col_scale, a_col, a_col_scale, origin)
+                    if replay.rebuild_activation and replay.vote is None:
+                        saved = (x_col, x_col_scale, received.clone())
+                    output = replay.restore(output, up, saved)
                 probability_input = origin
             else:
                 if (retain_backward and not pull and source_buffer.numel()

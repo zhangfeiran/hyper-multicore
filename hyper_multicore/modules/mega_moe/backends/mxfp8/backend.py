@@ -24,13 +24,15 @@ def _device_bytes(data, device):
     return torch.frombuffer(bytearray(data), dtype=torch.uint8).to(device=device)
 
 
-def _checkpoint_config(host, *, keep_up=False, keep_state=False):
-    """Preserve the Dispatch and SwiGLU prefix, worker ownership and completion counts.
+def _checkpoint_config(host, retained):
+    """Remove only work covered by a unanimous vote, preserving queues and completion counts.
 
     A complete Push Combine grid sends one credit per task to the same final
     event on its destination. With the unanimous replay vote there is no
     remote consumer. The equally sized local grid retires those credits here.
     """
+    if retained not in ('output', 'up', 'input', 'state'):
+        raise ValueError("Unknown MX checkpoint graph")
     cfg = host.config
     result = type(cfg)()
     ctypes.memmove(ctypes.addressof(result), ctypes.addressof(cfg), ctypes.sizeof(cfg))
@@ -39,10 +41,13 @@ def _checkpoint_config(host, *, keep_up=False, keep_state=False):
     offset = 0
     removed = set()
     disabled = {'down', 'combine'}
-    if keep_up:
+    if retained != 'output':
         disabled.add('up')
-    if keep_state:
-        disabled.update(('up', 'quant_x', 'swiglu_quant', 'dispatch'))
+    skip_dispatch = retained in ('input', 'state')
+    if skip_dispatch:
+        disabled.update(('quant_x', 'dispatch'))
+    if retained == 'state':
+        disabled.add('swiglu_quant')
     for op in host.graph.topological_sort():
         end = offset + op.task_num
         if op.name in disabled:
@@ -52,7 +57,7 @@ def _checkpoint_config(host, *, keep_up=False, keep_state=False):
                     if (task.task_type != TaskType.TASK_SHMEM_PUT_MEM_SIGNAL or task.trigger_event != final
                             or cfg.all_event_num_triggers[final] != op.task_num):
                         raise ValueError('MX output replay requires a complete Push Combine grid')
-                elif keep_state:
+                elif skip_dispatch:
                     # No remote Dispatch on a hit. Drop consumers' waits, preserving
                     # the input handshake and the separate local termination grid.
                     if task.trigger_event in (final, cfg.ready_event):
@@ -60,9 +65,13 @@ def _checkpoint_config(host, *, keep_up=False, keep_state=False):
                 elif task.task_type not in (MX_GMM_TASK_TYPE, TaskType.TASK_BEGIN_TASK_GRAPH):
                     raise ValueError('MX output replay requires a projection to be a matrix multiplication')
                 task.task_type = TaskType.TASK_BEGIN_TASK_GRAPH
-                if keep_state:
+                if skip_dispatch:
                     task.dependent_event = EVENT_INVALID_ID
             removed.add(op.name)
+        elif retained == 'input' and op.name == 'swiglu_quant':
+            # Up and received probabilities are local and live before launch.
+            for index in range(offset, end):
+                result.all_tasks[index].dependent_event = EVENT_INVALID_ID
         offset = end
     if offset != cfg.task_num or removed != disabled:
         raise ValueError('MX output replay requires a fully lowered forward graph')
@@ -87,22 +96,27 @@ class _DeviceRuntime:
     @cached_property
     def checkpoint_prefix(self):
         """Match the full launch ABI so the group's vote can select either graph on device."""
-        return self._checkpoint_bytes(keep_up=False)
+        return self._checkpoint_bytes('output')
 
     @cached_property
     def checkpoint_activation(self):
         """Reuse the first projection as well as the final result."""
-        return self._checkpoint_bytes(keep_up=True)
+        return self._checkpoint_bytes('up')
 
     @cached_property
     def checkpoint_state(self):
         """Retain both TN inputs, scales and pre-weight activation in the checkpoint."""
-        return self._checkpoint_bytes(keep_up=True, keep_state=True)
+        return self._checkpoint_bytes('state')
 
-    def _checkpoint_bytes(self, *, keep_up, keep_state=False):
+    @cached_property
+    def checkpoint_input(self):
+        """Rebuild only the activation and its TN columns from Up and received scores."""
+        return self._checkpoint_bytes('input')
+
+    def _checkpoint_bytes(self, retained):
         if not self.spec.apply_probs_before_fc2 or self.spec.dispatch_mode != 'push':
             raise ValueError('MX checkpoint output requires a probability-weighted Push forward')
-        data = serialize_runtime_config(_checkpoint_config(self.host, keep_up=keep_up, keep_state=keep_state))
+        data = serialize_runtime_config(_checkpoint_config(self.host, retained))
         if len(data) != self.runtime.numel():
             raise ValueError('MX checkpoint output changed the worker storage bounds')
         return _device_bytes(data, self.runtime.device)

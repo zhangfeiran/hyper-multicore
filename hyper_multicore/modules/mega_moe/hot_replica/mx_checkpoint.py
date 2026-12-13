@@ -10,11 +10,16 @@ import torch
 from .checkpoint import ReplayRecord, reentrant_record
 
 
+# The same vote must select the same replay graph on every rank.
+_VOTES = {'output': 1, 'up': 2, 'state': 3, 'input': 4}
+
+
 @dataclass
 class _SavedOutput:
     inputs: tuple[torch.Tensor, ...]
     stream: object
     policy: int
+    retained: str
     output: torch.Tensor | None = None
     up: torch.Tensor | None = None
     columns: tuple[torch.Tensor, ...] | None = None
@@ -41,9 +46,21 @@ class MXOutputReplay:
     record: ReplayRecord | None
     vote: torch.Tensor | None = None
     agreed: torch.Tensor | None = None
-    keep_up: bool = False
-    keep_state: bool = False
+    retained: str = 'output'
     transfer: bool = False
+
+    @property
+    def keep_up(self):
+        return self.retained != 'output'
+
+    @property
+    def keep_state(self):
+        # Both modes retain the exact X operand for TN, so F must send BF16.
+        return self.retained in ('state', 'input')
+
+    @property
+    def rebuild_activation(self):
+        return self.retained == 'input'
 
     def contribute(self, payload):
         """Original forwards have no vote. Every replay participates, including misses."""
@@ -55,7 +72,7 @@ class MXOutputReplay:
         """Strip the vote before validation and native planning, without a host read."""
         if self.vote is None:
             return wire
-        self.agreed = wire[:, -1].eq(1 + int(self.keep_up) + int(self.keep_state)).all().reshape(1)
+        self.agreed = wire[:, -1].eq(_VOTES[self.retained]).all().reshape(1)
         return wire[:, :-1].contiguous()
 
     def projection(self, placement):
@@ -108,11 +125,10 @@ def _same_bytes(lhs, rhs):
 def prepare_output_replay(owner, hidden, ids, probs, counts, flags, stream):
     """A changed generation, device, stream, policy or any changed input forces full execution."""
     mode = os.environ.get('HYPER_MULTICORE_A5_MX_CHECKPOINT_OUTPUT')
-    if mode not in ('1', 'up', 'state', 'up_once', 'state_once'):
+    if mode not in ('1', 'up', 'state', 'up_once', 'state_once', 'input_once'):
         return None
     transfer = mode.endswith('_once')
-    keep_state = mode in ('state', 'state_once')
-    keep_up = mode != '1'
+    retained = 'output' if mode == '1' else mode.removesuffix('_once')
     context = reentrant_record(owner)
     if context is None:
         return None
@@ -123,8 +139,8 @@ def prepare_output_replay(owner, hidden, ids, probs, counts, flags, stream):
     if not replay:
         if record is None or flags & 1 or not same_parameters:
             return None
-        record.activation = _SavedOutput(tuple(t.detach().clone() for t in tensors), stream, policy)
-        return MXOutputReplay(record, keep_up=keep_up, keep_state=keep_state, transfer=transfer)
+        record.activation = _SavedOutput(tuple(t.detach().clone() for t in tensors), stream, policy, retained)
+        return MXOutputReplay(record, retained=retained, transfer=transfer)
 
     saved = record.activation if record is not None else None
     if transfer:
@@ -133,8 +149,9 @@ def prepare_output_replay(owner, hidden, ids, probs, counts, flags, stream):
             record.activation = saved
     if (not same_parameters or not flags & 1 or not isinstance(saved, _SavedOutput)
             or saved.output is None or saved.stream != stream or saved.policy != policy
-            or (saved.up is not None) != keep_up
-            or (saved.columns is not None) != keep_state
+            or saved.retained != retained
+            or (saved.up is not None) != (retained != 'output')
+            or (saved.columns is not None) != (retained in ('state', 'input'))
             or len(saved.inputs) != len(tensors)
             or any(a.shape != b.shape or a.dtype != b.dtype or a.device != b.device
                    for a, b in zip(saved.inputs, tensors))):
@@ -142,5 +159,5 @@ def prepare_output_replay(owner, hidden, ids, probs, counts, flags, stream):
     matched = _same_bytes(hidden, saved.inputs[0])
     for current, previous in zip(tensors[1:], saved.inputs[1:]):
         matched = matched & _same_bytes(current, previous)
-    vote = matched.reshape(1).to(torch.int32) * (1 + int(keep_up) + int(keep_state))
-    return MXOutputReplay(record, vote, keep_up=keep_up, keep_state=keep_state, transfer=transfer)
+    vote = matched.reshape(1).to(torch.int32) * _VOTES[retained]
+    return MXOutputReplay(record, vote, retained=retained, transfer=transfer)

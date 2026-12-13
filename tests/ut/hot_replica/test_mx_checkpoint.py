@@ -15,6 +15,7 @@ from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import phase_in
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 from hyper_multicore.scheduler.config import EVENT_INVALID_ID, TaskType
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
+from hyper_multicore.tasks.quantization_mxfp8 import MX_SWIGLU_TASK
 
 ENV = 'HYPER_MULTICORE_A5_MX_CHECKPOINT_OUTPUT'
 
@@ -33,7 +34,7 @@ def test_prefix_keeps_every_dependency_and_qp(ep, rank, waves, keep_up):
                                row_waves=waves, split_input=waves, wave_lookahead=waves)
     full = host.config
     original = serialize_runtime_config(full)
-    prefix = _checkpoint_config(host, keep_up=keep_up)
+    prefix = _checkpoint_config(host, 'up' if keep_up else 'output')
     assert serialize_runtime_config(full) == original
     assert bytes(prefix.worker_queues) == bytes(full.worker_queues)
     assert bytes(prefix.all_event_num_triggers) == bytes(full.all_event_num_triggers)
@@ -54,7 +55,7 @@ def test_prefix_keeps_every_dependency_and_qp(ep, rank, waves, keep_up):
     assert torch.equal(torch.where(vote, config, runtime.runtime), config)
     assert not torch.equal(runtime.runtime, config)
     assert torch.equal(torch.where(~vote, config, runtime.runtime), runtime.runtime)
-    stripped = _checkpoint_config(host, keep_up=True, keep_state=True)
+    stripped = _checkpoint_config(host, 'state')
     assert runtime.checkpoint_state.numel() == runtime.runtime.numel()
     assert not torch.equal(config, runtime.checkpoint_state)
     final = full.all_tasks[full.task_num].dependent_event
@@ -65,6 +66,23 @@ def test_prefix_keeps_every_dependency_and_qp(ep, rank, waves, keep_up):
     assert all(t.task_type == TaskType.TASK_BEGIN_TASK_GRAPH and t.dependent_event == EVENT_INVALID_ID
                and t.trigger_event != full.ready_event and t.trigger_event < stripped.event_capacity for t in tasks)
     assert sum(t.trigger_event == final for t in tasks) == stripped.all_event_num_triggers[final]
+    activation = _checkpoint_config(host, 'input')
+    assert runtime.checkpoint_input.numel() == runtime.runtime.numel()
+    assert bytes(activation.worker_queues) == bytes(full.worker_queues)
+    assert bytes(activation.all_event_num_triggers) == bytes(full.all_event_num_triggers)
+    activated = 0
+    for index in range(full.task_num):
+        candidate = activation.all_tasks[index]
+        reference = full.all_tasks[index]
+        if reference.task_type == MX_SWIGLU_TASK:
+            assert candidate.dependent_event == EVENT_INVALID_ID
+            candidate.dependent_event = reference.dependent_event
+            assert bytes(candidate) == bytes(reference)
+            activated += 1
+        else:
+            assert bytes(candidate) == bytes(tasks[index])
+    assert activated == host.graph.get_op('swiglu_quant').task_num > 0
+    assert serialize_runtime_config(full) == original
 
 
 @pytest.mark.parametrize('miss', ['none', 'owner', 'signed_zero', 'ids', 'score', 'count', 'stream', 'version',
@@ -199,14 +217,14 @@ def test_private_checkpoint_columns(monkeypatch):
                 output.view(torch.uint8).zero_()
 
 
-@pytest.mark.parametrize('state', [False, True])
+@pytest.mark.parametrize('mode', ['up_once', 'state_once', 'input_once'])
 @pytest.mark.parametrize('remote_miss', [False, True])
-def test_first_replay_takes_storage_even_when_a_peer_vetoes(monkeypatch, state, remote_miss):
+def test_first_replay_takes_storage_even_when_a_peer_vetoes(monkeypatch, mode, remote_miss):
     @dataclass(frozen=True)
     class Placement:
         copies: torch.Tensor
 
-    monkeypatch.setenv(ENV, 'state_once' if state else 'up_once')
+    monkeypatch.setenv(ENV, mode)
     owner, stream = object(), object()
     x = torch.arange(4).bfloat16()
     ids = torch.arange(4)
@@ -227,7 +245,7 @@ def test_first_replay_takes_storage_even_when_a_peer_vetoes(monkeypatch, state, 
             if attempt == 0:
                 live, _ = replay.projection(Placement(ids.int()))
                 assert live.data_ptr() == up.data_ptr()
-                if state:
+                if mode != 'up_once':
                     assert [a.data_ptr() for a in replay.take_columns()] == [a.data_ptr() for a in columns]
                 else:
                     assert replay.take_columns() is None
@@ -236,3 +254,25 @@ def test_first_replay_takes_storage_even_when_a_peer_vetoes(monkeypatch, state, 
                 assert replay.record is None and replay.take_columns() is None
                 backup = torch.randn_like(x)
                 assert replay.restore(backup) is backup
+
+
+@pytest.mark.parametrize('peer,changed', [(4, False), (3, False), (4, True)])
+def test_input_replay_requires_the_same_local_and_remote_graph(monkeypatch, peer, changed):
+    monkeypatch.setenv(ENV, 'input_once')
+    owner, stream = object(), object()
+    x = torch.arange(4).bfloat16()
+    inputs = owner, x, torch.arange(4), x, None
+    tape = ReplayCheckpoint(lambda: 1)
+    with tape.scope(False):
+        original = prepare_output_replay(*inputs, 0, stream)
+        assert original.rebuild_activation and original.keep_up and original.keep_state
+        original.restore(x, torch.ones(4), (x, x, x.float()))
+    if changed:
+        monkeypatch.setenv(ENV, 'state_once')
+    with tape.scope(True):
+        replay = prepare_output_replay(*inputs, 1, stream)
+        payload = replay.contribute(torch.tensor([1], dtype=torch.int32)).repeat(2, 1)
+        assert payload[0, -1].item() == (0 if changed else 4)
+        payload[1, -1] = peer
+        replay.resolve(payload)
+        assert replay.agreed.item() == (peer == 4 and not changed)
