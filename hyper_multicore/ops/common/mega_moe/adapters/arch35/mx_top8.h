@@ -98,8 +98,8 @@ __global__ __aicore__ void TokenRows(GM_ADDR result, GM_ADDR rows, GM_ADDR map, 
     SetFlag<HardEvent::MTE2_S>(0);
     WaitFlag<HardEvent::MTE2_S>(0);
     if constexpr (expand) {
-      // Backward: copy a batch of token gradients once and replicate to the
-      // eight disjoint destinations that were used for forward Combine.
+      // Copy each token just once, then replicate to eight disjoint rows.
+      // Forward packets use the same word copies without any conversion.
       constexpr uint32_t batch = 8;
       for (uint32_t i = 0; i < count; i += batch) {
         const uint32_t n = count - i > batch ? batch : count - i;

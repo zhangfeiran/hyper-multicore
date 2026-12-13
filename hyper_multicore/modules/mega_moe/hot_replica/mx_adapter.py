@@ -2,11 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Bind aligned Ascend950 routes to the shared MegaMoe MXFP8 executor."""
 
+import os
 from collections import OrderedDict
 from dataclasses import dataclass, replace
 
 import numpy as np
 import torch
+
+from hyper_multicore.torch import ops as multicore_ops
 
 from .. import route
 from ..heap_manager import _HeapCapacityError
@@ -92,6 +95,23 @@ def _source_indices(hidden, ids, spec):
         return ids.new_empty(0, dtype=torch.int32), None
     (_, indices), counts = route._permute_and_count(hidden.new_empty((hidden.shape[0], 16)), ids, spec)
     return indices, counts
+
+
+def _separate_source_rows(hidden, ids, spec, mask):
+    """Allow logical row expansion during the count gather, with no device value reads."""
+    mode = os.getenv('HYPER_MULTICORE_A5_MX_SOURCE_ROWS', 'off')
+    if mode not in ('off', 'packet', 'bf16', 'both'):
+        raise ValueError('HYPER_MULTICORE_A5_MX_SOURCE_ROWS must be off, packet, bf16 or both')
+    kind = 'packet' if mask & route._SOURCE_FP8_PACKET_MASK else 'bf16'
+    return (mode in ('both', kind) and spec.architecture == 3510 and spec.top_k == 8
+            and hidden.dtype == torch.bfloat16 and hidden.is_contiguous()
+            and 0 < hidden.shape[1] <= 5120 and hidden.shape[1] % 64 == 0
+            and ids.numel() * hidden.shape[1] < 1 << 32)
+
+
+def _expand_source_rows(rows, inverse):
+    """Preserve the native stable logical order, including the scale bytes in packets."""
+    return multicore_ops.mx_top8_rows(rows, inverse, expand=True), inverse
 
 
 def _render_geometry(plan, spec, tokens, plan_tokens, device):
@@ -264,9 +284,13 @@ class MXPlacementResources:
             # TN needs the true column quantization. Send the original BF16 rows once.
             mask &= ~route._SOURCE_FP8_PACKET_MASK
         permuted = None
+        source_map = None
         if valid and logical:
-            if not (mask & route._SOURCE_FP8_PACKET_MASK) and route._can_fuse_count(hidden, spec, supplied_counts):
-                permuted, supplied_counts = route._permute_and_count(hidden, ids, spec)
+            if route._can_fuse_count(hidden, spec, supplied_counts):
+                if _separate_source_rows(hidden, ids, spec, mask):
+                    source_map, supplied_counts = _source_indices(hidden, ids, spec)
+                elif not (mask & route._SOURCE_FP8_PACKET_MASK):
+                    permuted, supplied_counts = route._permute_and_count(hidden, ids, spec)
         elif valid:
             inverse, computed = _source_indices(hidden, ids, spec)
             if supplied_counts is None:
@@ -284,7 +308,8 @@ class MXPlacementResources:
             # A logical source needs only local IDs, so its permutation can overlap the gather.
             permutation_input = hidden if invalid else route._bounded_permutation_input(hidden, mask)
             if logical and not invalid and permuted is None:
-                permuted = route._permute_topk_input(permutation_input, ids)
+                permuted = (route._permute_topk_input(permutation_input, ids) if source_map is None
+                            else _expand_source_rows(permutation_input, source_map))
         finally:
             if work is not None:
                 work.wait()

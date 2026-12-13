@@ -510,7 +510,7 @@ def moe_token_permute_out(
 
 
 def mx_top8_rows(rows: torch.Tensor, mapping: torch.Tensor, *, expand: bool) -> torch.Tensor:
-    """Use the original, bijective INT32 Top8 route on A5 to expand or sum BF16 rows."""
+    """Use the bijective INT32 Top8 route on A5 to expand packets or expand/sum BF16 rows."""
     _load_native()
     return torch.ops.hyper_multicore.mx_top8_rows(rows, mapping, expand)
 

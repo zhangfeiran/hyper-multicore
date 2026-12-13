@@ -70,16 +70,21 @@ template <typename Fn> Fn SelectUtility(int32_t device, Fn arch22, Fn arch35) {
 using Outputs = std::tuple<at::Tensor&, at::Tensor&>;
 
 at::Tensor TopEightMeta(const at::Tensor& rows, const at::Tensor& mapping, bool expand) {
-  TORCH_CHECK(rows.dim() == 2 && rows.scalar_type() == at::kBFloat16 && rows.is_contiguous(),
-              "Top8 rows must be a contiguous BF16 matrix");
+  const bool packet = expand && rows.scalar_type() == at::kChar;
+  TORCH_CHECK(rows.dim() == 2 && (rows.scalar_type() == at::kBFloat16 || packet) && rows.is_contiguous(),
+              "Top8 rows must be a contiguous BF16 matrix or, for expansion only, an INT8 packet matrix");
   TORCH_CHECK(mapping.dim() == 1 && mapping.scalar_type() == at::kInt && mapping.is_contiguous() &&
                   mapping.device() == rows.device(),
               "Top8 mapping must be a contiguous int32 vector on the input device");
   TORCH_CHECK(mapping.numel() % 8 == 0 && rows.size(0) == mapping.numel() / (expand ? 8 : 1),
               "Top8 mapping length does not match row count");
-  TORCH_CHECK(rows.size(1) > 0 && rows.size(1) <= 5120 && rows.size(1) % 64 == 0 &&
-                  mapping.numel() <= UINT32_MAX / rows.size(1),
-              "Top8 needs a 64-aligned width up to 5120 and 32-bit element offsets");
+  // Expansion only uses DMA. Packet strides count opaque 16-bit words and
+  // need one 32-byte copy unit. BF16 arithmetic keeps its vector alignment.
+  const auto words = packet ? rows.size(1) / 2 : rows.size(1);
+  TORCH_CHECK(words > 0 && words <= 5120 && rows.size(1) % (packet ? 32 : 64) == 0 &&
+                  mapping.numel() <= UINT32_MAX / words,
+              "Top8 needs 32-byte aligned packets up to 10240 bytes or 64-aligned BF16 rows up to 5120, "
+              "and 32-bit word offsets");
   return at::empty({mapping.numel() / (expand ? 1 : 8), rows.size(1)}, rows.options());
 }
 
@@ -97,7 +102,7 @@ at::Tensor TopEightNpu(const at::Tensor& rows, const at::Tensor& mapping, bool e
     const auto tokens = mapping.numel() / 8;
     launch(std::min(cores, tokens), stream, static_cast<uint8_t*>(output.data_ptr()),
            static_cast<uint8_t*>(rows.data_ptr()), static_cast<uint8_t*>(mapping.data_ptr()),
-           tokens, rows.size(1), expand);
+           tokens, rows.scalar_type() == at::kChar ? rows.size(1) / 2 : rows.size(1), expand);
     return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
   };
   at_npu::native::OpCommand::RunOpApi("HmcTopEightRows", run);

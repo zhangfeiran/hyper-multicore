@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import execution
+from hyper_multicore.modules.mega_moe.hot_replica import mx_adapter
 
 KEY = 'HYPER_MULTICORE_A5_MX_TOKEN_IO'
 
@@ -53,3 +54,33 @@ def test_top8_offset_guard(monkeypatch):
     ids = torch.empty(1 << 20, device='meta', dtype=torch.int32)
     assert execution._top8_mode(spec, x, ids) == 'off'
     assert execution._top8_mode(spec, x[:-8], ids[:-8]) == 'both'
+
+
+@pytest.mark.parametrize('mode', ['off', 'packet', 'bf16', 'both'])
+def test_logical_source_modes(monkeypatch, mode):
+    key = 'HYPER_MULTICORE_A5_MX_SOURCE_ROWS'
+    monkeypatch.setenv(key, mode)
+    spec = SimpleNamespace(architecture=3510, top_k=8)
+    packet = mx_adapter.route._SOURCE_FP8_PACKET_MASK
+    x = torch.empty(8, 5120, dtype=torch.bfloat16)
+    ids = torch.empty(8, 8, dtype=torch.int32)
+    use = mx_adapter._separate_source_rows
+    assert use(x, ids, spec, packet) == (mode in ('packet', 'both'))
+    assert use(x, ids, spec, 0) == (mode in ('bf16', 'both'))
+    for bad in (x.float(), x[:, ::2], x[:, :160].contiguous(), torch.empty(8, 6144, dtype=x.dtype)):
+        assert not use(bad, ids, spec, packet)
+    assert not use(x, ids, SimpleNamespace(architecture=2201, top_k=8), 0)
+    assert not use(x, ids, SimpleNamespace(architecture=3510, top_k=4), packet)
+    assert not use(x, torch.empty(1 << 20, device='meta'), spec, 0)
+    monkeypatch.setenv(key, 'typo')
+    with pytest.raises(ValueError, match='SOURCE_ROWS'):
+        use(x, ids, spec, packet)
+
+
+def test_expand_source_preserves_map():
+    rows = torch.empty(8, 5280, dtype=torch.int8)
+    inverse = torch.arange(64, dtype=torch.int32)
+    with patch.object(mx_adapter.multicore_ops, 'mx_top8_rows', return_value=rows) as op:
+        output, mapping = mx_adapter._expand_source_rows(rows, inverse)
+        assert output is rows and mapping is inverse
+        op.assert_called_once_with(rows, inverse, expand=True)
