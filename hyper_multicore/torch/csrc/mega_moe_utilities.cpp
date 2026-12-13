@@ -42,6 +42,7 @@ extern "C" decltype(HmcLaunchBoundedReplicaPlan_arch3510) HmcLaunchSpreadReplica
 extern "C" void HmcLaunchReplicaSlotIds_arch2201(unsigned, void *, uint8_t *, uint8_t *, uint8_t *, uint8_t *,
                                                  int32_t, int32_t, int32_t, int32_t, int32_t, bool);
 extern "C" decltype(HmcLaunchReplicaSlotIds_arch2201) HmcLaunchReplicaSlotIds_arch3510;
+extern "C" void HmcLaunchTopEight_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint32_t, uint32_t, bool);
 
 namespace {
 int64_t UtilityArchitecture(int32_t device) {
@@ -67,6 +68,41 @@ template <typename Fn> Fn SelectUtility(int32_t device, Fn arch22, Fn arch35) {
   }
 }
 using Outputs = std::tuple<at::Tensor&, at::Tensor&>;
+
+at::Tensor TopEightMeta(const at::Tensor& rows, const at::Tensor& mapping, bool expand) {
+  TORCH_CHECK(rows.dim() == 2 && rows.scalar_type() == at::kBFloat16 && rows.is_contiguous(),
+              "Top8 rows must be a contiguous BF16 matrix");
+  TORCH_CHECK(mapping.dim() == 1 && mapping.scalar_type() == at::kInt && mapping.is_contiguous() &&
+                  mapping.device() == rows.device(),
+              "Top8 mapping must be a contiguous int32 vector on the input device");
+  TORCH_CHECK(mapping.numel() % 8 == 0 && rows.size(0) == mapping.numel() / (expand ? 8 : 1),
+              "Top8 mapping length does not match row count");
+  TORCH_CHECK(rows.size(1) > 0 && rows.size(1) <= 5120 && rows.size(1) % 64 == 0 &&
+                  mapping.numel() <= UINT32_MAX / rows.size(1),
+              "Top8 needs a 64-aligned width up to 5120 and 32-bit element offsets");
+  return at::empty({mapping.numel() / (expand ? 1 : 8), rows.size(1)}, rows.options());
+}
+
+at::Tensor TopEightNpu(const at::Tensor& rows, const at::Tensor& mapping, bool expand) {
+  const c10::DeviceGuard guard(rows.device());
+  auto output = TopEightMeta(rows, mapping, expand);
+  if (output.numel() == 0) return output;
+  auto launch = HMC_UTILITY_ARCH35(HmcLaunchTopEight);
+  TORCH_CHECK(launch && UtilityArchitecture(rows.get_device()) == 3510, "Top8 rows require the A5 utility provider");
+  int64_t cores = 0;
+  const auto status = aclrtGetDeviceInfo(rows.get_device(), ACL_DEV_ATTR_VECTOR_CORE_NUM, &cores);
+  TORCH_CHECK(status == ACL_SUCCESS && cores > 0, "cannot query NPU vector cores for Top8 rows");
+  auto stream = c10_npu::getCurrentNPUStream(rows.get_device()).stream(false);
+  auto run = [=]() -> int {
+    const auto tokens = mapping.numel() / 8;
+    launch(std::min(cores, tokens), stream, static_cast<uint8_t*>(output.data_ptr()),
+           static_cast<uint8_t*>(rows.data_ptr()), static_cast<uint8_t*>(mapping.data_ptr()),
+           tokens, rows.size(1), expand);
+    return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
+  };
+  at_npu::native::OpCommand::RunOpApi("HmcTopEightRows", run);
+  return output;
+}
 
 void Check(const at::Tensor& first, const at::Tensor& second, const at::Tensor& groups) {
   TORCH_CHECK(first.dim() == 3 && second.dim() == 3 && groups.dim() == 1,
@@ -543,3 +579,9 @@ TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) {
   m.impl("moe_token_permute_from_mapping_out", &PermuteFromMappingNpu);
 }
 TORCH_LIBRARY_IMPL(hyper_multicore, Meta, m) { m.impl("moe_token_permute_from_mapping_out", &PermuteFromMappingMeta); }
+
+TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
+  m.def("mx_top8_rows(Tensor rows, Tensor mapping, bool expand) -> Tensor");
+}
+TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) { m.impl("mx_top8_rows", &TopEightNpu); }
+TORCH_LIBRARY_IMPL(hyper_multicore, Meta, m) { m.impl("mx_top8_rows", &TopEightMeta); }

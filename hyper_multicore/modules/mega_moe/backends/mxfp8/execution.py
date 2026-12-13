@@ -19,6 +19,26 @@ from .weights import MXFP8PhysicalWeight
 from ...route import PreparedTopKRoute
 
 
+def _top8_mode(spec, rows: torch.Tensor, mapping: torch.Tensor) -> str:
+    """Select using invocation metadata alone, without inspecting a device value."""
+    mode = os.getenv('HYPER_MULTICORE_A5_MX_TOKEN_IO', 'off')
+    if mode not in ('off', 'reduce', 'expand', 'both'):
+        raise ValueError('HYPER_MULTICORE_A5_MX_TOKEN_IO must be off, reduce, expand or both')
+    if (mode == 'off' or spec.architecture != 3510 or spec.top_k != 8
+            or not 0 < spec.hidden_size <= 5120 or spec.hidden_size % 64
+            or rows.dtype != torch.bfloat16 or not rows.is_contiguous()
+            or mapping.dtype != torch.int32 or mapping.ndim != 1 or not mapping.is_contiguous()
+            or mapping.numel() * spec.hidden_size >= 1 << 32):
+        return 'off'
+    return mode
+
+
+def _reduce_topk(spec, rows: torch.Tensor, mapping: torch.Tensor) -> torch.Tensor:
+    if _top8_mode(spec, rows, mapping) in ('reduce', 'both'):
+        return multicore_ops.mx_top8_rows(rows, mapping, expand=False)
+    return multicore_ops.moe_token_permute_grad(rows, mapping, rows.shape[0] // spec.top_k, spec.top_k)
+
+
 @dataclass(frozen=True)
 class _ExecutionMetadata:
     plan: Any
@@ -185,8 +205,7 @@ class MXFP8Execution:
                     self._launch([*buffers, *guests, ready, *auxiliary], forward, events, plan)
             expert_output = routed_buffer[:route.routed_tokens.shape[0]]
             if spec.apply_probs_before_fc2:
-                output = multicore_ops.moe_token_permute_grad(
-                    expert_output, route.unpermute_mapping, expert_output.shape[0] // spec.top_k, spec.top_k)
+                output = _reduce_topk(spec, expert_output, route.unpermute_mapping)
                 if replay is not None:
                     output = replay.restore(output, up, (x_col, x_col_scale, a_col, a_col_scale, origin))
                 probability_input = origin
@@ -241,8 +260,12 @@ class MXFP8Execution:
         du_row, du_scale, du_col, du_col_scale = _quantized_buffers(
             capacity, 2 * spec.intermediate_size, spec.local_experts, device)
         pull = spec.dispatch_mode == 'pull'
-        source = (workspace.source_buffer[:metadata.source_rows] if pull else
-                  torch.empty((metadata.source_rows, spec.hidden_size), dtype=torch.bfloat16, device=device))
+        expand = (not pull and spec.apply_probs_before_fc2 and metadata.source_rows > 0
+                  and _top8_mode(spec, gradient, mapping) in ('expand', 'both'))
+        if pull:
+            source = workspace.source_buffer[:metadata.source_rows]
+        elif not expand:
+            source = torch.empty((metadata.source_rows, spec.hidden_size), dtype=torch.bfloat16, device=device)
         dispatch = torch.empty((capacity, spec.hidden_size), dtype=torch.bfloat16, device=device) if pull else None
         da = torch.empty((capacity, spec.intermediate_size), dtype=torch.bfloat16, device=device)
         dx = torch.empty((capacity, spec.hidden_size), dtype=torch.bfloat16, device=device)
@@ -262,7 +285,11 @@ class MXFP8Execution:
             if spec.apply_probs_before_fc2:
                 planes = workspace.probabilities(spec)
                 auxiliary = (planes.raw, probability_input)
-                if metadata.source_rows:
+                if expand:
+                    source = multicore_ops.mx_top8_rows(flat_gradient, mapping, expand=True)
+                    torch_npu.npu_scatter_nd_update_(
+                        planes.slice(metadata.source_rows), mapping.view(-1, 1), probs.reshape(-1))
+                elif metadata.source_rows:
                     multicore_ops.moe_token_permute_from_mapping_out(
                         flat_gradient, mapping, probs, source, planes.slice(metadata.source_rows))
             else:
@@ -293,10 +320,7 @@ class MXFP8Execution:
                                  plan.backward, events, plan, direction="backward")
             if spec.apply_probs_before_fc2:
                 grad_probs = planes.slice(metadata.source_rows, gradient=True).index_select(0, mapping).reshape_as(probs)
-            grad_hidden = multicore_ops.moe_token_permute_grad(
-                routed_buffer[:metadata.source_rows], mapping,
-                gradient.numel() // spec.hidden_size, spec.top_k,
-            )
+            grad_hidden = _reduce_topk(spec, routed_buffer[:metadata.source_rows], mapping)
             return grad_hidden.reshape(metadata.hidden_shape), grad_probs.to(metadata.probs_dtype), dw1, dw2
         finally:
             workspace.release()

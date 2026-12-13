@@ -1,0 +1,55 @@
+# Copyright 2026 Huawei Technologies Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+"""Top8 row transforms operate only on contiguous supported metadata."""
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+import torch
+
+from hyper_multicore.modules.mega_moe.backends.mxfp8 import execution
+
+KEY = 'HYPER_MULTICORE_A5_MX_TOKEN_IO'
+
+
+def _run(inputs, mapping, **updates):
+    spec = SimpleNamespace(**({'architecture': 3510, 'top_k': 8, 'hidden_size': inputs.shape[-1]} | updates))
+    with patch.object(execution.multicore_ops, 'mx_top8_rows', return_value=True) as new, \
+            patch.object(execution.multicore_ops, 'moe_token_permute_grad', return_value=False) as old:
+        fast = execution._reduce_topk(spec, inputs, mapping)
+        if fast:
+            new.assert_called_once_with(inputs, mapping, expand=False)
+            old.assert_not_called()
+        else:
+            old.assert_called_once_with(inputs, mapping, inputs.shape[0] // spec.top_k, spec.top_k)
+            new.assert_not_called()
+        return fast
+
+
+@pytest.mark.parametrize('mode', ['off', 'reduce', 'expand', 'both'])
+def test_top8_eligibility(monkeypatch, mode):
+    monkeypatch.setenv(KEY, mode)
+    mapping = torch.arange(32, dtype=torch.int32)
+    x = torch.empty(32, 5120, dtype=torch.bfloat16)
+    assert _run(x, mapping) == (mode in ('reduce', 'both'))
+    assert _run(x[:, :64].contiguous(), mapping) == (mode in ('reduce', 'both'))
+    for bad in (x.float(), x[:, ::2], x[:, :160].contiguous(),
+                torch.empty(32, 6144, dtype=x.dtype)):
+        assert not _run(bad, mapping)
+    assert not _run(x, mapping, architecture=2201)
+    assert not _run(x, mapping, top_k=4)
+    assert not _run(x, mapping.long())
+    assert not _run(x, mapping.reshape(4, 8))
+    assert not _run(x, mapping.repeat(2)[::2])
+    monkeypatch.setenv(KEY, 'typo')
+    with pytest.raises(ValueError, match='TOKEN_IO'):
+        _run(x, mapping)
+
+
+def test_top8_offset_guard(monkeypatch):
+    monkeypatch.setenv(KEY, 'both')
+    spec = SimpleNamespace(architecture=3510, top_k=8, hidden_size=4096)
+    x = torch.empty(1 << 20, 4096, device='meta', dtype=torch.bfloat16)
+    ids = torch.empty(1 << 20, device='meta', dtype=torch.int32)
+    assert execution._top8_mode(spec, x, ids) == 'off'
+    assert execution._top8_mode(spec, x[:-8], ids[:-8]) == 'both'
