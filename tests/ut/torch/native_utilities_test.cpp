@@ -26,6 +26,15 @@ static void RecordLaunch(int arch) {
   launch_test::last_status = launch_test::injected_status;
 }
 
+extern "C" void HmcLaunchTopEight_arch3510(unsigned blocks, void*, uint8_t* output, uint8_t* rows,
+                                           uint8_t* mapping, uint32_t tokens, uint32_t words, bool expand) {
+  if (!output || !rows || !mapping || tokens != (expand ? 41U : 3U) || blocks != (expand ? 40U : 3U) ||
+      (expand ? (words != 128 && words != 2640) : words != 64)) {
+    throw std::logic_error("unexpected Top8 launch");
+  }
+  RecordLaunch(3510);
+}
+
 extern "C" void HmcLaunchRouteMetadata_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
                                        int32_t, int32_t, int32_t,
                                        int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
@@ -193,7 +202,9 @@ int main(int argc, char** argv) {
   }
   launch_test::injected_status = std::stoi(argv[1]);
   launch_test::npu_arch = std::stoi(argv[2]);
-  const bool supported = launch_test::npu_arch == 2201 || launch_test::npu_arch == 3510;
+  const std::string operation(argv[3]);
+  const bool top8 = operation == "reduce" || operation == "expand" || operation == "packet";
+  const bool supported = (!top8 && launch_test::npu_arch == 2201) || launch_test::npu_arch == 3510;
   bool raised = false;
   try {
     const auto options = at::TensorOptions().dtype(at::kInt);
@@ -203,7 +214,19 @@ int main(int argc, char** argv) {
     const bool search = std::string(argv[3]) == "search";
     const bool spread = std::string(argv[3]) == "spread" || std::string(argv[3]) == "spread_bands";
     const bool bands = std::string(argv[3]) == "bands" || std::string(argv[3]) == "spread_bands";
-    if (std::string(argv[3]) == "logical" || search || bands || spread) {
+    if (top8) {
+      using Transform = at::Tensor(const at::Tensor&, const at::Tensor&, bool);
+      auto op = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::mx_top8_rows", "")
+                    .typed<Transform>();
+      const bool expand = operation != "reduce";
+      const bool packet = operation == "packet";
+      const int tokens = expand ? 41 : 3;
+      const int width = packet ? 5280 : (expand ? 128 : 64);
+      auto rows = at::empty({tokens * (expand ? 1 : 8), width}, packet ? at::kChar : at::kBFloat16);
+      auto result = op.redispatch(key, rows, at::zeros({tokens * 8}, options), expand);
+      if (result.size(0) != tokens * (expand ? 8 : 1) || result.size(1) != width ||
+          result.scalar_type() != rows.scalar_type()) return 12;
+    } else if (std::string(argv[3]) == "logical" || search || bands || spread) {
       using Ordered = std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>(
           const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
       auto name = spread && bands ? "hyper_multicore::spread_banded_replica_route_k64" :
@@ -252,8 +275,10 @@ int main(int argc, char** argv) {
       route.redispatch(key, at::zeros({2, 4}, options), 0, 262144, 128);
     }
   } catch (const c10::Error& error) {
-    if (!supported && std::string(error.what()).find("unsupported NPU architecture for MoE utility") !=
-                          std::string::npos && launch_test::launch_calls == 0 && launch_test::status_reads == 0) {
+    const auto message = top8 ? "Top8 rows require the A5 utility provider"
+                              : "unsupported NPU architecture for MoE utility";
+    if (!supported && std::string(error.what()).find(message) != std::string::npos &&
+        launch_test::launch_calls == 0 && launch_test::status_reads == 0) {
       return 0;
     }
     std::cerr << error.what() << '\n';
