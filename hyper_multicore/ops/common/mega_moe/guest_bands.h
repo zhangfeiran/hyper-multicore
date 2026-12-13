@@ -6,6 +6,34 @@
 #include "contracts/mx_row_wave.h"
 
 namespace hyper_multicore::moe_route {
+// Preserve source order and split at most one sender per home. For each
+// nonempty half the first/last sender contributes the missing zero-length
+// credits, so every nonempty send must finish before the counter reaches P.
+// Only the local task posts the credits of an entirely empty half.
+template <typename Tensor>
+#ifdef __NPU_ARCH__
+__aicore__
+#endif
+inline void HomePrefixRow(Tensor counts, Tensor parts, int32_t peers, int32_t pitch,
+                          int32_t slot, int32_t rank, int32_t peer, int32_t rows) {
+    const int32_t cut = static_cast<int32_t>(MulticoreMx::MxRowWaveCut(rows));
+    int32_t cursor = 0, left = 0, right = 0, start = 0;
+    for (int32_t s = 0; s < peers; ++s) {
+        const int32_t n = counts.GetValue(s * pitch + slot);
+        if (s == rank) start = cursor;
+        left += n && cursor < cut;
+        cursor += n;
+        right += n && cursor > cut;
+    }
+    const int32_t size = counts.GetValue(rank * pitch + slot);
+    const int32_t first = start >= cut ? 0 : (start + size <= cut ? size : cut - start);
+    const int32_t a = first ? 1 + (start == 0 ? peers - left : 0) : (!cut && rank == peer ? peers : 0);
+    const int32_t b = size > first ? 1 + (start + size == rows ? peers - right : 0) :
+                                     (cut == rows && rank == peer ? peers : 0);
+    parts.SetValue(2 * slot, first);
+    parts.SetValue(2 * slot + 1, a | (b << 16));
+}
+
 // One 32-byte record per source. The two logical offsets are relative to
 // the sender's original interval. Physical offsets are absolute row indices.
 // Split each interval at most once. Two sources sharing a K64 group must

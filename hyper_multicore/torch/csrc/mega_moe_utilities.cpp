@@ -192,7 +192,7 @@ struct RouteBounds {
 std::tuple<at::Tensor, at::Tensor, at::Tensor> RouteMetadata(const at::Tensor& counts, int64_t rank, int64_t ub,
                                                           int64_t hidden_size, bool include_summary,
                                                           RouteBounds bounds = {}, bool parallel = false,
-                                                          const at::Tensor& logical_map = {}, bool bands = false) {
+                                                          const at::Tensor& logical_map = {}, int32_t bands = 0) {
   TORCH_CHECK(counts.dim() == 2 && counts.scalar_type() == at::kInt && counts.stride(1) == 1,
               "expected row-contiguous int32 [source,expert]");
   const bool bounded = bounds.max_receive_rows != 0;
@@ -246,7 +246,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> RouteMetadata(const at::Tensor& c
     blocks += summary_blocks;
   }
   auto offsets = at::empty({copies * (4 * stride + local)}, counts.options().dtype(at::kLong));
-  auto sizes = at::empty({copies * 2 * stride}, counts.options());
+  const auto home_words = bands == 2 ? 2 * p * pitch : 0;
+  auto sizes = at::empty({copies * (2 * stride + home_words)}, counts.options());
   // The callback owns the aligned peer rows until both launches have been enqueued.
   // Do not retain scratch in the route saved for backward.
   auto aux = parallel ? at::empty({2 * p * pitch + (bands ? 8 * p : 0)}, offsets.options()) :
@@ -390,7 +391,7 @@ std::tuple<OptionalTensor, OptionalTensor, OptionalTensor> BoundedReplicaPlan(
 
 // Keep the source order private to this invocation. The offset kernel can
 // only consume the validated plan which generated its own physical wire.
-template <bool Search, bool Bands = false, bool Spread = false>
+template <bool Search, int32_t Bands = 0, bool Spread = false>
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> LogicalReplicaRoute(
     const at::Tensor& payload, const at::Tensor& nodes, const at::Tensor& edges,
     int64_t rank, int64_t ub, int64_t cap, int64_t source_cap, int64_t top_k, int64_t hidden_size) {
@@ -458,6 +459,8 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
         "int max_source_tokens, int top_k, int hidden_size) -> (Tensor, Tensor, Tensor, Tensor)");
   m.def("spread_banded_replica_route_k64(Tensor payload, Tensor nodes, Tensor edges, int rank, int ub, int cap, "
         "int max_source_tokens, int top_k, int hidden_size) -> (Tensor, Tensor, Tensor, Tensor)");
+  m.def("prefixed_replica_route_k64(Tensor payload, Tensor nodes, Tensor edges, int rank, int ub, int cap, "
+        "int max_source_tokens, int top_k, int hidden_size) -> (Tensor, Tensor, Tensor, Tensor)");
 }
 TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) {
   m.impl("route_offsets", RouteOffsets);
@@ -472,6 +475,7 @@ TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) {
   m.impl("banded_replica_route_k64", LogicalReplicaRoute<false, true>);
   m.impl("spread_replica_route_k64", LogicalReplicaRoute<false, false, true>);
   m.impl("spread_banded_replica_route_k64", LogicalReplicaRoute<false, true, true>);
+  m.impl("prefixed_replica_route_k64", LogicalReplicaRoute<false, 2, true>);
   m.impl("replica_slot_ids", ReplicaSlotIds);
 }
 

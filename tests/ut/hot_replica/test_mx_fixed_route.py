@@ -566,6 +566,37 @@ def test_logical_device_route_keeps_map_private(monkeypatch):
     assert planner.prepare_logical("payload", 31, 5120) == ("wire", "copies", "offsets", "sizes")
 
 
+@pytest.mark.parametrize('ep', [3, 8, 16, 48])
+def test_home_prefix_layout_preserves_size_views_and_scale_units(monkeypatch, ep):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import (
+        home_prefix, replica_share_mask, spread_sources,
+    )
+    from hyper_multicore.modules.mega_moe.route import _unpack_route_offsets
+    key = "HYPER_MULTICORE_A5_MX_REPLICA_SHARE"
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE", "1")
+    monkeypatch.setenv(key, "multi_owner_prefix_spread_bands")
+    mask = replica_share_mask()
+    assert home_prefix(mask) and spread_sources(mask)
+    monkeypatch.setenv(key, "multi_owner_search")
+    assert not home_prefix(replica_share_mask() | (15 << 16))
+    spec = SimpleNamespace(ep_size=ep, num_experts=7 * ep, local_experts=7, hidden_size=5120, dispatch_mode="push")
+    n = ep * 8
+    stride = (n + 31) // 32 * 32
+    width = stride + 16 * ep
+    sizes = torch.arange(2 * (width + stride), dtype=torch.int32)
+    offsets = torch.arange(2 * (4 * stride + 7))
+    result = _unpack_route_offsets(offsets, sizes, spec, 65536, guest_bands=True, home_prefix=True)
+    for unit, view in enumerate((result, result.for_kernel(5120))):
+        start = unit * (width + stride)
+        assert torch.equal(view.dispatch_size, sizes[start:start + n])
+        assert torch.equal(view.dispatch_payload(), sizes[start:start + width])
+        assert view.dispatch_payload().data_ptr() == sizes[start:].data_ptr()
+        assert torch.equal(view.combine_size, sizes[start + width:start + width + n])
+    packet = result.for_kernel(5280)
+    assert torch.equal(packet.dispatch_size, sizes[:n] * 5280)
+    assert torch.equal(packet.dispatch_payload()[stride:], sizes[stride:width])
+
+
 def test_banded_layout_is_distinct_from_parallel_price(monkeypatch):
     from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import (
         guest_bands, local_empty_dispatch, replica_share_mask,

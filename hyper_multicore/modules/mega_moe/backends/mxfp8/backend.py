@@ -140,7 +140,7 @@ class Resources(_MegaMoeExecutionResources):
 
     def plan_for_capacity(self, capacity, device, *, tokens=None, route_experts=None, row_only_input=False,
                           packed_input=False, packet_row_offsets=False, packet_fold_empty=False, local_empty=False,
-                          guest_bands=False):
+                          guest_bands=False, home_prefix=False):
         """Cache pointer-free plans by graph width and committed capacities."""
         coverage = self.spec.local_num_tokens if tokens is None else tokens
         if coverage > self._token_capacity:
@@ -172,7 +172,7 @@ class Resources(_MegaMoeExecutionResources):
             raise ValueError('HYPER_MULTICORE_A5_MX_DX_FENCE must be tn or activation')
         independent_dx = route_experts is not None and fence == 'activation'
         key = (coverage, capacity, route_experts, priority, row_only_input, packed_input,
-               packet_row_offsets, packet_fold_empty, waves, ready_head, local_empty, guest_bands, stripes,
+               packet_row_offsets, packet_fold_empty, waves, ready_head, local_empty, guest_bands, home_prefix, stripes,
                reserve_return, rotation, tail, independent_dx)
         if key not in self._plans:
             spec = replace(self._route_spec(route_experts), local_num_tokens=coverage, receive_capacity=capacity)
@@ -182,13 +182,15 @@ class Resources(_MegaMoeExecutionResources):
                                           packet_row_offsets=packet_row_offsets, packet_fold_empty=packet_fold_empty,
                                           row_waves=streamed, split_input=streamed, wave_lookahead=streamed,
                                           direct_workers=direct, ready_head=ready_head, local_empty=local_empty,
-                                          guest_bands=guest_bands, interleave_guest=waves == 'interleave_guest',
+                                          guest_bands=guest_bands, home_prefix=home_prefix,
+                                          interleave_guest=waves == 'interleave_guest',
                                           local_stripes=stripes, rotate_cubes=rotation != 'off', tail_split=tail)
             backward = build_mxfp8_runtime(spec, forward=False, home_experts=home_experts,
                                           gradient_helpers=home_experts is not None,
                                           split_activation=streamed, wave_lookahead=streamed,
                                           direct_workers=direct, ready_head=ready_head, local_empty=local_empty,
-                                          guest_bands=guest_bands, split_dx=waves == 'stream_bands_dx',
+                                          guest_bands=guest_bands, home_prefix=home_prefix,
+                                          split_dx=waves == 'stream_bands_dx',
                                           local_stripes=stripes, reserve_return=reserve_return == '1',
                                           rotate_cubes=rotation == 'both', tail_split=tail,
                                           independent_dx=independent_dx)

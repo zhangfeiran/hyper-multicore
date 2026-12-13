@@ -16,6 +16,7 @@
 #include "common/mega_moe/adapters/arch35/mx_replica_prefetch.h"
 #include "common/mega_moe/gradient_band_producer.h"
 #include "common/mega_moe/replica_gradient_udma.h"
+#include "common/mega_moe/home_prefix.h"
 #endif
 
 namespace MulticoreRuntime {
@@ -113,6 +114,18 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
           return;
         }
         const uint32_t port = task.extra_value_0;
+        constexpr uint32_t kPacketRowOffsets = 1U << 5;
+        if (port & MulticoreMoE::kHomePrefix) {
+          if (task.inputs[1].data_type == 1) {
+            const int64_t width = MulticoreMx::MxSourcePacketWidth(launch->hidden);
+            MulticoreMoE::DispatchHomePrefix<uint8_t>(task, input_list, input_list[EVENT_IDX], launch, width,
+                                                     (task.extra_value_1 & kPacketRowOffsets) ? width : 1);
+          } else {
+            MulticoreMoE::DispatchHomePrefix<bfloat16_t>(task, input_list, input_list[EVENT_IDX], launch,
+                                                        launch->hidden, 1);
+          }
+          break;
+        }
         if (port != 0) {
           const bool forward = MulticoreMx::HasMxReplicaTail(launch->buffer_count, MulticoreMx::kMxForwardWeightPort);
           if ((!forward && !MulticoreMx::HasMxReplicaTail(launch->buffer_count, MulticoreMx::kMxBackwardReturnPort)) ||
@@ -127,7 +140,6 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
           if (task.task_type != TaskType::TASK_SHMEM_PUT_MEM_SIGNAL) AscendC::Trap();
           const int64_t packet_width = MulticoreMx::MxSourcePacketWidth(launch->hidden);
           // Mirrors the packed Dispatch flags in the MX Python graph.
-          constexpr uint32_t kPacketRowOffsets = 1U << 5;
           constexpr uint32_t kPacketEmptyCredits = 1U << 6;
           const bool fold_empty = task.extra_value_1 & kPacketEmptyCredits;
           if (task.extra_value_1 & kPacketRowOffsets) {

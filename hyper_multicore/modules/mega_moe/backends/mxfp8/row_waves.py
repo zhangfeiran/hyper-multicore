@@ -72,15 +72,19 @@ def expand_row_waves(cfg, op, values, stage, records, *, split_input=False, spli
         output.split_num = op.task_num
 
 
-def bind_guest_bands(cfg, op, values, *, split_output):
+def bind_guest_bands(cfg, op, values, *, split_output, home_prefix=False):
     """Route two guest pieces with distinct rendezvous and the original QP0 owner."""
     local, peers = values.single_rank_expert_num, values.ep
     extra = values.all_event_num + 3 + 2 * ATOMIC_ADD_VALUE_LEN + 3 * local
-    if extra + 2 + ATOMIC_ADD_VALUE_LEN > cfg.event_capacity:
+    if extra + 2 + (local - 1 if home_prefix else 0) + ATOMIC_ADD_VALUE_LEN > cfg.event_capacity:
         raise ValueError("Guest bands exceed the event workspace")
     start = values.pre_task_num - op.task_num
     if op.name in ('quant_x', 'quant_dy') or (split_output and op.name in ('down', 'dx')):
         width = op.task_num // (2 * local)
+        if home_prefix and op.name in ('quant_x', 'quant_dy'):
+            for j in range(local - 1):
+                for lane in range(width):
+                    cfg.all_tasks[start + (2 * j + 1) * width + lane].dependent_event = extra + 2 + j
         for i in range(width):
             first = cfg.all_tasks[values.pre_task_num - 2 * width + i]
             second = cfg.all_tasks[values.pre_task_num - width + i]
@@ -99,6 +103,12 @@ def bind_guest_bands(cfg, op, values, *, split_output):
     if op.task_num != values.all_expert_num:
         raise ValueError("Guest bands require one original fragment per slot and peer")
     for peer in range(peers):
+        if home_prefix and op.name == 'dispatch':
+            for j in range(local - 1):
+                # The first put keeps the original event. The same QP owner
+                # completes the second part without an extra queue entry.
+                cfg.all_tasks[start + peer * local + j].extra_value_0 = (1 << 30) | (extra + 2 + j)
+                cfg.all_event_num_triggers[extra + 2 + j] = peers
         first = cfg.all_tasks[start + (peer + 1) * local - 1]
         second = TaskDescC.from_buffer_copy(first)
         for j in (0, 2, 3):

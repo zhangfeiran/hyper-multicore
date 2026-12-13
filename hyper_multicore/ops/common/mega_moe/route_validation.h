@@ -45,8 +45,11 @@ struct BoundedRouteValidation {
     __aicore__ static inline bool SpreadSources(int32_t flags) {
         return !(flags & parallel_search) && (flags & (2 << volume_shift));
     }
+    __aicore__ static inline bool HomePrefix(int32_t flags) {
+        return !(flags & parallel_search) && (flags & volume_mask) == (15 << volume_shift);
+    }
     __aicore__ static inline bool Recenter(int32_t flags) {
-        return !(flags & parallel_search) && (flags & (4 << volume_shift));
+        return !(flags & parallel_search) && (flags & (4 << volume_shift)) && !HomePrefix(flags);
     }
     __aicore__ static inline bool DomainSpread(int32_t flags) {
         return !(flags & parallel_search) && (flags & volume_mask) == (11 << volume_shift);
@@ -77,7 +80,7 @@ struct BoundedRouteValidation {
             ordered != logical || (ordered && !(argument & second_guest)) ||
             ((flags & volume_mask) && !(argument & parallel_search) &&
              !(ordered && ((flags & volume_mask) <= (7 << volume_shift) ||
-                           (DomainSpread(flags) && !(argument & local_empty_dispatch))) &&
+                           ((DomainSpread(flags) || HomePrefix(flags)) && !(argument & local_empty_dispatch))) &&
                (argument & ~local_empty_dispatch) == (elastic | one_expert))) ||
             ((flags & optional_edge) && !(flags & balanced_share)) ||
             ((flags & second_edge) && !(flags & optional_edge)) ||

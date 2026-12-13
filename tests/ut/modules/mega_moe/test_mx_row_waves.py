@@ -459,6 +459,43 @@ def test_guest_bands_between_home_waves(ep, packed):
         assert b["tasks"] == expected
 
 
+@pytest.mark.parametrize("ep", [8, 16, 48, 64])
+@pytest.mark.parametrize("phase", ["F", "R", "B"])
+def test_home_prefix_keeps_one_task_and_two_ordered_fences(ep, phase):
+    spec = replace(_spec(True, ep - 1, 0), ep_size=ep, num_experts=ep * 7, apply_probs_before_fc2=True)
+    forward = phase != "B"
+    opts = dict(forward=forward, home_experts=6, row_only_input=phase == "F", packed_input=phase == "F",
+                row_waves=forward, split_input=forward, split_activation=not forward, gradient_helpers=not forward,
+                direct_workers=True, wave_lookahead=True, guest_bands=True, independent_dx=not forward)
+    original = build_mxfp8_runtime(spec, **opts)
+    runtime = build_mxfp8_runtime(spec, home_prefix=True, **opts)
+    cfg = runtime.config
+    assert cfg.schedule_info["mx_home_prefix"]
+    assert runtime.gradient_ready_events == original.gradient_ready_events
+    assert explain_schedule(cfg)["queues"] == explain_schedule(original.config)["queues"]
+    start, count = cfg.schedule_info["stages"]["quant_input"]
+    assert count == 7 * 56
+    tasks = cfg.all_tasks
+    tails = set()
+    for j in range(6):
+        front = (ep - 1) * 7 + j + 1
+        tail = tasks[start + j * 56 + 28].dependent_event
+        assert cfg.all_event_num_triggers[tail] == ep
+        assert tail > 7 * ep and tail not in tails
+        tails.add(tail)
+        for lane in range(28):
+            assert tasks[start + j * 56 + lane].dependent_event == front
+            assert tasks[start + j * 56 + 28 + lane].dependent_event == tail
+        for i in range(j, ep * 7, 7):
+            assert tasks[i].task_index == tasks[i].inputs[3].base_ptr_offset == i
+            assert tasks[i].trigger_event == i + 1
+            assert tasks[i].extra_value_0 == (1 << 30) | tail
+    for i in [*range(6, ep * 7, 7), *range(ep * 7, ep * 8)]:
+        assert bytes(tasks[i]) == bytes(original.config.all_tasks[i])
+    with pytest.raises(ValueError, match="prefixes"):
+        build_mxfp8_runtime(spec, home_prefix=True, local_stripes='both', **opts)
+
+
 @pytest.mark.parametrize("ep", [8, 48, 64])
 @pytest.mark.parametrize("phase", ["F", "R", "B"])
 @pytest.mark.parametrize("sparse", [False, True])

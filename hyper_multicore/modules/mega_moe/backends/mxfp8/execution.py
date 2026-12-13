@@ -128,7 +128,8 @@ class MXFP8Execution:
                                            packed_input=packed_input, packet_row_offsets=packet_row_offsets,
                                            packet_fold_empty=packet_fold_empty,
                                            local_empty=bool(binding and binding.local_empty_dispatch),
-                                           guest_bands=bool(binding and binding.banded))
+                                           guest_bands=bool(binding and binding.banded),
+                                           home_prefix=metadata._dispatch_wire is not None)
         spec = plan.spec
         transport = metadata.for_kernel(spec.hidden_size)
         dispatch = transport
@@ -176,7 +177,7 @@ class MXFP8Execution:
             routed_buffer = workspace.routed_buffer
             buffers = [
                 dispatch_buffer, dispatch.dispatch_target_off, source_buffer,
-                dispatch.dispatch_src_off, dispatch.dispatch_size,
+                dispatch.dispatch_src_off, dispatch.dispatch_payload(),
                 weight1.col_data, metadata.group_list, up, a_row, weight2.col_data, metadata.group_list, down,
                 routed_buffer, transport.combine_target_off,
                 transport.combine_src_off, transport.combine_size,
@@ -223,7 +224,7 @@ class MXFP8Execution:
                 raise RuntimeError('No-grad MX unpermute output must not alias shared routed storage.')
             saved = ((x_col, x_col_scale, a_col, a_col_scale, up, probability_input, probabilities,
                       route.unpermute_mapping, metadata.group_list, transport.dispatch_target_off,
-                      transport.dispatch_src_off, transport.dispatch_size, transport.combine_target_off,
+                      transport.dispatch_src_off, transport.dispatch_payload(), transport.combine_target_off,
                       transport.combine_src_off, transport.combine_size) if retain_backward else ())
             return MXFP8ForwardState(
                 output.reshape_as(hidden), saved,

@@ -67,6 +67,11 @@ class RouteMetadata:
     plan_tokens: int | None = None
     all_experts_active: bool = False
     _elements: tuple[int, RouteMetadata] | None = field(default=None, repr=False, compare=False)
+    _dispatch_wire: torch.Tensor | None = field(default=None, repr=False, compare=False)
+
+    def dispatch_payload(self) -> torch.Tensor:
+        """Include optional device-only split records without changing public sizes."""
+        return self.dispatch_size if self._dispatch_wire is None else self._dispatch_wire
 
     def for_kernel(self, hidden_size: int) -> RouteMetadata:
         """Convert row descriptors once; keep the public row-unit contract unchanged."""
@@ -74,11 +79,14 @@ class RouteMetadata:
             return self
         if self._elements is not None and self._elements[0] == hidden_size:
             return self._elements[1]
+        size = self.dispatch_size * hidden_size
+        wire = self._dispatch_wire
         return replace(
             self,
             dispatch_src_off=self.dispatch_src_off * hidden_size,
             dispatch_target_off=self.dispatch_target_off * hidden_size,
-            dispatch_size=self.dispatch_size * hidden_size,
+            dispatch_size=size,
+            _dispatch_wire=None if wire is None else torch.cat((size, wire[size.numel():])),
             combine_src_off=self.combine_src_off * hidden_size,
             combine_target_off=self.combine_target_off * hidden_size,
             combine_size=self.combine_size * hidden_size,
@@ -372,24 +380,33 @@ def _packed_route_ub(
 
 def _unpack_route_offsets(
     off: torch.Tensor, sz: torch.Tensor, spec: MegaMoeSpec, expert_capacity: int,
-    *, guest_bands: bool = False,
+    *, guest_bands: bool = False, home_prefix: bool = False,
 ) -> RouteMetadata:
     """Describe row and element offsets as views of this invocation's native output."""
     experts, local = spec.num_experts + (spec.ep_size if guest_bands else 0), spec.local_experts
     stride = (experts + 31) // 32 * 32
     units = 1 if off.numel() == 4 * stride + local else 2
     offsets = off.split(((experts, stride - experts) * 4 + (local,)) * units)
-    sizes = sz.split((experts, stride - experts) * (2 * units))
+    if home_prefix:
+        if not guest_bands or spec.dispatch_mode != "push":
+            raise ValueError("Home prefixes require Push guest bands")
+        records = 2 * spec.ep_size * ((local + 7) // 8 * 8)
+        sizes = sz.split((stride + records, 0, experts, stride - experts) * units)
+    else:
+        sizes = sz.split((experts, stride - experts) * (2 * units))
     pull = spec.dispatch_mode == "pull"
 
     def describe(unit: int) -> RouteMetadata:
         """Read one offset plane and its shared size fields."""
         offset_index, size_index = 9 * unit, 4 * unit
         src, target, length = offsets[offset_index + 4], offsets[offset_index + 6], sizes[size_index + 2]
+        wire = sizes[size_index] if home_prefix else None
+        dispatch = wire[:experts] if home_prefix else sizes[size_index]
         return RouteMetadata(
             target if pull else offsets[offset_index], src if pull else offsets[offset_index + 2],
-            length if pull else sizes[size_index], src, target, length,
+            length if pull else dispatch, src, target, length,
             offsets[offset_index + 8], expert_capacity,
+            _dispatch_wire=wire,
         )
 
     rows = describe(0)

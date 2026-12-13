@@ -39,6 +39,7 @@ _SPLIT_POLICIES = {
     "multi_owner_spread": _SOFT_TARGET | _ONE_EXPERT | (2 << _VOLUME_SHIFT),
     "multi_owner_spread_bands": _SOFT_TARGET | _ONE_EXPERT | (3 << _VOLUME_SHIFT),
     "multi_owner_domain_spread_bands": _SOFT_TARGET | _ONE_EXPERT | (11 << _VOLUME_SHIFT),
+    "multi_owner_prefix_spread_bands": _SOFT_TARGET | _ONE_EXPERT | (15 << _VOLUME_SHIFT),
     "multi_owner_recenter": _SOFT_TARGET | _ONE_EXPERT | (4 << _VOLUME_SHIFT),
     "multi_owner_recenter_bands": _SOFT_TARGET | _ONE_EXPERT | (5 << _VOLUME_SHIFT),
     "multi_owner_recenter_spread": _SOFT_TARGET | _ONE_EXPERT | (6 << _VOLUME_SHIFT),
@@ -98,6 +99,11 @@ def logical_source(mask):
 def guest_bands(mask):
     """Match the physical layout selector in BoundedRouteValidation."""
     return logical_source(mask) and not mask & _PARALLEL_SEARCH and bool(mask & (1 << _VOLUME_SHIFT))
+
+
+def home_prefix(mask):
+    """Negotiate ordered home dispatch without changing guest placement."""
+    return guest_bands(mask) and (mask & _VOLUME_MASK) == _VOLUME_MASK
 
 
 def spread_sources(mask):
@@ -373,7 +379,7 @@ def _cpu_replica_plan(counts, nodes, access, home, cap, flags=0):
         if flags & _PARALLEL_SEARCH:
             edge_rows = ((flags & _VOLUME_MASK) >> _VOLUME_SHIFT) * 64
             edges = _choose_replica_bound(totals, nodes, access, loads, home, cap, edges, edge_rows)
-        elif edges is not None and logical_source(flags) and flags & (4 << _VOLUME_SHIFT):
+        elif edges is not None and logical_source(flags) and flags & (4 << _VOLUME_SHIFT) and not home_prefix(flags):
             edges = _recenter_cuts(totals, loads, home, edges)
         if edges is None and mapped:
             # The original augmenting path remains available on the MTE graph.
@@ -503,10 +509,12 @@ class MXDeviceReplicaRoute:
         packed = _upload_route_tensor(torch.tensor(home_slots + guest_slots + unused, dtype=torch.int64), device)
         self.home_slots, self.guest_slots, self.unused = packed.split((spec.num_experts, self.peers, self.peers))
 
-    def prepare_logical(self, gathered, rank, hidden_size, *, bands=False, spread=False):
+    def prepare_logical(self, gathered, rank, hidden_size, *, bands=False, spread=False, prefix=False):
         """Preserve logical source order through both phases of the exchange."""
         nodes, edges, ub, source_cap, top_k = self.native_inputs
         args = gathered, nodes, edges, rank, ub, self.cap, source_cap, top_k, hidden_size
+        if prefix:
+            return multicore_ops.logical_replica_route(*args, bands=bands, spread=spread, prefix=True)
         if spread:
             return multicore_ops.logical_replica_route(*args, bands=bands, spread=True)
         if bands:
