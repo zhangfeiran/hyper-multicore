@@ -171,9 +171,13 @@ class Resources(_MegaMoeExecutionResources):
         if fence not in ('tn', 'activation'):
             raise ValueError('HYPER_MULTICORE_A5_MX_DX_FENCE must be tn or activation')
         independent_dx = route_experts is not None and fence == 'activation'
+        output = os.getenv('HYPER_MULTICORE_A5_MX_OUTPUT_WAVES', 'off')
+        if output not in ('off', 'home'):
+            raise ValueError("HYPER_MULTICORE_A5_MX_OUTPUT_WAVES must be off or home")
+        home_output = guest_bands and output == 'home'
         key = (coverage, capacity, route_experts, priority, row_only_input, packed_input,
                packet_row_offsets, packet_fold_empty, waves, ready_head, local_empty, guest_bands, home_prefix, stripes,
-               reserve_return, rotation, tail, independent_dx)
+               reserve_return, rotation, tail, independent_dx, home_output)
         if key not in self._plans:
             spec = replace(self._route_spec(route_experts), local_num_tokens=coverage, receive_capacity=capacity)
             home_experts = self.spec.local_experts if route_experts is not None else None
@@ -183,7 +187,7 @@ class Resources(_MegaMoeExecutionResources):
                                           row_waves=streamed, split_input=streamed, wave_lookahead=streamed,
                                           direct_workers=direct, ready_head=ready_head, local_empty=local_empty,
                                           guest_bands=guest_bands, home_prefix=home_prefix,
-                                          interleave_guest=waves == 'interleave_guest',
+                                          interleave_guest=waves == 'interleave_guest', home_output=home_output,
                                           local_stripes=stripes, rotate_cubes=rotation != 'off', tail_split=tail)
             backward = build_mxfp8_runtime(spec, forward=False, home_experts=home_experts,
                                           gradient_helpers=home_experts is not None,

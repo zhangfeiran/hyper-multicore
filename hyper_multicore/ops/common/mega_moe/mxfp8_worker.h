@@ -17,6 +17,7 @@
 #include "common/mega_moe/gradient_band_producer.h"
 #include "common/mega_moe/replica_gradient_udma.h"
 #include "common/mega_moe/home_prefix.h"
+#include "common/mega_moe/contracts/mx_row_wave.h"
 #endif
 
 namespace MulticoreRuntime {
@@ -82,6 +83,67 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
 #endif
   }
 
+#ifndef __DAV_CUBE__
+  static constexpr uint32_t kHomeOutput = 1U << 29;
+
+  // Forward Combine only. The worker has already acquired the first Down
+  // fence. A remote may own zero rows, one contiguous half or a crossing
+  // span. Retain one sender and publish exactly one credit after both puts.
+  __aicore__ inline void CombineHomeRows(const TaskDesc &task, __gm__ MulticoreMx::MxLaunchDescriptor *launch) {
+    namespace plane = hyper_multicore::shmem::data_plane;
+    const int64_t experts = launch->experts, local = experts / launch->ep, width = launch->hidden;
+    const uint64_t index = task.inputs[3].base_ptr_offset;
+    const uint32_t tail = task.extra_value_0 ^ kHomeOutput;
+    const int64_t peer = task.task_index / local, slot = task.task_index % local;
+    const auto engine = static_cast<plane::TransferEngine>(static_cast<uint32_t>(GetShmemTransferEngine(task)) >> 4);
+    if (task.task_type != TaskType::TASK_SHMEM_PUT_MEM_SIGNAL || engine != plane::TransferEngine::Udma ||
+        GetMegaMoeTransportPayload(task) != MegaMoeTransportPayload::TOKENS ||
+        task.num_inputs != 4 || task.num_outputs != 1 || task.task_split_num != experts || width <= 0 ||
+        index >= static_cast<uint64_t>(experts) || index != task.task_index || peer == launch->rank ||
+        slot == local - 1 || task.inputs[1].data_type != 2 || task.inputs[1].input_position != 11 ||
+        task.outputs[0].input_position != 12 || task.inputs[0].input_position != 13 ||
+        task.inputs[2].input_position != 14 || task.inputs[3].input_position != 15 ||
+        task.inputs[0].base_ptr_offset != index || task.inputs[2].base_ptr_offset != index ||
+        launch->buffer_bytes[6] < local * sizeof(int64_t) || launch->buffer_bytes[13] < experts * sizeof(int64_t) ||
+        launch->buffer_bytes[14] < experts * sizeof(int64_t) || launch->buffer_bytes[15] < experts * sizeof(int32_t) ||
+        task.trigger_event >= runtime_event_capacity || tail >= runtime_event_capacity || tail == task.dependent_event) {
+      AscendC::Trap();
+      return;
+    }
+    const int64_t count = reinterpret_cast<__gm__ int32_t *>(input_list[15])[index];
+    if (count < 0 || count % width || count / width > task.task_split_value) {
+      AscendC::Trap();
+      return;
+    }
+    if (count > 0) {
+      const int64_t src = reinterpret_cast<__gm__ int64_t *>(input_list[14])[index];
+      const int64_t dst = reinterpret_cast<__gm__ int64_t *>(input_list[13])[index];
+      const auto ends = reinterpret_cast<const __gm__ int64_t *>(input_list[6]);
+      const int64_t begin = slot == 0 ? 0 : ends[slot - 1], end = ends[slot];
+      const int64_t limit = INT64_MAX / sizeof(bfloat16_t) - count;
+      if (src < 0 || dst < 0 || src > limit || dst > limit || src % width || dst % width ||
+          begin < 0 || end < begin || src / width < begin || (src + count) / width > end ||
+          end > static_cast<int64_t>(launch->buffer_bytes[11] / sizeof(bfloat16_t)) / width ||
+          dst + count > static_cast<int64_t>(launch->buffer_bytes[12] / sizeof(bfloat16_t))) {
+        AscendC::Trap();
+        return;
+      }
+      const int64_t cut = (begin + MulticoreMx::MxRowWaveCut(end - begin)) * width;
+      const int64_t head = cut <= src ? 0 : (cut - src < count ? cut - src : count);
+      auto target = input_list[12] + dst * sizeof(bfloat16_t);
+      auto source = input_list[11] + src * sizeof(bfloat16_t);
+      if (head) plane::put_complete<bfloat16_t>(target, source, head, peer, engine);
+      if (head < count) {
+        WaitForDependency(tail, 5);
+        const int64_t bytes = head * sizeof(bfloat16_t);
+        plane::put_complete<bfloat16_t>(target + bytes, source + bytes, count - head, peer, engine);
+      }
+    }
+    plane::signal(reinterpret_cast<__gm__ int32_t *>(input_list[EVENT_IDX]) + task.trigger_event,
+                  1, plane::SignalOp::Add, peer);
+  }
+#endif
+
   __aicore__ inline void ExecuteComputeKernel(TaskDesc task) {
     auto launch = reinterpret_cast<__gm__ MulticoreMx::MxLaunchDescriptor*>(input_list[TILING_IDX]);
     if (task.num_inputs > 4 || task.num_outputs > 4) AscendC::Trap();
@@ -115,6 +177,10 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
         }
         const uint32_t port = task.extra_value_0;
         constexpr uint32_t kPacketRowOffsets = 1U << 5;
+        if (port & kHomeOutput) {
+          CombineHomeRows(task, launch);
+          break;
+        }
         if (port & MulticoreMoE::kHomePrefix) {
           if (task.inputs[1].data_type == 1) {
             const int64_t width = MulticoreMx::MxSourcePacketWidth(launch->hidden);

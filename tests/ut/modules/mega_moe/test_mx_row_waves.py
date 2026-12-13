@@ -744,3 +744,78 @@ def test_diagnostic_wave_ports(phase, ep):
     tasks[6 * 64 - 1].inputs[1].input_position = tasks[6 * 64].inputs[1].input_position
     with pytest.raises(ValueError, match="input1 parameter position disagrees"):
         validate_mega_kernel_diagnostic_contract(plan.graph, plan.config, 68)
+
+
+@pytest.mark.parametrize('ep', [8, 16, 48, 64])
+@pytest.mark.parametrize('phase,prefix,stripes', [('F', False, 'off'), ('R', True, 'combine')])
+def test_home_output_keeps_one_push_per_peer_and_both_fences(ep, phase, prefix, stripes):
+    spec = replace(_spec(True, ep - 1, 0), ep_size=ep, num_experts=ep * 7, apply_probs_before_fc2=True)
+    opts = dict(forward=True, home_experts=6, row_only_input=phase == 'F', packed_input=phase == 'F',
+                row_waves=True, split_input=True, direct_workers=True, wave_lookahead=True,
+                guest_bands=True, home_prefix=prefix, local_stripes=stripes)
+    base, new = [build_mxfp8_runtime(spec, home_output=x, **opts).config for x in (False, True)]
+    assert new.schedule_info['mx_home_output']
+    assert 'mx_home_output' not in base.schedule_info
+    assert explain_schedule(new)['queues'] == explain_schedule(base)['queues']
+    assert new.task_num == base.task_num
+    down = new.schedule_info['stages']['down'][0]
+    tasks = new.all_tasks
+    n = 0
+    independent = set()
+    for slot in range(6):
+        base_id = down + 64 * slot
+        first, second = (tasks[base_id + k].trigger_event for k in (0, 32))
+        assert first != second and second == base.all_tasks[base_id].trigger_event
+        independent.update([first, second])
+        assert new.all_event_num_triggers[first] == new.all_event_num_triggers[second] == 32
+        for lane in range(32):
+            assert tasks[base_id + lane].trigger_event == first
+            assert tasks[base_id + lane + 32].trigger_event == second
+        for i in range(new.task_num):
+            t, orig = tasks[i], base.all_tasks[i]
+            if t.num_inputs != 4 or t.inputs[3].input_position != 15:
+                continue
+            index = t.inputs[3].base_ptr_offset
+            if index >= ep * 7 or index % 7 == 6 or index // 7 == ep - 1:
+                assert bytes(t) == bytes(orig)
+                continue
+            if index % 7 != slot:
+                continue
+            assert t.task_index == index and t.task_split_num == 7 * ep
+            assert t.num_outputs == 1 and t.outputs[0].input_position == 12
+            assert t.inputs[1].data_type == 2
+            assert [t.inputs[q].input_position for q in range(4)] == [13, 11, 14, 15]
+            assert all(t.inputs[q].base_ptr_offset == index for q in (0, 2, 3))
+            assert t.dependent_event == first and orig.dependent_event == second
+            assert t.extra_value_0 == ((1 << 29) | second)
+            assert orig.trigger_event == t.trigger_event
+            assert base.all_event_num_triggers[t.trigger_event] == new.all_event_num_triggers[t.trigger_event]
+            n += 1
+    assert len(independent) == 12 and n == 6 * (ep - 1)
+    # These events must be triggered exclusively by the expected Cube lanes.
+    assert all(t.trigger_event not in independent for i, t in enumerate(tasks[:new.task_num])
+               if not down <= i < down + 6 * 64)
+    with pytest.raises(ValueError, match='Home output'):
+        build_mxfp8_runtime(spec, home_output=True, **dict(opts, guest_bands=False, home_prefix=False))
+
+
+def test_output_wave_cache_and_backward_are_independent(monkeypatch):
+    resources = Resources.__new__(Resources)
+    resources.spec = replace(_spec(True, 1, 0), num_experts=48)
+    resources.workspace = SimpleNamespace(event_experts=56)
+    resources._plans = OrderedDict()
+    resources._plan_cache_size = 4
+    resources._token_capacity = 4096
+    monkeypatch.setenv('HYPER_MULTICORE_A5_MX_ROW_WAVES', 'stream_workers')
+
+    def plan(mode):
+        monkeypatch.setenv('HYPER_MULTICORE_A5_MX_OUTPUT_WAVES', mode)
+        return resources.plan_for_capacity(65536, 'cpu', route_experts=56, guest_bands=True)
+
+    base = plan('off')
+    trial = plan('home')
+    assert trial is not base and base is plan('off') and trial is plan('home')
+    assert trial.forward.host.config.schedule_info['mx_home_output']
+    assert explain_schedule(trial.backward.host.config) == explain_schedule(base.backward.host.config)
+    with pytest.raises(ValueError, match='OUTPUT_WAVES'):
+        plan('split')

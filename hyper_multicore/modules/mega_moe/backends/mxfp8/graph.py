@@ -177,7 +177,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
                        split_activation: bool = False, wave_lookahead: bool = False,
                        direct_workers: bool = False, ready_head: bool = False,
                        local_empty: bool = False, guest_bands: bool = False, home_prefix: bool = False,
-                       split_dx: bool = False, interleave_guest: bool = False, local_stripes: str = 'off',
+                       home_output: bool = False, split_dx: bool = False, interleave_guest: bool = False,
+                       local_stripes: str = 'off',
                        reserve_return: bool = False, rotate_cubes: bool = False,
                        tail_split: str = 'off', independent_dx: bool = False) -> MXFP8Runtime:
     """Wire per-expert dependencies; preserve adopted math, transport and task boundaries."""
@@ -246,6 +247,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
     if home_prefix and (not guest_bands or local_empty or interleave_guest or local_stripes not in ('off', 'combine')
                         or spec.dispatch_split < spec.local_num_tokens):
         raise ValueError("Home prefixes require a single unstriped FIFO Dispatch with guest bands")
+    if home_output and (not forward or not guest_bands or interleave_guest or spec.combine_split < spec.local_num_tokens):
+        raise ValueError("Home output waves require unsplit forward Combine with ordered guest bands")
     if split_dx and (forward or not guest_bands or not activation_first):
         raise ValueError("Two dX deliveries require the activation-first backward with guest bands")
     if interleave_guest and (not forward or not guest_bands or spec.local_experts < 4):
@@ -392,7 +395,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
             for index in range(start, values.pre_task_num):
                 cfg.all_tasks[index].extra_value_0 = 15 if forward else 16
         if guest_bands:
-            bind_guest_bands(cfg, op, values, split_output=forward or split_dx, home_prefix=home_prefix)
+            bind_guest_bands(cfg, op, values, split_output=forward or split_dx,
+                             home_prefix=home_prefix, home_output=home_output)
         if op.name in stripes:
             stripe_local_bands(cfg, op, values, rows, stripes[op.name])
         if prioritize_routed and op.name in ('dw1', 'dw2'):
@@ -455,6 +459,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
         cfg.schedule_info['mx_guest_bands'] = True
     if home_prefix:
         cfg.schedule_info['mx_home_prefix'] = True
+    if home_output:
+        cfg.schedule_info['mx_home_output'] = True
     if split_dx:
         cfg.schedule_info['mx_guest_dx_bands'] = True
     if independent_dx:

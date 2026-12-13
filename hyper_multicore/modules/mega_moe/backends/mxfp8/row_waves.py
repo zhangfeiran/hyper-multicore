@@ -72,11 +72,12 @@ def expand_row_waves(cfg, op, values, stage, records, *, split_input=False, spli
         output.split_num = op.task_num
 
 
-def bind_guest_bands(cfg, op, values, *, split_output, home_prefix=False):
+def bind_guest_bands(cfg, op, values, *, split_output, home_prefix=False, home_output=False):
     """Route two guest pieces with distinct rendezvous and the original QP0 owner."""
     local, peers = values.single_rank_expert_num, values.ep
     extra = values.all_event_num + 3 + 2 * ATOMIC_ADD_VALUE_LEN + 3 * local
-    if extra + 2 + (local - 1 if home_prefix else 0) + ATOMIC_ADD_VALUE_LEN > cfg.event_capacity:
+    output_events = extra + 2 + (local - 1 if home_prefix else 0)
+    if output_events + (local - 1 if home_output else 0) + ATOMIC_ADD_VALUE_LEN > cfg.event_capacity:
         raise ValueError("Guest bands exceed the event workspace")
     start = values.pre_task_num - op.task_num
     if op.name in ('quant_x', 'quant_dy') or (split_output and op.name in ('down', 'dx')):
@@ -85,6 +86,15 @@ def bind_guest_bands(cfg, op, values, *, split_output, home_prefix=False):
             for j in range(local - 1):
                 for lane in range(width):
                     cfg.all_tasks[start + (2 * j + 1) * width + lane].dependent_event = extra + 2 + j
+        if home_output and op.name == 'down':
+            # Every Cube executes both halves in order. The old event becomes
+            # the second-half fence and still covers both ranges for self-copy.
+            for j in range(local - 1):
+                base = start + 2 * j * width
+                for lane in range(width):
+                    cfg.all_tasks[base + lane].trigger_event = output_events + j
+                cfg.all_event_num_triggers[output_events + j] = width
+                cfg.all_event_num_triggers[cfg.all_tasks[base + width].trigger_event] = width
         for i in range(width):
             first = cfg.all_tasks[values.pre_task_num - 2 * width + i]
             second = cfg.all_tasks[values.pre_task_num - width + i]
@@ -109,6 +119,12 @@ def bind_guest_bands(cfg, op, values, *, split_output, home_prefix=False):
                 # completes the second part without an extra queue entry.
                 cfg.all_tasks[start + peer * local + j].extra_value_0 = (1 << 30) | (extra + 2 + j)
                 cfg.all_event_num_triggers[extra + 2 + j] = peers
+        if home_output and op.name == 'combine' and peer != values.rank_id:
+            for j in range(local - 1):
+                task = cfg.all_tasks[start + peer * local + j]
+                # QP0 ownership and the remote completion credit are unchanged.
+                task.extra_value_0 = (1 << 29) | task.dependent_event
+                task.dependent_event = output_events + j
         first = cfg.all_tasks[start + (peer + 1) * local - 1]
         second = TaskDescC.from_buffer_copy(first)
         for j in (0, 2, 3):
