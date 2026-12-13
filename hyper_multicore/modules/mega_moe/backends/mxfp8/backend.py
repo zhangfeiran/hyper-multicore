@@ -167,9 +167,13 @@ class Resources(_MegaMoeExecutionResources):
         tail = os.getenv('HYPER_MULTICORE_A5_MX_GMM_TAIL', 'off')
         if tail not in ('off', 'rows', 'tn', 'both'):
             raise ValueError("HYPER_MULTICORE_A5_MX_GMM_TAIL must be off, rows, tn or both")
+        fence = os.getenv('HYPER_MULTICORE_A5_MX_DX_FENCE', 'tn')
+        if fence not in ('tn', 'activation'):
+            raise ValueError('HYPER_MULTICORE_A5_MX_DX_FENCE must be tn or activation')
+        independent_dx = route_experts is not None and fence == 'activation'
         key = (coverage, capacity, route_experts, priority, row_only_input, packed_input,
                packet_row_offsets, packet_fold_empty, waves, ready_head, local_empty, guest_bands, stripes,
-               reserve_return, rotation, tail)
+               reserve_return, rotation, tail, independent_dx)
         if key not in self._plans:
             spec = replace(self._route_spec(route_experts), local_num_tokens=coverage, receive_capacity=capacity)
             home_experts = self.spec.local_experts if route_experts is not None else None
@@ -186,7 +190,8 @@ class Resources(_MegaMoeExecutionResources):
                                           direct_workers=direct, ready_head=ready_head, local_empty=local_empty,
                                           guest_bands=guest_bands, split_dx=waves == 'stream_bands_dx',
                                           local_stripes=stripes, reserve_return=reserve_return == '1',
-                                          rotate_cubes=rotation == 'both', tail_split=tail)
+                                          rotate_cubes=rotation == 'both', tail_split=tail,
+                                          independent_dx=independent_dx)
             self._plans[key] = _MXFP8Plan(spec, _device_runtime(forward, device, spec),
                                         _device_runtime(backward, device, spec))
         self._plans.move_to_end(key)

@@ -28,6 +28,36 @@ def _spec(hot, rank, depth):
     )
 
 
+@pytest.mark.parametrize('ep', [8, 16, 48])
+@pytest.mark.parametrize('split_dx', [False, True])
+def test_dx_joins_activation_without_delaying_any_tn_producer(ep, split_dx):
+    spec = replace(_spec(True, ep - 1, 0), ep_size=ep, num_experts=ep * 7, apply_probs_before_fc2=True)
+    opts = dict(forward=False, home_experts=6, split_activation=True, gradient_helpers=True,
+                direct_workers=True, wave_lookahead=True, guest_bands=True, split_dx=split_dx,
+                reserve_return=True, local_stripes='combine', rotate_cubes=True)
+    before = build_mxfp8_runtime(spec, **opts)
+    after = build_mxfp8_runtime(spec, independent_dx=True, **opts)
+    old, new = _stages(before), _stages(after)
+    assert before.gradient_ready_events == after.gradient_ready_events
+    assert after.config.schedule_info['mx_dx_from_activation']
+    assert explain_schedule(before.config)['queues'] == explain_schedule(after.config)['queues']
+    for e in range(7):
+        grad = {t.trigger_event for t in new['swiglu_grad_quant'][e * 56:(e + 1) * 56]}
+        assert len(grad) == 1 and after.config.all_event_num_triggers[next(iter(grad))] == 56
+        tn = after.gradient_ready_events[1][e]
+        assert after.config.all_event_num_triggers[tn] == 32 and tn not in grad
+        for lane in range(32):
+            i = e * 32 + lane
+            assert bytes(old['dw1'][i]) == bytes(new['dw1'][i])
+            assert new['dw1'][i].trigger_event == tn and new['dw1'][i].dependent_event in grad
+            for part in range(1 + split_dx):
+                j = (e * (1 + split_dx) + part) * 32 + lane
+                assert old['dx'][j].dependent_event == tn and new['dx'][j].dependent_event in grad
+                assert old['dx'][j].trigger_event == new['dx'][j].trigger_event
+    with pytest.raises(ValueError, match='Independent dX'):
+        build_mxfp8_runtime(replace(spec, ready_depth=8), independent_dx=True, **opts)
+
+
 def _transport(runtime):
     cfg = runtime.config
     return [(row["worker"], [bytes(cfg.all_tasks[i]) for i in row["tasks"]])

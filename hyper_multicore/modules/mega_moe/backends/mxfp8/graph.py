@@ -179,7 +179,7 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
                        local_empty: bool = False, guest_bands: bool = False,
                        split_dx: bool = False, interleave_guest: bool = False, local_stripes: str = 'off',
                        reserve_return: bool = False, rotate_cubes: bool = False,
-                       tail_split: str = 'off') -> MXFP8Runtime:
+                       tail_split: str = 'off', independent_dx: bool = False) -> MXFP8Runtime:
     """Wire per-expert dependencies; preserve adopted math, transport and task boundaries."""
     activation_parameters = spec.activation_parameters
     validate_mxfp8_activation(activation_parameters)
@@ -209,6 +209,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
     if packet_fold_empty:
         packet_options |= _PACKED_DISPATCH_EMPTY_CREDITS
     activation_first = gradient_helpers and spec.schedule_policy in ('auto', TWO_EXPERT_PIPELINE)
+    if independent_dx and (not activation_first or spec.architecture != 3510 or spec.ready_depth):
+        raise ValueError('Independent dX requires the A5 replica activation-first FIFO')
     values = _MXTaskValues(tp=1, ep=spec.ep_size, seq_size=spec.local_num_tokens,
                            all_expert_num=spec.num_experts, top_k=spec.top_k,
                            compute_stages=4 if forward else 6, dispatch_mode=spec.dispatch_mode)
@@ -334,6 +336,7 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
     init_task_split_value(values)
     values.rank_id = spec.rank_id
     dw2_start = 0
+    dw1_start = 0
     event_bases = {}
     dx_join_tasks = range(0)
     dispatch_vectors = 0 if local_compute else graph.get_op('dispatch').task_num
@@ -396,6 +399,19 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
             dx_join_tasks = range(start, values.pre_task_num)
         if activation_first and op.name == 'dw2':
             dw2_start = start
+        if independent_dx and op.name == 'dw1':
+            dw1_start = start
+        if independent_dx and op.name == 'dx':
+            # Each Cube still runs its own full-K dW1 first. The dX input is
+            # the row view of the same activation derivative whose column view
+            # feeds dW1. Only the gradient return needs all TN producers.
+            for offset in range(op.task_num):
+                dx = cfg.all_tasks[start + offset]
+                expert = offset // (cubes * (1 + split_dx))
+                dw1 = cfg.all_tasks[dw1_start + expert * cubes + offset % cubes]
+                if not dw1_start or dx.dependent_event != dw1.trigger_event:
+                    raise ValueError('Independent dX requires a matching TN producer per expert')
+                dx.dependent_event = dw1.dependent_event
         if split_activation and op.name == 'dw2' and activation_first:
             for offset in range(op.task_num):
                 cfg.all_tasks[start + offset].dependent_event = dy_fences[2 * (offset // cubes) + 1]
@@ -436,6 +452,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
         cfg.schedule_info['mx_guest_bands'] = True
     if split_dx:
         cfg.schedule_info['mx_guest_dx_bands'] = True
+    if independent_dx:
+        cfg.schedule_info['mx_dx_from_activation'] = True
     if ready_head:
         if (spec.architecture != 3510 or spec.dispatch_mode != 'push' or spec.transport_engine != 'udma'
                 or local_compute or not cfg.ready_event or any(q.ready_depth for q in cfg.worker_queues)):
