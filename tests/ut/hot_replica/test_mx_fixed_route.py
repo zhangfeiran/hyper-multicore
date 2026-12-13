@@ -708,6 +708,34 @@ def test_balanced_links_count_owners_independently_across_tied_peaks():
     assert edges == [(2, 0, 0), (3, 4, 0), (4, 1, 0), (5, 5, 0), (7, 2, 0), (6, 6, 0)]
 
 
+def test_home_prefix_recenter_preserves_peers_and_rebalances_two_cuts(monkeypatch):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import (
+        _cpu_replica_plan, guest_bands, home_prefix, replica_share_mask, spread_sources,
+    )
+    key = "HYPER_MULTICORE_A5_MX_REPLICA_SHARE"
+    monkeypatch.setenv(key, "multi_owner_prefix_recenter_bands")
+    monkeypatch.delenv("HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE", raising=False)
+    with pytest.raises(ValueError, match="logical"):
+        replica_share_mask()
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE", "1")
+    mask = replica_share_mask()
+    assert (mask >> 16) & 15 == 9
+    assert guest_bands(mask) and spread_sources(mask) and home_prefix(mask)
+    counts = torch.tensor([[1409, 192, 128, 64, 32, 24, 32, 32]], dtype=torch.int32)
+    args = (counts, (0, 0, 0, 0), (), 2, 1024)
+    monkeypatch.setenv(key, "multi_owner_prefix_spread_bands")
+    orig = replica_share_mask()
+    for phase in (0, 1):
+        peers, before = _cpu_replica_plan(*args, orig | phase)
+        target, after = _cpu_replica_plan(*args, mask | phase)
+        assert peers.flatten().tolist() == [-1, -1, 0, 0] and torch.equal(target, peers)
+        assert before.flatten().tolist()[2:] == [704, 320]
+        assert after.flatten().tolist()[2:] == [896, 384]
+    monkeypatch.setenv(key, "multi_owner_search")
+    price = replica_share_mask() | (9 << 16)
+    assert not guest_bands(price) and not spread_sources(price) and not home_prefix(price)
+
+
 @pytest.mark.parametrize("suffix", ["", "_bands", "_spread", "_spread_bands"])
 def test_recenter_keeps_the_ordered_route_mask(monkeypatch, suffix):
     from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import (

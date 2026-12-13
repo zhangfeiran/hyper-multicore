@@ -39,6 +39,7 @@ _SPLIT_POLICIES = {
     "multi_owner_spread": _SOFT_TARGET | _ONE_EXPERT | (2 << _VOLUME_SHIFT),
     "multi_owner_spread_bands": _SOFT_TARGET | _ONE_EXPERT | (3 << _VOLUME_SHIFT),
     "multi_owner_domain_spread_bands": _SOFT_TARGET | _ONE_EXPERT | (11 << _VOLUME_SHIFT),
+    "multi_owner_prefix_recenter_bands": _SOFT_TARGET | _ONE_EXPERT | (9 << _VOLUME_SHIFT),
     "multi_owner_link_balance": _SOFT_TARGET | _ONE_EXPERT | (13 << _VOLUME_SHIFT),
     "multi_owner_prefix_spread_bands": _SOFT_TARGET | _ONE_EXPERT | (15 << _VOLUME_SHIFT),
     "multi_owner_recenter": _SOFT_TARGET | _ONE_EXPERT | (4 << _VOLUME_SHIFT),
@@ -106,14 +107,20 @@ def _balance_links(mask):
     return guest_bands(mask) and (mask & _VOLUME_MASK) == 13 << _VOLUME_SHIFT
 
 
+def _prefix_recenter(mask):
+    return guest_bands(mask) and (mask & _VOLUME_MASK) == 9 << _VOLUME_SHIFT
+
+
 def home_prefix(mask):
-    """Both ordered home layouts use the same physical descriptor."""
-    return _balance_links(mask) or (guest_bands(mask) and (mask & _VOLUME_MASK) == _VOLUME_MASK)
+    """All ordered home layouts use the same physical descriptor."""
+    return _prefix_recenter(mask) or _balance_links(mask) or (
+        guest_bands(mask) and (mask & _VOLUME_MASK) == _VOLUME_MASK
+    )
 
 
 def spread_sources(mask):
     """Distribute complete K64 groups from each source across the chosen receivers."""
-    return _balance_links(mask) or (
+    return home_prefix(mask) or (
         logical_source(mask) and not mask & _PARALLEL_SEARCH and bool(mask & (2 << _VOLUME_SHIFT))
     )
 
@@ -396,8 +403,9 @@ def _cpu_replica_plan(counts, nodes, access, home, cap, flags=0):
         if flags & _PARALLEL_SEARCH:
             edge_rows = ((flags & _VOLUME_MASK) >> _VOLUME_SHIFT) * 64
             edges = _choose_replica_bound(totals, nodes, access, loads, home, cap, edges, edge_rows)
-        elif edges is not None and logical_source(flags) and flags & (4 << _VOLUME_SHIFT) and not home_prefix(flags):
-            edges = _recenter_cuts(totals, loads, home, edges)
+        elif edges is not None and logical_source(flags):
+            if _prefix_recenter(flags) or (flags & (4 << _VOLUME_SHIFT) and not home_prefix(flags)):
+                edges = _recenter_cuts(totals, loads, home, edges)
         if edges is None and mapped:
             # The original augmenting path remains available on the MTE graph.
             nodes = (0,) * len(nodes)
