@@ -668,6 +668,46 @@ def test_domain_uses_only_reachable_peers_in_the_coldest_k64_bucket(monkeypatch,
     assert not guest_bands(search) and not spread_sources(search)
 
 
+def test_balanced_links_keep_the_ordered_layout_separate_from_search_prices(monkeypatch):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import (
+        guest_bands, home_prefix, replica_share_mask, spread_sources,
+    )
+    key = "HYPER_MULTICORE_A5_MX_REPLICA_SHARE"
+    monkeypatch.setenv(key, "multi_owner_link_balance")
+    monkeypatch.delenv("HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE", raising=False)
+    with pytest.raises(ValueError, match="logical"):
+        replica_share_mask()
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE", "1")
+    mask = replica_share_mask()
+    assert (mask >> 16) & 15 == 13
+    assert guest_bands(mask) and spread_sources(mask) and home_prefix(mask)
+    monkeypatch.setenv(key, "multi_owner_prefix_spread_bands")
+    assert mask ^ replica_share_mask() == 2 << 16
+    monkeypatch.setenv(key, "multi_owner_search")
+    search = replica_share_mask() | (13 << 16)
+    assert not guest_bands(search) and not spread_sources(search) and not home_prefix(search)
+
+
+@pytest.mark.parametrize("missing,expected", [(None, [1, 6, 7, 2, 3]), (2, [1, 6, 7, 3, 4]), (7, [1, 6, 8, 2, 3])])
+def test_balanced_links_tie_follows_previous_reachable_tier(missing, expected):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import _multi_owner_plan
+
+    nodes = [21] * 6 + [8] * 6
+    access = [[i != j and j != missing for j in range(12)] for i in range(12)]
+    edges = _multi_owner_plan([128] * 6 + [0] * 66, nodes, access, [768] + [0] * 11,
+                              6, 128, mapped=True, split=True, links="balanced")
+    assert edges == [(g, idx, 0) for idx, g in enumerate(expected)]
+
+
+def test_balanced_links_count_owners_independently_across_tied_peaks():
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import _multi_owner_plan
+
+    nodes = (0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 2, 2)
+    edges = _multi_owner_plan([64] * 8 + [0] * 48, nodes, (), [256, 256] + [0] * 12,
+                              4, 64, mapped=True, split=True, links="balanced")
+    assert edges == [(2, 0, 0), (3, 4, 0), (4, 1, 0), (5, 5, 0), (7, 2, 0), (6, 6, 0)]
+
+
 @pytest.mark.parametrize("suffix", ["", "_bands", "_spread", "_spread_bands"])
 def test_recenter_keeps_the_ordered_route_mask(monkeypatch, suffix):
     from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import (

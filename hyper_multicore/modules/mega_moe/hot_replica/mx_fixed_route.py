@@ -39,6 +39,7 @@ _SPLIT_POLICIES = {
     "multi_owner_spread": _SOFT_TARGET | _ONE_EXPERT | (2 << _VOLUME_SHIFT),
     "multi_owner_spread_bands": _SOFT_TARGET | _ONE_EXPERT | (3 << _VOLUME_SHIFT),
     "multi_owner_domain_spread_bands": _SOFT_TARGET | _ONE_EXPERT | (11 << _VOLUME_SHIFT),
+    "multi_owner_link_balance": _SOFT_TARGET | _ONE_EXPERT | (13 << _VOLUME_SHIFT),
     "multi_owner_prefix_spread_bands": _SOFT_TARGET | _ONE_EXPERT | (15 << _VOLUME_SHIFT),
     "multi_owner_recenter": _SOFT_TARGET | _ONE_EXPERT | (4 << _VOLUME_SHIFT),
     "multi_owner_recenter_bands": _SOFT_TARGET | _ONE_EXPERT | (5 << _VOLUME_SHIFT),
@@ -101,14 +102,20 @@ def guest_bands(mask):
     return logical_source(mask) and not mask & _PARALLEL_SEARCH and bool(mask & (1 << _VOLUME_SHIFT))
 
 
+def _balance_links(mask):
+    return guest_bands(mask) and (mask & _VOLUME_MASK) == 13 << _VOLUME_SHIFT
+
+
 def home_prefix(mask):
-    """Negotiate ordered home dispatch without changing guest placement."""
-    return guest_bands(mask) and (mask & _VOLUME_MASK) == _VOLUME_MASK
+    """Both ordered home layouts use the same physical descriptor."""
+    return _balance_links(mask) or (guest_bands(mask) and (mask & _VOLUME_MASK) == _VOLUME_MASK)
 
 
 def spread_sources(mask):
     """Distribute complete K64 groups from each source across the chosen receivers."""
-    return logical_source(mask) and not mask & _PARALLEL_SEARCH and bool(mask & (2 << _VOLUME_SHIFT))
+    return _balance_links(mask) or (
+        logical_source(mask) and not mask & _PARALLEL_SEARCH and bool(mask & (2 << _VOLUME_SHIFT))
+    )
 
 
 def local_empty_dispatch(mask):
@@ -181,7 +188,7 @@ class MXFixedReplicaRoute:
 
 
 def _multi_owner_plan(totals, nodes, access, initial, home, cap, *, prefer_whole=False, mapped=False, split=False,
-                      stop_at_limit=False, slot_target=0, prefer_domain=False):
+                      stop_at_limit=False, slot_target=0, links=None):
     """Keep the shortest minimum-peak prefix. Return None to retry the sparse matcher."""
     loads = initial.copy()
     received = set()
@@ -206,9 +213,16 @@ def _multi_owner_plan(totals, nodes, access, initial, home, cap, *, prefer_whole
         guests = (i for i, rows in enumerate(loads)
                   if rows < min(peak, cap) and not degree[i] and i not in received
                   and (mapped or nodes[i] == nodes[owner]) and (not access or access[owner][i]))
-        if prefer_domain:
-            guest = min(guests, key=lambda i: ((loads[i] + 63) // 64, nodes[i] == nodes[owner], loads[i]),
-                        default=None)
+        if links == "remote" or (links == "balanced" and degree[owner]):
+            local_first = False
+            if links == "balanced":
+                # First transfer uses exact rows. Thereafter compare link
+                # usage only in the lowest K64 bucket, per owner.
+                local = [nodes[g] == nodes[owner] for g, e, _ in edges if e // home == owner]
+                delta = 2 * sum(local) - len(local)
+                local_first = local[-1] if delta == 0 else delta < 0
+            guest = min(guests, key=lambda i: ((loads[i] + 63) // 64, (nodes[i] == nodes[owner]) != local_first,
+                                               loads[i]), default=None)
         else:
             guest = min(guests, key=lambda i: (loads[i], nodes[i] != nodes[owner]), default=None)
         if guest is None:
@@ -339,8 +353,11 @@ def _cpu_replica_plan(counts, nodes, access, home, cap, flags=0):
     if flags & _MULTI_OWNER:
         mapped = bool(flags & _MAPPED_PEERS)
         split = bool(flags & _SECOND_GUEST)
-        domain = (logical_source(flags) and not flags & _PARALLEL_SEARCH
-                  and (flags & _VOLUME_MASK) == 11 << _VOLUME_SHIFT)
+        links = None
+        if _balance_links(flags):
+            links = "balanced"
+        elif guest_bands(flags) and (flags & _VOLUME_MASK) == 11 << _VOLUME_SHIFT:
+            links = "remote"
         # Allocation and scheduling have separate limits. A tight target can
         # fail on real skew, so roll back before retrying at physical capacity.
         goal = cap
@@ -359,15 +376,15 @@ def _cpu_replica_plan(counts, nodes, access, home, cap, flags=0):
                                               slot_target=slot)
                 if edges is None:
                     edges = _multi_owner_plan(totals, nodes, access, loads, home, fill, mapped=True, split=True,
-                                              prefer_domain=domain)
-                    if edges is None and domain:
+                                              links=links)
+                    if edges is None and links:
                         edges = _multi_owner_plan(totals, nodes, access, loads, home, fill, mapped=True, split=True)
         if edges is None:
             edges = _multi_owner_plan(totals, nodes, access, loads, home, goal,
                                       stop_at_limit=bool(flags & _LIMIT_TRAINING and flags & 1),
                                       prefer_whole=bool(flags & _PREFER_WHOLE), mapped=mapped, split=split,
-                                      prefer_domain=domain)
-        if edges is None and domain:
+                                      links=links)
+        if edges is None and links:
             # An endpoint preference cannot make a previously feasible route fail.
             edges = _multi_owner_plan(totals, nodes, access, loads, home, goal, mapped=True, split=True)
         if edges is None and goal < cap:

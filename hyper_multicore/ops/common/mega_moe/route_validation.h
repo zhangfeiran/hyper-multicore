@@ -42,11 +42,14 @@ struct BoundedRouteValidation {
     __aicore__ static inline bool GuestBands(int32_t flags) {
         return !(flags & parallel_search) && (flags & (1 << volume_shift));
     }
+    __aicore__ static inline bool BalanceLinks(int32_t flags) {
+        return !(flags & parallel_search) && (flags & volume_mask) == (13 << volume_shift);
+    }
     __aicore__ static inline bool SpreadSources(int32_t flags) {
-        return !(flags & parallel_search) && (flags & (2 << volume_shift));
+        return BalanceLinks(flags) || (!(flags & parallel_search) && (flags & (2 << volume_shift)));
     }
     __aicore__ static inline bool HomePrefix(int32_t flags) {
-        return !(flags & parallel_search) && (flags & volume_mask) == (15 << volume_shift);
+        return BalanceLinks(flags) || (!(flags & parallel_search) && (flags & volume_mask) == (15 << volume_shift));
     }
     __aicore__ static inline bool Recenter(int32_t flags) {
         return !(flags & parallel_search) && (flags & (4 << volume_shift)) && !HomePrefix(flags);
