@@ -176,7 +176,7 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
                        split_activation: bool = False, wave_lookahead: bool = False,
                        direct_workers: bool = False, ready_head: bool = False,
                        local_empty: bool = False, guest_bands: bool = False,
-                       split_dx: bool = False) -> MXFP8Runtime:
+                       split_dx: bool = False, interleave_guest: bool = False) -> MXFP8Runtime:
     """Wire per-expert dependencies; preserve adopted math, transport and task boundaries."""
     activation_parameters = spec.activation_parameters
     validate_mxfp8_activation(activation_parameters)
@@ -240,6 +240,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
         raise ValueError("Guest bands require paired FIFO direct workers with A5 Push")
     if split_dx and (forward or not guest_bands or not activation_first):
         raise ValueError("Two dX deliveries require the activation-first backward with guest bands")
+    if interleave_guest and (not forward or not guest_bands or spec.local_experts < 4):
+        raise ValueError("Interleaving requires a forward guest with two independent bands and three or more homes")
     vectors = cubes - REPLICA_HELPERS if direct_workers else 2 * cubes
     glist, gtable, qtable = (6, 25, 26) if forward else (19, 31, 32)
     types = {MX_QUANT_TASK: OpType.QUANTIZE, MX_SWIGLU_TASK: OpType.SWIGLU_QUANT,
@@ -404,7 +406,7 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
     cfg = configure_expert_queues(cfg, graph, spec, forward=forward, mx_gradient_helpers=gradient_helpers,
                                   mx_activation_first=activation_first, dx_join_tasks=dx_join_tasks,
                                   local_compute=local_compute, row_waves=row_waves, wave_lookahead=wave_lookahead,
-                                  direct_workers=direct_workers)
+                                  direct_workers=direct_workers, interleave_guest=interleave_guest)
     if local_empty:
         cfg.schedule_info['mx_local_empty_dispatch'] = True
     if guest_bands:

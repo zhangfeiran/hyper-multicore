@@ -177,6 +177,43 @@ def _row_wave_pipeline(stages):
     return cubes, vectors
 
 
+def _interleave_guest_bands(cfg, stages, cubes, math, transport, peers):
+    """Hide the two guest deliveries behind different home projections, preserving each FIFO's lookahead."""
+    homes = stages.experts - 1
+    order = list(range(2 * homes))
+    order.insert(homes // 2 * 2, 2 * homes)
+    order.insert(len(order) - 2, 2 * homes + 1)
+    # Use a common permutation for Q/U/S/D. A lane keeps its operands,
+    # trigger counts, and its position within the projection.
+    mapped = {}
+    for begin, count in stages.ranges.values():
+        width, extra = divmod(count, len(order))
+        if extra or not width:
+            raise ValueError("Guest interleaving needs two full waves in every forward stage")
+        for wave, source in enumerate(order):
+            for lane in range(width):
+                mapped[begin + wave * width + lane] = begin + source * width + lane
+    for queue in (*cubes, *math):
+        queue[:] = [mapped[t] for t in queue]
+
+    # One message per home, two per guest. The suffix uses the appended
+    # offset-table row. Preserve RATR ties and keep the final fence last.
+    message_order = {wave: i for i, wave in enumerate(order)}
+    dispatch_count = (stages.experts + 1) * peers
+
+    def position(tid):
+        task = cfg.all_tasks[tid]
+        if task.task_type == TaskType.TASK_TERMINATE:
+            return 2, 0
+        suffix = task.inputs[3].base_ptr_offset >= stages.experts * peers
+        wave = 2 * (task.task_index % stages.experts) + int(suffix)
+        return int(tid >= dispatch_count), message_order[wave]
+
+    for queue in transport:
+        queue.sort(key=position)
+    return tuple(order)
+
+
 def _builder_order(stages):
     """Keep builder math order on the shared fixed owners; communication owner queues remain fixed."""
     vectors = [[] for _ in range(2 * stages.cores)]
@@ -229,6 +266,7 @@ def describe_schedule_policy(name):
 def configure_expert_queues(
     cfg, graph, spec, *, forward, mx_gradient_helpers=False, mx_activation_first=False, bf16_replica_helpers=False,
     dx_join_tasks=(), local_compute=False, row_waves=False, wave_lookahead=False, direct_workers=False,
+    interleave_guest=False,
 ):
     """Compile a policy over fixed QP0 owners and serialize the existing queue ABI."""
     if spec.schedule_policy == 'auto':
@@ -251,6 +289,8 @@ def configure_expert_queues(
     for expert, tid in enumerate(dx_join_tasks):
         math[2 * (expert % stages.cores)].append(tid)
     vectors = transport_queues(cfg, spec, communication)
+    if interleave_guest:
+        guest_order = _interleave_guest_bands(cfg, stages, cubes, math, vectors, spec.ep_size)
     if local_compute:
         if communication or mx_helpers or bf16_replica_helpers or dx_join_tasks or spec.precision != 'mxfp8':
             raise ValueError("Local MX compute queues cannot own communication or replica tasks")
@@ -275,6 +315,8 @@ def configure_expert_queues(
                             'stages': dict(stages.ranges)}
     if direct_workers:
         result.schedule_info['mx_direct_workers'] = stages.cores - REPLICA_HELPERS
+    if interleave_guest:
+        result.schedule_info['mx_forward_wave_order'] = guest_order
     if wave_lookahead:
         result.schedule_info['mx_vector_waves'] = True
     if dx_join_tasks:

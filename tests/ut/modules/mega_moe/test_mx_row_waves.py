@@ -300,6 +300,51 @@ def test_direct_quant_workers(ep, phase):
         build_mxfp8_runtime(spec, direct_workers=True, **dict(opts, wave_lookahead=False))
 
 
+@pytest.mark.parametrize("ep", [8, 16, 48, 64])
+@pytest.mark.parametrize("packed", [True, False])
+def test_guest_bands_between_home_waves(ep, packed):
+    spec = replace(_spec(True, ep - 1, 0), ep_size=ep, num_experts=ep * 7, apply_probs_before_fc2=True)
+    opts = dict(forward=True, home_experts=6, row_only_input=packed, packed_input=packed, row_waves=True,
+                split_input=True, direct_workers=True, wave_lookahead=True)
+    with pytest.raises(ValueError, match="Interleaving"):
+        build_mxfp8_runtime(spec, interleave_guest=True, **opts)
+    base, new = [build_mxfp8_runtime(spec, interleave_guest=flag, guest_bands=True, **opts).config
+                 for flag in (False, True)]
+    order = (0, 1, 2, 3, 4, 5, 12, 6, 7, 8, 9, 13, 10, 11)
+    assert new.schedule_info["mx_forward_wave_order"] == order
+    assert new.task_num == base.task_num
+    assert bytes(new.all_tasks) == bytes(base.all_tasks)
+    assert bytes(new.all_event_num_triggers) == bytes(base.all_event_num_triggers)
+    stages = new.schedule_info["stages"]
+    for a, b in zip(explain_schedule(base)["queues"], explain_schedule(new)["queues"], strict=True):
+        assert sorted(a["tasks"]) == sorted(b["tasks"])
+        if not b["tasks"]:
+            continue
+        if b["kind"] == "aiv" and b["worker"] % 2:
+            last = (-1, -1)
+            for tid in b["tasks"]:
+                if tid == new.task_num:
+                    assert b["tasks"][-1] == tid
+                    continue
+                idx = tid if tid < 8 * ep else tid - new.task_num + 8 * ep
+                wave = 13 if idx >= 7 * ep else 2 * (idx % 7)
+                position = (int(tid >= 8 * ep), order.index(wave))
+                assert position >= last
+                last = position
+            continue
+        front, back = ("up", "down") if b["kind"] == "aic" else ("quant_input", "activation")
+        lane = b["worker"] if front == "up" else b["worker"] // 2 - 4
+        width = stages[front][1] // 14
+        projected = [(stages[front][0] + wave * width + lane, stages[back][0] + wave * width + lane)
+                     for wave in order]
+        expected = [projected[0][0]]
+        for i, (_, end) in enumerate(projected):
+            if i + 1 < len(order):
+                expected.append(projected[i + 1][0])
+            expected.append(end)
+        assert b["tasks"] == expected
+
+
 @pytest.mark.parametrize("ep", [8, 48, 64])
 @pytest.mark.parametrize("phase", ["F", "R", "B"])
 @pytest.mark.parametrize("sparse", [False, True])

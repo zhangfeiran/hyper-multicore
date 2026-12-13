@@ -508,6 +508,12 @@ QP0，保留各自的就绪计数。默认的 `stream_workers` 分别交付两�
 计算，两段仍等待该专家的完整 dW1。常驻专家仍在两段 dX 都就绪后交付一次。各 rank
 须采用相同配置，不能与无分段的借槽方案混用。
 
+在有两段独立传输且至少有三个常驻专家时，设置
+`HYPER_MULTICORE_A5_MX_ROW_WAVES=interleave_guest` 可以在前向和重算中穿插借入槽。
+第一段跟在前半数常驻专家之后，第二段排在最后一个常驻专家之前。输入发送、量化、
+两次投影、激活和回传使用相同的分段次序，保留原来的物理槽位、QP0 归属和完成事件。
+反向继续使用 `stream_workers` 的整槽 dX。
+
 可选的 `HYPER_MULTICORE_A5_MX_CHECKPOINT_OUTPUT=state_once` 会增加显存占用，改变重算工作量。
 它要求 FC2 前乘、逻辑顺序、有界设备规划和前向与重算一致的落位策略。每次可重入检查点
 调用使用新的 `hot_replica.checkpoint.wrap_checkpoint(function, parameter_version)`。
