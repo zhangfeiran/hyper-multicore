@@ -606,6 +606,48 @@ def test_spread_layout_is_disjoint_from_parallel_search(monkeypatch, bands):
         assert not spread_sources(search) and not guest_bands(search)
 
 
+@pytest.mark.parametrize("suffix", ["", "_bands", "_spread", "_spread_bands"])
+def test_recenter_keeps_the_ordered_route_mask(monkeypatch, suffix):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import (
+        guest_bands, replica_share_mask, spread_sources,
+    )
+    key = "HYPER_MULTICORE_A5_MX_REPLICA_SHARE"
+    monkeypatch.setenv(key, "multi_owner_recenter" + suffix)
+    monkeypatch.delenv("HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE", raising=False)
+    with pytest.raises(ValueError, match="logical"):
+        replica_share_mask()
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE", "1")
+    mask = replica_share_mask()
+    assert guest_bands(mask) == ("bands" in suffix)
+    assert spread_sources(mask) == ("spread" in suffix)
+    monkeypatch.setenv(key, "multi_owner" + (suffix or "_fill"))
+    assert mask == replica_share_mask() | (4 << 16)
+
+
+@pytest.mark.parametrize("tail", [0, 1, 63])
+def test_recenter_minimizes_peak_with_two_guests_and_another_expert(tail):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import _recenter_cuts
+
+    n = 512 + tail
+    totals = [n, 256, 1, 72, 21, 1, 16, 16]
+    base = [sum(totals[i:i + 2]) for i in range(0, 8, 2)]
+    original = [(2, 0, 192), (3, 1, 128), (1, 0, 64)]
+
+    def score(a, b, c):
+        slots = [(b, c), (1, 72, a - b), (21, 1, n - a), (16, 16, 256 - c)]
+        return max(map(sum, slots)), max(sum(s) + max(s) for s in slots)
+
+    cap, _ = score(192, 64, 128)
+    best = min(cost for a in range(64, n, 64) for b in range(0, a, 64) for c in range(0, 256, 64)
+               for rows, cost in [score(a, b, c)] if rows <= cap)
+    updated = _recenter_cuts(totals, base, 2, original)
+    assert [(g, e) for g, e, _ in updated] == [(2, 0), (1, 0), (3, 1)]
+    a, b, c = (k for _, _, k in updated)
+    assert 0 <= b < a < n and 0 <= c < 256 and not (a % 64 or b % 64 or c % 64)
+    peak, cost = score(a, b, c)
+    assert peak <= cap and cost == best
+
+
 def test_local_empty_dispatch_is_in_the_logical_wire(monkeypatch):
     from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import (
         local_empty_dispatch, replica_share_mask,

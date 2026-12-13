@@ -38,6 +38,10 @@ _SPLIT_POLICIES = {
     "multi_owner_bands": _SOFT_TARGET | _ONE_EXPERT | (1 << _VOLUME_SHIFT),
     "multi_owner_spread": _SOFT_TARGET | _ONE_EXPERT | (2 << _VOLUME_SHIFT),
     "multi_owner_spread_bands": _SOFT_TARGET | _ONE_EXPERT | (3 << _VOLUME_SHIFT),
+    "multi_owner_recenter": _SOFT_TARGET | _ONE_EXPERT | (4 << _VOLUME_SHIFT),
+    "multi_owner_recenter_bands": _SOFT_TARGET | _ONE_EXPERT | (5 << _VOLUME_SHIFT),
+    "multi_owner_recenter_spread": _SOFT_TARGET | _ONE_EXPERT | (6 << _VOLUME_SHIFT),
+    "multi_owner_recenter_spread_bands": _SOFT_TARGET | _ONE_EXPERT | (7 << _VOLUME_SHIFT),
     "multi_owner_sparse_bands": _SOFT_TARGET | _ONE_EXPERT | (1 << _VOLUME_SHIFT) | _LOCAL_EMPTY,
     "multi_owner_sparse": _SOFT_TARGET | _ONE_EXPERT | _LOCAL_EMPTY,
     "multi_owner_search": _SOFT_TARGET | _ONE_EXPERT | _PARALLEL_SEARCH,
@@ -270,6 +274,51 @@ def _choose_replica_bound(totals, nodes, access, loads, home, cap, original, edg
     return best
 
 
+def _recenter_cuts(totals, base, home, edges):
+    """Minimize max(load + longest slot) without increasing each group's peak."""
+    by_owner = {}
+    loads, remaining = base.copy(), totals.copy()
+    largest = [max(totals[i:i + home]) for i in range(0, len(totals), home)]
+    for guest, expert, keep in edges:
+        owner = expert // home
+        by_owner.setdefault(owner, {}).setdefault(expert, []).append(guest)
+        moved = remaining[expert] - keep
+        loads[owner] -= moved
+        loads[guest] += moved
+        remaining[expert] = keep
+
+    def fit(owner, grouped, cap, bound):
+        prefix = totals[owner * home:(owner + 1) * home]
+        cuts = []
+        for expert, guests in grouped.items():
+            rows = totals[expert]
+            for i, guest in enumerate(guests):
+                slack = bound - base[guest]
+                limit = min(cap - base[guest], slack - largest[guest], slack // 2)
+                keep = max((rows - limit + 63) // 64, len(guests) - i - 1) * 64
+                if keep >= rows:
+                    return None
+                cuts.append((guest, expert, keep))
+                rows = keep
+            prefix[expert % home] = rows
+        if sum(prefix) > cap or sum(prefix) + max(prefix) > bound:
+            return None
+        return cuts
+
+    adjusted = []
+    for owner, grouped in by_owner.items():
+        cap = max(loads[owner], max(loads[g] for guests in grouped.values() for g in guests))
+        lo, hi = 0, 2 * cap
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if fit(owner, grouped, cap, mid) is None:
+                lo = mid + 1
+            else:
+                hi = mid
+        adjusted.extend(fit(owner, grouped, cap, hi))
+    return adjusted
+
+
 def _cpu_replica_plan(counts, nodes, access, home, cap, flags=0):
     """CPU reference for exercising the tensor renderer without an NPU runtime."""
     totals = counts.sum(0).tolist()
@@ -310,6 +359,8 @@ def _cpu_replica_plan(counts, nodes, access, home, cap, flags=0):
         if flags & _PARALLEL_SEARCH:
             edge_rows = ((flags & _VOLUME_MASK) >> _VOLUME_SHIFT) * 64
             edges = _choose_replica_bound(totals, nodes, access, loads, home, cap, edges, edge_rows)
+        elif edges is not None and logical_source(flags) and flags & (4 << _VOLUME_SHIFT):
+            edges = _recenter_cuts(totals, loads, home, edges)
         if edges is None and mapped:
             # The original augmenting path remains available on the MTE graph.
             nodes = (0,) * len(nodes)

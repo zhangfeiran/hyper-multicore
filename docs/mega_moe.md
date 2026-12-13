@@ -442,6 +442,7 @@ Top-K，实际接收仍超限时由设备拒绝执行。设备边表同时驱动
 | `multi_owner_elastic` | 在双接收方策略中先按当次全组平均负载的 1.5 倍调度，目标向上对齐至 64 行且不超过物理上限。如果无法达标，撤销已选边并按原物理上限重试。 |
 | `multi_owner_phase` | 在上述目标下，开启梯度的调用首次达标即停止借用。无梯度调用仍尝试降低峰值。若目标无法满足，恢复相同的物理上限重试流程。 |
 | `multi_owner_fill` | 先按每卡平均负载加一个平均专家的行数尝试，失败再按 `multi_owner_elastic` 的目标和物理上限重试。 |
+| `multi_owner_recenter` | 基于 `multi_owner_fill` 已选的借用关系，在每个主卡及其接收卡组成的组内联合调整 K64 切点。限制组内总行数峰值不升，最小化各卡「总行数加最长槽行数」的最大值。要求逻辑来源顺序，可加后缀 `_bands`、`_spread` 或 `_spread_bands`。 |
 | `multi_owner_search` | 保留 `multi_owner_fill`，另用 31 个 AIV 从当次负载下界并行试算不同的接收上限。按实际峰值、迁移边数、试算序号依次从小到大选择。 |
 | `multi_owner_volume` | 保留相同的原始方案。其余试算在各自首次达标时停止，以实际峰值加折算传输行数比较，分数相同时优先少迁移。 |
 | `multi_owner_forward` | 无梯度调用尝试 `multi_owner_fill`，开启梯度时使用 `multi_owner_elastic`。 |
