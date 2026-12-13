@@ -68,7 +68,8 @@ def _transport_worker(
     return peer_owners[peer]
 
 
-def transport_queues(cfg: Any, spec: Any, task_ids: Any, *, local_stripes: bool = False) -> list[list[int]]:
+def transport_queues(cfg: Any, spec: Any, task_ids: Any, *, local_stripes: bool = False,
+                     reserved: tuple[int, ...] = ()) -> list[list[int]]:
     """Preserve RATR order on each QP0 owner and distribute independent copies.
 
     This is a MoE planning policy, not a SHMEM hardware requirement. Different
@@ -77,10 +78,13 @@ def transport_queues(cfg: Any, spec: Any, task_ids: Any, *, local_stripes: bool 
     """
     lanes = spec.num_cube_cores
     vectors = [[] for _ in range(2 * lanes)]
-    peer_owners = {peer: 2 * (((peer - spec.rank_id) % spec.ep_size) % lanes) + 1
+    pool = [w for w in range(1, 2 * lanes, 2) if w not in reserved]
+    if reserved and (not pool or pool[0] != 1 or spec.transport_engine != 'udma' or spec.dispatch_mode != 'push'):
+        raise ValueError("Return workers require UDMA Push and a separate termination queue")
+    peer_owners = {peer: pool[((peer - spec.rank_id) % spec.ep_size) % len(pool)]
                    for peer in range(spec.ep_size) if peer != spec.rank_id}
-    idle = [worker for worker in range(1, 2 * lanes, 2) if worker not in peer_owners.values()]
-    self_workers = idle or list(range(1, 2 * lanes, 2))
+    idle = [worker for worker in pool if worker not in peer_owners.values()]
+    self_workers = idle or pool
     read_lanes = max(1, lanes // spec.ep_size)
     for tid in task_ids:
         task = cfg.all_tasks[tid]
@@ -100,8 +104,8 @@ def transport_queues(cfg: Any, spec: Any, task_ids: Any, *, local_stripes: bool 
             local = slot % spec.local_experts if task.inputs[3].base_ptr_offset < spec.num_experts else spec.local_experts
             # When the idle set is too small (e.g. one lane at EP32),
             # interleave self transfers on the odd lanes in the same phase.
-            pool = idle if len(idle) >= stripes else range(1, 2 * lanes, 2)
-            worker = pool[(local * stripes + part) % len(pool)]
+            available = idle if len(idle) >= stripes else pool
+            worker = available[(local * stripes + part) % len(available)]
         set_transfer_engine(task, spec.transport_engine)
         # Preserve the previously effective runtime wait, without borrowing the engine bit.
         task.dependency_poll_interval_us = 1 if spec.transport_engine == 'udma' else 0

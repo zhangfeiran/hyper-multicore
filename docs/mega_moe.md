@@ -521,6 +521,12 @@ QP0，保留各自的就绪计数。默认的 `stream_workers` 分别交付两�
 本选项要求显式信用和常规的借入槽次序，与 `interleave_guest` 及空消息补信用互斥。
 不改变远端分片、K64 分组、TN 归约和梯度回传。
 
+在直接分配数学向量核的有界副本反向图中，`HYPER_MULTICORE_A5_MX_RESERVE_RETURN=1`
+把奇数 AIV 3、5、7、9 从 token 队列中移出，保留 AIV 1 处理结束事件。
+可配合 `HYPER_MULTICORE_A5_MX_GRAD_RETURN=pair_empty` 让第二组立即进入协议。
+若两条边写同一原属专家，仍由第一组按原 peer 次序归并。只设置预留开关时，
+设备上的分组判据保持原样。此开关默认关闭。
+
 可选的 `HYPER_MULTICORE_A5_MX_CHECKPOINT_OUTPUT=state_once` 会增加显存占用，改变重算工作量。
 它要求 FC2 前乘、逻辑顺序、有界设备规划和前向与重算一致的落位策略。每次可重入检查点
 调用使用新的 `hot_replica.checkpoint.wrap_checkpoint(function, parameter_version)`。

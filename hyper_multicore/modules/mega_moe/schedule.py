@@ -266,7 +266,7 @@ def describe_schedule_policy(name):
 def configure_expert_queues(
     cfg, graph, spec, *, forward, mx_gradient_helpers=False, mx_activation_first=False, bf16_replica_helpers=False,
     dx_join_tasks=(), local_compute=False, row_waves=False, wave_lookahead=False, direct_workers=False,
-    interleave_guest=False, local_stripes=False,
+    interleave_guest=False, local_stripes=False, reserve_return=False,
 ):
     """Compile a policy over fixed QP0 owners and serialize the existing queue ABI."""
     if spec.schedule_policy == 'auto':
@@ -297,7 +297,11 @@ def configure_expert_queues(
             sizes = task.inputs[3]
             pieces.setdefault((task.task_type, sizes.input_position, sizes.base_ptr_offset), []).append(tid)
         communication = [tid for parts in pieces.values() for tid in parts]
-    vectors = transport_queues(cfg, spec, communication, local_stripes=local_stripes)
+    # MxGradientWorker assigns team 1 to odd workers 3,5,7,9. Leaving
+    # those queues empty lets them enter the return protocol immediately.
+    # Worker 1 must remain eligible for the terminate task.
+    reserved = tuple(range(3, 3 + 2 * REPLICA_HELPERS, 2)) if reserve_return else ()
+    vectors = transport_queues(cfg, spec, communication, local_stripes=local_stripes, reserved=reserved)
     if interleave_guest:
         guest_order = _interleave_guest_bands(cfg, stages, cubes, math, vectors, spec.ep_size)
     if local_compute:
@@ -324,6 +328,8 @@ def configure_expert_queues(
                             'stages': dict(stages.ranges)}
     if direct_workers:
         result.schedule_info['mx_direct_workers'] = stages.cores - REPLICA_HELPERS
+    if reserved:
+        result.schedule_info['mx_return_workers'] = reserved
     if interleave_guest:
         result.schedule_info['mx_forward_wave_order'] = guest_order
     if wave_lookahead:

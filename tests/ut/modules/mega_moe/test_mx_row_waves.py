@@ -485,6 +485,35 @@ def test_local_copy_stripes_preserve_remote_order_and_dependencies(ep, phase, se
                 assert t.task_index == (spec.rank_id * 7 + min(j, 6)) * stripes + index
 
 
+@pytest.mark.parametrize("ep", [8, 16, 32, 48, 64])
+@pytest.mark.parametrize("local", ["off", "both"])
+def test_second_team_owns_no_token_or_math_task(ep, local):
+    spec = replace(_spec(True, ep - 1, 0), ep_size=ep, num_experts=ep * 7, apply_probs_before_fc2=True)
+    opts = dict(forward=False, home_experts=6, gradient_helpers=True, split_activation=True,
+                wave_lookahead=True, direct_workers=True, guest_bands=True, local_stripes=local)
+    control, dedicated = [build_mxfp8_runtime(spec, **opts, reserve_return=flag) for flag in (False, True)]
+    assert dedicated.gradient_ready_events == control.gradient_ready_events
+    assert dedicated.config.schedule_info["mx_return_workers"] == (3, 5, 7, 9)
+    assert "mx_return_workers" not in control.config.schedule_info
+    peers = {}
+    for q in explain_schedule(dedicated.config)["queues"]:
+        for i in q["tasks"]:
+            task = dedicated.config.all_tasks[i]
+            assert bytes(task) == bytes(control.config.all_tasks[i])
+            if q["kind"] != "aiv":
+                continue
+            assert q["worker"] not in (3, 5, 7, 9)
+            if task.task_type == TaskType.TASK_TERMINATE:
+                assert q["worker"] == 1
+            if task.task_type == TaskType.TASK_SHMEM_PUT_MEM_SIGNAL:
+                peer = task.task_index // (task.task_split_num // ep)
+                if peer != spec.rank_id:
+                    assert peers.setdefault(peer, q["worker"]) == q["worker"]
+    assert set(peers) == set(range(ep)) - {spec.rank_id}
+    with pytest.raises(ValueError, match="Reserved return workers"):
+        build_mxfp8_runtime(spec, forward=False, home_experts=6, gradient_helpers=True, reserve_return=True)
+
+
 def test_two_guest_bands_require_lane_order():
     spec = replace(_spec(True, 3, 1), apply_probs_before_fc2=True)
     with pytest.raises(ValueError, match='FIFO'):

@@ -176,7 +176,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
                        split_activation: bool = False, wave_lookahead: bool = False,
                        direct_workers: bool = False, ready_head: bool = False,
                        local_empty: bool = False, guest_bands: bool = False,
-                       split_dx: bool = False, interleave_guest: bool = False, local_stripes: str = 'off') -> MXFP8Runtime:
+                       split_dx: bool = False, interleave_guest: bool = False, local_stripes: str = 'off',
+                       reserve_return: bool = False) -> MXFP8Runtime:
     """Wire per-expert dependencies; preserve adopted math, transport and task boundaries."""
     activation_parameters = spec.activation_parameters
     validate_mxfp8_activation(activation_parameters)
@@ -246,6 +247,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
         raise ValueError("MX local stripes must be off, dispatch, combine or both")
     if local_stripes != 'off' and (not guest_bands or interleave_guest or local_empty):
         raise ValueError("Local stripes require ordinary Push guest bands with explicit credits")
+    if reserve_return and (forward or not gradient_helpers or not direct_workers):
+        raise ValueError("Reserved return workers require the direct MX replica backward")
     vectors = cubes - REPLICA_HELPERS if direct_workers else 2 * cubes
     glist, gtable, qtable = (6, 25, 26) if forward else (19, 31, 32)
     types = {MX_QUANT_TASK: OpType.QUANTIZE, MX_SWIGLU_TASK: OpType.SWIGLU_QUANT,
@@ -422,7 +425,7 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
                                   mx_activation_first=activation_first, dx_join_tasks=dx_join_tasks,
                                   local_compute=local_compute, row_waves=row_waves, wave_lookahead=wave_lookahead,
                                   direct_workers=direct_workers, interleave_guest=interleave_guest,
-                                  local_stripes=bool(stripes))
+                                  local_stripes=bool(stripes), reserve_return=reserve_return)
     if stripes:
         cfg.schedule_info['mx_local_stripes'] = stripes
     if local_empty:
