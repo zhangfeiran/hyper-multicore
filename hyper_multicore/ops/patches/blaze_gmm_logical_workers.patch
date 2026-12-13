@@ -28,14 +28,14 @@
      __aicore__ inline void UpdateNextProblem(const ProblemShape& problemShape)
 --- a/include/blaze/gemm/kernel/kernel_qgmm_mx.h
 +++ b/include/blaze/gemm/kernel/kernel_qgmm_mx.h
-@@ -134,6 +134,23 @@
+@@ -134,6 +134,30 @@
 
      __aicore__ inline void operator()(const Params& params) { Run(params); }
 
 +    // The caller resolves one group; preserve standard balancing and mathematics.
 +    template <class WorkerMapping>
 +    __aicore__ inline void RunSingleProblem(const Params& params, uint32_t lane, uint32_t cores,
-+                                            WorkerMapping mapping)
++                                            WorkerMapping mapping, bool splitLast = false)
 +    {
 +        Init(params);
 +        const auto& t = params.gmmParams;
@@ -46,6 +46,13 @@
 +                                ((t.n + t.baseN - 1) / t.baseN);
 +        scheduler.SetLogicalWorkers(mapping(lane, cores, blocks), cores);
 +        scheduler.UpdateNextProblem(SchedulerProblemShape{t.m, t.n, t.k, 0});
++        // UpdateTailTile sizes the final M/N subdivision from the physical
++        // grid. Subsets must keep the unsplit scheduler.
++        if (splitLast && cores == AscendC::GetBlockNum() && IsLastGroupAndNeedSplit(scheduler)) {
++            scheduler.UpdateTailTile();
++            ProcessSingleGroup<true>(scheduler, 0);
++            return;
++        }
 +        ProcessSingleGroup<false>(scheduler, 0);
 +    }
 +

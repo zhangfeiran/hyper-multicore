@@ -205,6 +205,43 @@ def test_rotated_projection_ownership_and_cached_plans(monkeypatch):
         select('bad')
 
 
+@pytest.mark.parametrize('tail', ['rows', 'tn', 'both'])
+def test_mx_tail_keeps_matrix_contract(monkeypatch, tail):
+    resources = Resources.__new__(Resources)
+    resources.spec = replace(_spec(True, 1, 0), num_experts=48)
+    resources.workspace = SimpleNamespace(event_experts=56)
+    resources._plans = OrderedDict()
+    resources._plan_cache_size = 4
+    resources._token_capacity = 4096
+    monkeypatch.setenv('HYPER_MULTICORE_A5_MX_ROW_WAVES', 'stream_workers')
+    monkeypatch.setenv('HYPER_MULTICORE_A5_MX_CUBE_ROTATION', 'both')
+
+    def plan(mode):
+        monkeypatch.setenv('HYPER_MULTICORE_A5_MX_GMM_TAIL', mode)
+        return resources.plan_for_capacity(65536, 'cpu', route_experts=56, guest_bands=True)
+
+    stock, changed = plan('off'), plan(tail)
+    assert stock is not changed and plan('off') is stock
+    for attr in ('forward', 'backward'):
+        before, after = (getattr(p, attr).host for p in (stock, changed))
+        assert before.quant_descriptors == after.quant_descriptors
+        assert before.gradient_ready_events == after.gradient_ready_events
+        assert len(before.gmm_descriptors) == len(after.gmm_descriptors)
+        altered = 0
+        for offset in range(0, len(before.gmm_descriptors), 128):
+            old = MxGmmDescriptor.from_buffer_copy(before.gmm_descriptors, offset)
+            new = MxGmmDescriptor.from_buffer_copy(after.gmm_descriptors, offset)
+            kind = 'tn' if old.layout == 2 else 'rows'
+            if tail in ('both', kind):
+                old.flags |= 1 << 4
+                altered += 1
+            assert bytes(old) == bytes(new)
+        assert after.config.schedule_info.get('mx_tail_records', 0) == altered
+        assert bool(altered) == (attr == 'backward' or tail != 'tn')
+    with pytest.raises(ValueError, match='GMM_TAIL'):
+        plan('bad')
+
+
 def test_wave_plan_lifetime(monkeypatch):
     """A later wave request must not modify an already retained plan."""
     resources = Resources.__new__(Resources)

@@ -22,8 +22,8 @@ from hyper_multicore.scheduler.graph import ComputeGraph, OperatorNode, OpType, 
 from hyper_multicore.scheduler.runtime import allocate_runtime_config
 from hyper_multicore.scheduler.scheduler import revise_task_queue
 from hyper_multicore.tasks.alltoall import AllToAllFillConfig, AllToAllType
-from hyper_multicore.tasks.gmm_mxfp8 import (MX_GMM_LAYOUTS, MX_GMM_TASK_TYPE, Mxfp8GmmFillConfig,
-                                            serialize_mx_gmm_descriptors)
+from hyper_multicore.tasks.gmm_mxfp8 import (MX_GMM_LAYOUTS, MX_GMM_SPLIT_TAIL, MX_GMM_TASK_TYPE,
+                                            Mxfp8GmmFillConfig, serialize_mx_gmm_descriptors)
 from hyper_multicore.tasks.quantization_mxfp8 import (MX_QUANT_TASK, MX_SWIGLU_TASK, MX_SWIGLU_GRAD_TASK,
     Mxfp8QuantFillConfig, serialize_mx_quant_descriptors)
 from hyper_multicore.tasks.activation import encode_activation_bound
@@ -178,7 +178,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
                        direct_workers: bool = False, ready_head: bool = False,
                        local_empty: bool = False, guest_bands: bool = False,
                        split_dx: bool = False, interleave_guest: bool = False, local_stripes: str = 'off',
-                       reserve_return: bool = False, rotate_cubes: bool = False) -> MXFP8Runtime:
+                       reserve_return: bool = False, rotate_cubes: bool = False,
+                       tail_split: str = 'off') -> MXFP8Runtime:
     """Wire per-expert dependencies; preserve adopted math, transport and task boundaries."""
     activation_parameters = spec.activation_parameters
     validate_mxfp8_activation(activation_parameters)
@@ -456,6 +457,17 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
                 shift = (2 * expert + int(record.n == h) + 4 * second) * record.cube_count // 8
                 record.cube_index = (record.cube_index - shift) % record.cube_count
         cfg.schedule_info['mx_rotate_cubes'] = True
+    if tail_split != 'off':
+        if spec.architecture != 3510 or tail_split not in ('rows', 'tn', 'both'):
+            raise ValueError('MX tail splitting requires A5 and rows, tn or both')
+        count = 0
+        for record in gmms:
+            kind = 'tn' if record.layout == MX_GMM_LAYOUTS['TN'] else 'rows'
+            if tail_split in (kind, 'both') and record.base_m == 256 and record.base_n == 256:
+                record.flags |= MX_GMM_SPLIT_TAIL
+                count += 1
+        if count:
+            cfg.schedule_info['mx_tail_records'] = count
     gradient_ready = _mx_gradient_ready_events(cfg, spec.local_experts, cubes) if gradient_helpers else ()
     native_operator = 'HyperMegaMoeMxfp8' if forward else 'HyperMegaMoeMxfp8Grad'
     extra = (2 + int(local_compute and not forward)) if probability_port else 0

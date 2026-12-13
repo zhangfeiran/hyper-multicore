@@ -42,7 +42,7 @@ __aicore__ inline void ExecuteMxGmmMatrix(const MxGmmDescriptor& r, GM_ADDR x, G
       return Mmad::TRANS_A ? MulticoreGmm::RotateLogicalCube(lane, expert, blocks, cores) : lane;
     }
   };
-  kernel.RunSingleProblem(params, r.cube_index, r.cube_count, Mapping{expert});
+  kernel.RunSingleProblem(params, r.cube_index, r.cube_count, Mapping{expert}, (r.flags & MX_GMM_SPLIT_TAIL) != 0);
 }
 
 template <class Output>

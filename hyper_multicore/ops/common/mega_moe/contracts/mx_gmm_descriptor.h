@@ -16,6 +16,7 @@ constexpr uint32_t MX_GMM_PREZEROED_OUTPUT = 2;
 constexpr uint32_t MX_GMM_WAVE_VERSION = 2;
 constexpr uint32_t MX_GMM_WAVE_FIRST = 1U << 2;
 constexpr uint32_t MX_GMM_WAVE_SECOND = 2U << 2;
+constexpr uint32_t MX_GMM_SPLIT_TAIL = 1U << 4;
 
 enum class MxLayout : uint32_t { NN = 0, NT = 1, TN = 2 };
 enum class MxOutput : uint32_t { BF16 = 0, FP32 = 1 };
@@ -66,11 +67,13 @@ MX_DESCRIPTOR_INLINE bool IsMxGmmTilingValid(const MxGmmDescriptor& r) {
 }
 
 MX_DESCRIPTOR_INLINE bool IsMxGmmDescriptorValid(const MxGmmDescriptor& r) {
+  const uint32_t flags = r.flags & ~MX_GMM_SPLIT_TAIL;
+  if (flags != r.flags && (r.base_m != 256 || r.base_n != 256)) return false;
   const bool wave = r.version == MX_GMM_WAVE_VERSION && r.layout != static_cast<uint32_t>(MxLayout::TN)
-    && (r.flags == (MX_GMM_DYNAMIC_GROUP | MX_GMM_WAVE_FIRST) ||
-        r.flags == (MX_GMM_DYNAMIC_GROUP | MX_GMM_WAVE_SECOND));
+    && (flags == (MX_GMM_DYNAMIC_GROUP | MX_GMM_WAVE_FIRST) ||
+        flags == (MX_GMM_DYNAMIC_GROUP | MX_GMM_WAVE_SECOND));
   const bool whole = r.version == MX_GMM_VERSION &&
-    !(r.flags & ~(MX_GMM_DYNAMIC_GROUP | MX_GMM_PREZEROED_OUTPUT));
+    !(flags & ~(MX_GMM_DYNAMIC_GROUP | MX_GMM_PREZEROED_OUTPUT));
   return r.magic == MX_GMM_MAGIC && (whole || wave) && r.size == sizeof(r)
     && r.layout <= static_cast<uint32_t>(MxLayout::TN) && r.cube_count > 0 && r.cube_index < r.cube_count
     && r.n > 0

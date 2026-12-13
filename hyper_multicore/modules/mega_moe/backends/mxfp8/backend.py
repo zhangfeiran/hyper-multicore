@@ -164,9 +164,12 @@ class Resources(_MegaMoeExecutionResources):
         rotation = os.getenv('HYPER_MULTICORE_A5_MX_CUBE_ROTATION', 'off')
         if rotation not in ('off', 'forward', 'both'):
             raise ValueError("HYPER_MULTICORE_A5_MX_CUBE_ROTATION must be off, forward or both")
+        tail = os.getenv('HYPER_MULTICORE_A5_MX_GMM_TAIL', 'off')
+        if tail not in ('off', 'rows', 'tn', 'both'):
+            raise ValueError("HYPER_MULTICORE_A5_MX_GMM_TAIL must be off, rows, tn or both")
         key = (coverage, capacity, route_experts, priority, row_only_input, packed_input,
                packet_row_offsets, packet_fold_empty, waves, ready_head, local_empty, guest_bands, stripes,
-               reserve_return, rotation)
+               reserve_return, rotation, tail)
         if key not in self._plans:
             spec = replace(self._route_spec(route_experts), local_num_tokens=coverage, receive_capacity=capacity)
             home_experts = self.spec.local_experts if route_experts is not None else None
@@ -176,14 +179,14 @@ class Resources(_MegaMoeExecutionResources):
                                           row_waves=streamed, split_input=streamed, wave_lookahead=streamed,
                                           direct_workers=direct, ready_head=ready_head, local_empty=local_empty,
                                           guest_bands=guest_bands, interleave_guest=waves == 'interleave_guest',
-                                          local_stripes=stripes, rotate_cubes=rotation != 'off')
+                                          local_stripes=stripes, rotate_cubes=rotation != 'off', tail_split=tail)
             backward = build_mxfp8_runtime(spec, forward=False, home_experts=home_experts,
                                           gradient_helpers=home_experts is not None,
                                           split_activation=streamed, wave_lookahead=streamed,
                                           direct_workers=direct, ready_head=ready_head, local_empty=local_empty,
                                           guest_bands=guest_bands, split_dx=waves == 'stream_bands_dx',
                                           local_stripes=stripes, reserve_return=reserve_return == '1',
-                                          rotate_cubes=rotation == 'both')
+                                          rotate_cubes=rotation == 'both', tail_split=tail)
             self._plans[key] = _MXFP8Plan(spec, _device_runtime(forward, device, spec),
                                         _device_runtime(backward, device, spec))
         self._plans.move_to_end(key)
