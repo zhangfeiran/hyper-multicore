@@ -117,3 +117,29 @@ def bind_guest_bands(cfg, op, values, *, split_output):
     cfg.task_index_num[1] += peers
     advance_tsv_vector_only(values, peers)
     op.task_num += peers
+
+
+def stripe_local_bands(cfg, op, values, rows, stripes):
+    """Partition each local transfer, including the appended guest band, in whole rows."""
+    local, rank = values.single_rank_expert_num, values.rank_id
+    base = values.pre_task_num - op.task_num
+    indices = [rank * local + i for i in range(local)] + [values.all_expert_num + rank]
+    added = 0
+    for index in indices:
+        task = cfg.all_tasks[base + index]
+        if op.name == 'dispatch':
+            cfg.all_event_num_triggers[task.trigger_event] += stripes - 1
+        # task_index identifies the virtual peer/slot grid, whereas inputs
+        # identify the original offset record (distinct for the second band).
+        task.task_split_num *= stripes
+        task.task_index *= stripes
+        task.task_split_value = rows
+        for part in range(1, stripes):
+            tid = values.pre_task_num + added
+            cfg.all_tasks[tid] = task
+            cfg.all_tasks[tid].task_index += part
+            cfg.vector_task_indices[values.pre_vector_task_num + added] = tid
+            added += 1
+    advance_tsv_vector_only(values, added)
+    cfg.task_index_num[1] += added
+    op.task_num += added

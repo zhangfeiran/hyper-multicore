@@ -437,6 +437,54 @@ def test_guest_dx_releases_only_produced_rows(ep):
         build_mxfp8_runtime(spec, split_dx=True, **dict(opts, guest_bands=False))
 
 
+@pytest.mark.parametrize("ep", [8, 16, 32, 48])
+@pytest.mark.parametrize("phase", ["F", "R", "B"])
+@pytest.mark.parametrize("selection", ["combine", "both", "dispatch"])
+def test_local_copy_stripes_preserve_remote_order_and_dependencies(ep, phase, selection):
+    spec = replace(_spec(True, ep - 2, 0), ep_size=ep, num_experts=ep * 7, apply_probs_before_fc2=True)
+    forward = phase != "B"
+    opts = dict(forward=forward, home_experts=6, row_only_input=phase == "F", packed_input=phase == "F",
+                row_waves=forward, split_input=forward, split_activation=not forward, gradient_helpers=not forward,
+                direct_workers=True, wave_lookahead=True, guest_bands=True)
+    base, variant = [build_mxfp8_runtime(spec, local_stripes=key, **opts) for key in ("off", selection)]
+    assert variant.gradient_ready_events == base.gradient_ready_events
+    cfg = variant.config
+    queues = explain_schedule(cfg)["queues"]
+    owners = {i: q["worker"] for q in queues for i in q["tasks"]}
+    assert sorted(owners) == list(range(cfg.task_num + 1))
+    def remote(runtime):
+        result = {}
+        for q in explain_schedule(runtime.config)["queues"]:
+            transfers = []
+            for i in q["tasks"]:
+                t = runtime.config.all_tasks[i]
+                if t.task_type != TaskType.TASK_SHMEM_PUT_MEM_SIGNAL:
+                    continue
+                if t.task_index // (t.task_split_num // ep) != spec.rank_id:
+                    transfers.append(bytes(t))
+            if transfers:
+                result[q["worker"]] = transfers
+        return result
+    assert remote(variant) == remote(base)
+    for name, port in (("dispatch", 4), ("combine", 15 if forward else 16)):
+        stripes = 8 if selection in ("both", name) else 1
+        tasks = [(i, t) for i, t in enumerate(cfg.all_tasks[:cfg.task_num])
+                 if t.task_type == TaskType.TASK_SHMEM_PUT_MEM_SIGNAL and t.inputs[3].input_position == port]
+        assert len(tasks) == (ep + stripes - 1) * 8
+        for j in range(8):
+            offset = spec.rank_id * 7 + j if j < 7 else 7 * ep + spec.rank_id
+            tiles = [(i, t) for i, t in tasks if t.inputs[3].base_ptr_offset == offset]
+            assert len(tiles) == stripes and len({owners[i] for i, _ in tiles}) == stripes
+            assert len({(t.trigger_event, t.dependent_event) for _, t in tiles}) == 1
+            event = tiles[0][1].trigger_event
+            assert cfg.all_event_num_triggers[event] == (ep + stripes - 1) * (1 if name == "dispatch" else 8)
+            for index, (_, t) in enumerate(tiles):
+                assert all(t.inputs[k].base_ptr_offset == offset for k in (0, 2, 3))
+                assert t.task_split_num == spec.num_experts * stripes
+                assert t.task_split_value == 4096 // stripes
+                assert t.task_index == (spec.rank_id * 7 + min(j, 6)) * stripes + index
+
+
 def test_two_guest_bands_require_lane_order():
     spec = replace(_spec(True, 3, 1), apply_probs_before_fc2=True)
     with pytest.raises(ValueError, match='FIFO'):

@@ -266,7 +266,7 @@ def describe_schedule_policy(name):
 def configure_expert_queues(
     cfg, graph, spec, *, forward, mx_gradient_helpers=False, mx_activation_first=False, bf16_replica_helpers=False,
     dx_join_tasks=(), local_compute=False, row_waves=False, wave_lookahead=False, direct_workers=False,
-    interleave_guest=False,
+    interleave_guest=False, local_stripes=False,
 ):
     """Compile a policy over fixed QP0 owners and serialize the existing queue ABI."""
     if spec.schedule_policy == 'auto':
@@ -288,7 +288,16 @@ def configure_expert_queues(
                      if cfg.all_tasks[tid].task_type in (*TRANSPORT_TASKS, TaskType.TASK_TERMINATE)]
     for expert, tid in enumerate(dx_join_tasks):
         math[2 * (expert % stages.cores)].append(tid)
-    vectors = transport_queues(cfg, spec, communication)
+    if local_stripes:
+        # Insert the extra local stripes beside their first piece. Retain
+        # the original relative order even on lanes that serve several peers.
+        pieces = {}
+        for tid in communication:
+            task = cfg.all_tasks[tid]
+            sizes = task.inputs[3]
+            pieces.setdefault((task.task_type, sizes.input_position, sizes.base_ptr_offset), []).append(tid)
+        communication = [tid for parts in pieces.values() for tid in parts]
+    vectors = transport_queues(cfg, spec, communication, local_stripes=local_stripes)
     if interleave_guest:
         guest_order = _interleave_guest_bands(cfg, stages, cubes, math, vectors, spec.ep_size)
     if local_compute:

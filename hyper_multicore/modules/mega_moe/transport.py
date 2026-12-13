@@ -68,7 +68,7 @@ def _transport_worker(
     return peer_owners[peer]
 
 
-def transport_queues(cfg: Any, spec: Any, task_ids: Any) -> list[list[int]]:
+def transport_queues(cfg: Any, spec: Any, task_ids: Any, *, local_stripes: bool = False) -> list[list[int]]:
     """Preserve RATR order on each QP0 owner and distribute independent copies.
 
     This is a MoE planning policy, not a SHMEM hardware requirement. Different
@@ -90,6 +90,18 @@ def transport_queues(cfg: Any, spec: Any, task_ids: Any) -> list[list[int]]:
         if task.task_type not in TRANSPORT_TASKS:
             raise ValueError("Transport queue contains a math task")
         worker = _transport_worker(task, spec, peer_owners, self_workers, read_lanes)
+        if local_stripes and task.task_split_num > spec.num_experts:
+            # Only the self records have a refined virtual grid. Let the
+            # appended guest band begin on the next stripe group too.
+            stripes = task.task_split_num // spec.num_experts
+            slot, part = divmod(task.task_index, stripes)
+            if slot // spec.local_experts != spec.rank_id:
+                raise ValueError("Only local Push copies may use a striped transfer grid")
+            local = slot % spec.local_experts if task.inputs[3].base_ptr_offset < spec.num_experts else spec.local_experts
+            # When the idle set is too small (e.g. one lane at EP32),
+            # interleave self transfers on the odd lanes in the same phase.
+            pool = idle if len(idle) >= stripes else range(1, 2 * lanes, 2)
+            worker = pool[(local * stripes + part) % len(pool)]
         set_transfer_engine(task, spec.transport_engine)
         # Preserve the previously effective runtime wait, without borrowing the engine bit.
         task.dependency_poll_interval_us = 1 if spec.transport_engine == 'udma' else 0

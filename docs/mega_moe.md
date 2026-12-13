@@ -514,6 +514,13 @@ QP0，保留各自的就绪计数。默认的 `stream_workers` 分别交付两�
 两次投影、激活和回传使用相同的分段次序，保留原来的物理槽位、QP0 归属和完成事件。
 反向继续使用 `stream_workers` 的整槽 dX。
 
+两段传输可设置 `HYPER_MULTICORE_A5_MX_LOCAL_STRIPES`。默认 `off`，`dispatch`、
+`combine` 和 `both` 只拆本卡对应方向的拷贝。在 4096 token 下，每个本卡记录按
+512 行分成 8 个任务，借入槽的两段按各自的偏移和完成事件分别计数。优先使用空闲的
+奇数 AIV，空闲数不足时与远端传输共用队列。每个远端 peer 仍只有一个 QP0 所有者。
+本选项要求显式信用和常规的借入槽次序，与 `interleave_guest` 及空消息补信用互斥。
+不改变远端分片、K64 分组、TN 归约和梯度回传。
+
 可选的 `HYPER_MULTICORE_A5_MX_CHECKPOINT_OUTPUT=state_once` 会增加显存占用，改变重算工作量。
 它要求 FC2 前乘、逻辑顺序、有界设备规划和前向与重算一致的落位策略。每次可重入检查点
 调用使用新的 `hot_replica.checkpoint.wrap_checkpoint(function, parameter_version)`。
