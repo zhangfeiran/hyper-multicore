@@ -2,6 +2,7 @@
  * Licensed under the Apache License, Version 2.0. */
 #pragma once
 #include "data_plane/rma.h"
+#include "data_plane/dual_qp_put.h"
 #include "runtime/runtime_config.hpp"
 #include "common/mega_moe/task_options.h"
 #include "common/mega_moe/probability_workspace.h"
@@ -30,6 +31,28 @@ __aicore__ inline void TransferProbability(const MulticoreRuntime::TaskDesc &tas
     if (pull) plane::get_complete<float>(scalar_dst, scalar_src, count / hidden, peer, engine);
     else plane::put_complete<float>(scalar_dst, scalar_src, count / hidden, peer, engine);
   }
+}
+
+// Keep token transport separate from the scalar plane. The caller publishes
+// the original credit after both planes have drained, including split rows.
+template <typename T>
+__aicore__ inline void TransferPayload(const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs,
+                                      GM_ADDR dst, GM_ADDR src, uint64_t first, int64_t count,
+                                      int64_t source, int64_t destination, int64_t hidden, int32_t peer,
+                                      plane::TransferEngine engine, bool pull = false) {
+  if (pull) {
+    plane::get_complete<T>(dst, src, count, peer, engine);
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+  } else if ((task.extra_value_1 & (1U << 7)) && peer != plane::my_pe()) {
+    if (engine != plane::TransferEngine::Udma || count <= 0) AscendC::Trap();
+    // Replica helpers reserve QP1 through QP4 during both projections.
+    const uint32_t other = (task.extra_value_1 & (1U << 9)) ? 5 : 1;
+    plane::put_striped_complete(dst, src, count * sizeof(T), peer, other);
+#endif
+  } else {
+    plane::put_complete<T>(dst, src, count, peer, engine);
+  }
+  TransferProbability(task, inputs, first, count, source, destination, hidden, peer, engine, pull);
 }
 
 /** Translate expert routing descriptors; transport mechanisms remain in SHMEM. */
@@ -74,11 +97,7 @@ __aicore__ inline void ExecuteTransfer(const MulticoreRuntime::TaskDesc &task, G
     const int64_t source = source_offset * unit, destination = destination_offset * unit;
     auto dst = inputs[task.outputs[0].input_position] + (destination + first) * sizeof(T);
     auto src = inputs[task.inputs[1].input_position] + (source + first) * sizeof(T);
-    if (pull) plane::get_complete<T>(dst, src, count, peer, engine);
-    else plane::put_complete<T>(dst, src, count, peer, engine);
-    // Finish every payload before the original data credit. The RMA provider
-    // supplies complete semantics even when token and scalar engines differ.
-    TransferProbability(task, inputs, first, count, source, destination, hidden, peer, engine, pull);
+    TransferPayload<T>(task, inputs, dst, src, first, count, source, destination, hidden, peer, engine, pull);
   }
   // Tile zero can add the credits of all empty fragments on the same peer and event.
   // Pull completion is published locally by the runtime after this function returns.

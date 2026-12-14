@@ -819,3 +819,63 @@ def test_output_wave_cache_and_backward_are_independent(monkeypatch):
     assert explain_schedule(trial.backward.host.config) == explain_schedule(base.backward.host.config)
     with pytest.raises(ValueError, match='OUTPUT_WAVES'):
         plan('split')
+
+
+@pytest.mark.parametrize("hot", [False, True])
+@pytest.mark.parametrize("phase", ["F", "R", "B"])
+def test_striped_put_keeps_original_payload_events_and_peer_owners(hot, phase):
+    spec = replace(_spec(hot, 1, 0), apply_probs_before_fc2=True)
+    opts = dict(forward=phase != "B", home_experts=6 if hot else None,
+                gradient_helpers=hot and phase == "B")
+    if hot:
+        opts.update(guest_bands=True, home_prefix=True, home_output=phase != "B", direct_workers=True,
+                    row_waves=phase != "B", split_input=phase != "B", split_activation=phase == "B",
+                    wave_lookahead=True, split_dx=phase == "B")
+    if phase == "F":
+        opts.update(row_only_input=True, packed_input=True, packet_row_offsets=True, packet_fold_empty=True)
+    ref = build_mxfp8_runtime(spec, **opts)
+    striped = build_mxfp8_runtime(spec, put="stripe", **opts)
+    assert striped.config.schedule_info["mx_second_qp"] == (5 if hot else 1)
+    assert bytes(striped.config.all_event_num_triggers) == bytes(ref.config.all_event_num_triggers)
+    for name in ("dispatch", "combine"):
+        for a, b in zip(_stages(ref)[name], _stages(striped)[name], strict=True):
+            assert b.extra_value_1 == a.extra_value_1 | (1 << 7) | ((1 << 9) if hot else 0)
+            b.extra_value_1 = a.extra_value_1
+            assert bytes(a) == bytes(b)
+    assert _transport(ref) == _transport(striped)
+
+
+def test_striped_put_rejects_incompatible_transports():
+    for spec in (replace(_spec(False, 0, 0), transport_engine="mte"),
+                 replace(_spec(False, 0, 0), dispatch_mode="pull")):
+        with pytest.raises(ValueError, match="UDMA Push"):
+            build_mxfp8_runtime(spec, forward=True, put="stripe")
+
+
+def test_striped_put_cache_checks_bound_qps(monkeypatch):
+    from hyper_multicore import shmem
+    resources = Resources.__new__(Resources)
+    resources.spec = replace(_spec(True, 1, 0), num_experts=48)
+    resources.workspace = SimpleNamespace(event_experts=56)
+    resources._plans = OrderedDict()
+    resources._plan_cache_size = 4
+    resources._token_capacity = 4096
+    config = dict(data_engine="mte_udma", udma_qp_num=5)
+    monkeypatch.setattr(shmem, "debug_state", lambda: {"config": config})
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", "8")
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_ROW_WAVES", "stream_workers")
+
+    def select(mode):
+        monkeypatch.setenv("HYPER_MULTICORE_A5_MX_PUT", mode)
+        return resources.plan_for_capacity(65536, "cpu", route_experts=56, guest_bands=True)
+
+    original = select("off")
+    with pytest.raises(ValueError, match="QP5"):
+        select("stripe")
+    config["udma_qp_num"] = 8
+    striped = select("stripe")
+    assert striped is not original
+    assert select("off") is original
+    assert select("stripe") is striped
+    for phase in ("forward", "backward"):
+        assert getattr(striped, phase).host.config.schedule_info["mx_second_qp"] == 5

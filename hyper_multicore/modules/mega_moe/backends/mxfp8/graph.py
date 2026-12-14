@@ -38,6 +38,8 @@ from ...schedule import REPLICA_HELPERS, TWO_EXPERT_PIPELINE, configure_expert_q
 
 _PACKED_DISPATCH_ROW_OFFSETS = 1 << 5
 _PACKED_DISPATCH_EMPTY_CREDITS = 1 << 6
+_STRIPED_PUT = 1 << 7
+_RESERVE_REPLICA_QPS = 1 << 9
 
 
 @dataclass
@@ -178,7 +180,7 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
                        direct_workers: bool = False, ready_head: bool = False,
                        local_empty: bool = False, guest_bands: bool = False, home_prefix: bool = False,
                        home_output: bool = False, split_dx: bool = False, interleave_guest: bool = False,
-                       local_stripes: str = 'off',
+                       local_stripes: str = 'off', put: str = 'off',
                        reserve_return: bool = False, rotate_cubes: bool = False,
                        tail_split: str = 'off', independent_dx: bool = False) -> MXFP8Runtime:
     """Wire per-expert dependencies; preserve adopted math, transport and task boundaries."""
@@ -206,6 +208,11 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
                         spec.transport_engine != "udma" or not spec.device_replica_planner or
                         home_experts is None or spec.dispatch_split < spec.local_num_tokens):
         raise ValueError("Local empty Dispatch requires one A5 UDMA Push task per device replica slot and peer")
+    if put not in ('off', 'stripe') or (put == 'stripe' and (
+            spec.architecture != 3510 or local_compute or spec.dispatch_mode != 'push'
+            or spec.transport_engine != 'udma')):
+        raise ValueError("MX striped PUT requires Ascend950 UDMA Push")
+    put_flags = _STRIPED_PUT | (_RESERVE_REPLICA_QPS if home_experts is not None else 0)
     packet_options = _PACKED_DISPATCH_ROW_OFFSETS if packet_row_offsets else 0
     if packet_fold_empty:
         packet_options |= _PACKED_DISPATCH_EMPTY_CREDITS
@@ -384,6 +391,9 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
                 task.outputs[1] = descriptor
                 task.num_outputs = 2
                 task.extra_value_1 |= int(payload)
+        if put == 'stripe' and op.name in ('dispatch', 'combine'):
+            for index in range(start, values.pre_task_num):
+                cfg.all_tasks[index].extra_value_1 |= put_flags
         if packet_options and op.name == 'dispatch':
             for index in range(start, values.pre_task_num):
                 cfg.all_tasks[index].extra_value_1 |= packet_options
@@ -451,6 +461,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
                                   local_compute=local_compute, row_waves=row_waves, wave_lookahead=wave_lookahead,
                                   direct_workers=direct_workers, interleave_guest=interleave_guest,
                                   local_stripes=bool(stripes), reserve_return=reserve_return)
+    if put == 'stripe':
+        cfg.schedule_info.update(mx_put=put, mx_second_qp=5 if home_experts is not None else 1)
     if stripes:
         cfg.schedule_info['mx_local_stripes'] = stripes
     if local_empty:

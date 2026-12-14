@@ -59,8 +59,7 @@ __aicore__ inline void DispatchHomePrefix(const MulticoreRuntime::TaskDesc &task
     if (count) {
       auto target = inputs[task.outputs[0].input_position] + (dst * unit + first) * sizeof(T);
       auto source = inputs[task.inputs[1].input_position] + (src * unit + first) * sizeof(T);
-      plane::put_complete<T>(target, source, count, peer, engine);
-      TransferProbability(task, inputs, first, count, src * unit, dst * unit, width, peer, engine, false);
+      TransferPayload<T>(task, inputs, target, source, first, count, src * unit, dst * unit, width, peer, engine);
     }
     if (credit) {
       plane::signal(reinterpret_cast<__gm__ int32_t *>(events) + (h ? tail : task.trigger_event),

@@ -132,11 +132,13 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
       const int64_t head = cut <= src ? 0 : (cut - src < count ? cut - src : count);
       auto target = input_list[12] + dst * sizeof(bfloat16_t);
       auto source = input_list[11] + src * sizeof(bfloat16_t);
-      if (head) plane::put_complete<bfloat16_t>(target, source, head, peer, engine);
+      if (head) MulticoreMoE::TransferPayload<bfloat16_t>(task, input_list, target, source, 0, head,
+                                                        src, dst, width, peer, engine);
       if (head < count) {
         WaitForDependency(tail, 5);
         const int64_t bytes = head * sizeof(bfloat16_t);
-        plane::put_complete<bfloat16_t>(target + bytes, source + bytes, count - head, peer, engine);
+        MulticoreMoE::TransferPayload<bfloat16_t>(task, input_list, target + bytes, source + bytes, head,
+                                                  count - head, src, dst, width, peer, engine);
       }
     }
     plane::signal(reinterpret_cast<__gm__ int32_t *>(input_list[EVENT_IDX]) + task.trigger_event,

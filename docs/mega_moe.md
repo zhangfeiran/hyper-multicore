@@ -620,7 +620,15 @@ tuning_options = MegaMoeTuningOptions(
 ```
 
 - `multi_owner_prefix_spread_bands` 按 K64 分组安排来源，常驻专家的首段到齐后可开始计算。
-  `OUTPUT_WAVES=home` 让完成的 Down 首段沿原有对端队列回送。每个 peer 的 token 仍由一个 QP0 发起。
+  `OUTPUT_WAVES=home` 让完成的 Down 首段沿原有对端队列回送。每个 peer 的 token 由同一个发送核处理，默认使用 QP0。
+- 同一超节点的 EP48 可选择 `HYPER_MULTICORE_A5_MX_REPLICA_SHARE=multi_owner_local_recenter`。
+  该策略会调整 K64 份额，在满足接收上限和可达性约束的前提下优先安排同机来源。
+  保留以上分段依赖。跨尺寸时请重新评估同机来源占比和整步时间。
+- `HYPER_MULTICORE_A5_MX_PUT=stripe` 在 Ascend950 的 UDMA Push 路径将每条远端 token 消息按约 3 比 1 分流。
+  主段向上对齐到 512 字节并截到消息末尾。发送核等两路和概率平面完成后沿用原信用。
+  HotReplica 用 QP0、5，给预取和回传留出 QP1–4，因此在初始化前将
+  `HYPER_MULTICORE_SHMEM_UDMA_QP_NUM` 设为 `8`。普通路径使用 QP0、1。
+  默认 `off`。回退时所有 rank 关闭分流，重启进程后可恢复原来的 QP 数。
 - `SOURCE_ROWS=words` 在无保存前向把数据和尺度组成的 FP8 行包按 16 位搬运。
   `TOKEN_IO=both` 使用有序 Top8 归并和对应的反向展开。重算与反向仍按原始精度生成列量化数据。
 - `batch_both` 在前向和反向分别按投影批量提交权重。`grouped_empty` 将同一目标的梯度

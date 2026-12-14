@@ -316,6 +316,8 @@ def _compose_hyper_multicore_ops(
     shutil.copy2(_SHMEM_CCSRC / "cann" / "signal.h", shmem_root / "cann" / "signal.h")
     (shmem_root / "data_plane").mkdir()
     shutil.copy2(_SHMEM_CCSRC / "data_plane" / "rma.h", shmem_root / "data_plane" / "rma.h")
+    for header in ("dual_qp_split.h", "dual_qp_put.h"):
+        shutil.copy2(_SHMEM_CCSRC / "data_plane" / header, shmem_root / "data_plane" / header)
     shutil.copy2(_SHMEM_CCSRC / "data_plane" / "sync.h", shmem_root / "data_plane" / "sync.h")
     shutil.copytree(
         transformer_mhc_copy / "common" / "include",
@@ -417,6 +419,8 @@ def _require_assembled_files(source_root: Path) -> None:
         source_root / "hyper_mega_moe_mxfp8" / "op_host" / "hyper_mega_moe_mxfp8_def.cpp",
         source_root / "hyper_mega_moe_mxfp8_grad" / "op_host" / "hyper_mega_moe_mxfp8_grad_def.cpp",
         source_root / "shmem" / "data_plane" / "rma.h",
+        source_root / "shmem" / "data_plane" / "dual_qp_split.h",
+        source_root / "shmem" / "data_plane" / "dual_qp_put.h",
         source_root / "shmem" / "data_plane" / "sync.h",
         source_root / "hyper_mega_mhc" / "op_host" / "hyper_mega_mhc_def.cpp",
         source_root / "hyper_mega_mhc" / "op_kernel" / "hyper_mega_mhc.cpp",

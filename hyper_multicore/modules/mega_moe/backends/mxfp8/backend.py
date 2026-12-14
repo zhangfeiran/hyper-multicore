@@ -8,6 +8,7 @@ from functools import cached_property
 
 import torch
 
+from hyper_multicore import shmem
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from hyper_multicore.scheduler.config import EVENT_INVALID_ID, TaskType
 from hyper_multicore.tasks.gmm_mxfp8 import MX_GMM_TASK_TYPE
@@ -189,10 +190,20 @@ class Resources(_MegaMoeExecutionResources):
         if output not in ('off', 'home'):
             raise ValueError("HYPER_MULTICORE_A5_MX_OUTPUT_WAVES must be off or home")
         home_output = guest_bands and output == 'home'
+        put = os.getenv('HYPER_MULTICORE_A5_MX_PUT', 'off')
+        if put not in ('off', 'stripe'):
+            raise ValueError("HYPER_MULTICORE_A5_MX_PUT must be off or stripe")
         key = (coverage, capacity, route_experts, priority, row_only_input, packed_input,
                packet_row_offsets, packet_fold_empty, waves, ready_head, local_empty, guest_bands, home_prefix, stripes,
-               reserve_return, rotation, tail, independent_dx, home_output)
+               reserve_return, rotation, tail, independent_dx, home_output, put)
         if key not in self._plans:
+            if put == 'stripe':
+                # Query the initialized transport on a cache miss. Environment
+                # changes after SHMEM initialization cannot add queues.
+                config = shmem.debug_state()['config']
+                second = 5 if route_experts is not None else 1
+                if config['data_engine'] != 'mte_udma' or config['udma_qp_num'] <= second:
+                    raise ValueError(f"MX striped PUT requires mte_udma with QP{second} available")
             spec = replace(self._route_spec(route_experts), local_num_tokens=coverage, receive_capacity=capacity)
             home_experts = self.spec.local_experts if route_experts is not None else None
             forward = build_mxfp8_runtime(spec, forward=True, home_experts=home_experts,
@@ -200,14 +211,14 @@ class Resources(_MegaMoeExecutionResources):
                                           packet_row_offsets=packet_row_offsets, packet_fold_empty=packet_fold_empty,
                                           row_waves=streamed, split_input=streamed, wave_lookahead=streamed,
                                           direct_workers=direct, ready_head=ready_head, local_empty=local_empty,
-                                          guest_bands=guest_bands, home_prefix=home_prefix,
+                                          guest_bands=guest_bands, home_prefix=home_prefix, put=put,
                                           interleave_guest=waves == 'interleave_guest', home_output=home_output,
                                           local_stripes=stripes, rotate_cubes=rotation != 'off', tail_split=tail)
             backward = build_mxfp8_runtime(spec, forward=False, home_experts=home_experts,
                                           gradient_helpers=home_experts is not None,
                                           split_activation=streamed, wave_lookahead=streamed,
                                           direct_workers=direct, ready_head=ready_head, local_empty=local_empty,
-                                          guest_bands=guest_bands, home_prefix=home_prefix,
+                                          guest_bands=guest_bands, home_prefix=home_prefix, put=put,
                                           split_dx=waves == 'stream_bands_dx',
                                           local_stripes=stripes, reserve_return=reserve_return == '1',
                                           rotate_cubes=rotation == 'both', tail_split=tail,
