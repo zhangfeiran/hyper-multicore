@@ -6,8 +6,13 @@
 
 namespace MulticoreMoE {
 constexpr uint32_t kHomePrefix = 1U << 30;
+// FIFO Push may issue the two halves as distinct tasks on the same owner.
+// These bits are outside the event range, so older workers reject them.
+constexpr uint32_t kHeadOnly = 1U << 28;
+constexpr uint32_t kTailOnly = 1U << 27;
+constexpr uint32_t kHalfMask = kHeadOnly | kTailOnly;
 
-// Keep both puts on the original task and QP. Only the source crossing the
+// Keep both puts on the same sender and QP. Only the source crossing the
 // wave boundary needs two puts. A credit always follows the scalar plane too.
 template <typename T>
 __aicore__ inline void DispatchHomePrefix(const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs, GM_ADDR events,
@@ -16,11 +21,12 @@ __aicore__ inline void DispatchHomePrefix(const MulticoreRuntime::TaskDesc &task
   const int64_t p = launch->ep, e = launch->experts;
   const int64_t local = e / p, pitch = (local + 7) / 8 * 8, stride = (e + p + 31) / 32 * 32;
   const uint64_t offset = task.inputs[3].base_ptr_offset;
-  const uint32_t tail = task.extra_value_0 ^ kHomePrefix;
+  const uint32_t piece = task.extra_value_0 & kHalfMask;
+  const uint32_t tail = (task.extra_value_0 ^ kHomePrefix) & ~kHalfMask;
   const auto engine = static_cast<plane::TransferEngine>(
       static_cast<uint32_t>(MulticoreRuntime::GetShmemTransferEngine(task)) >> 4);
   if (task.task_type != MulticoreRuntime::TaskType::TASK_SHMEM_PUT_MEM_SIGNAL ||
-      task.num_inputs != 4 || !task.num_outputs || task.inputs[3].input_position != 4 ||
+      piece == kHalfMask || task.num_inputs != 4 || !task.num_outputs || task.inputs[3].input_position != 4 ||
       task.task_split_num != e || offset != task.task_index || offset >= static_cast<uint64_t>(e) ||
       offset % local == local - 1 || task.inputs[0].base_ptr_offset != offset ||
       task.inputs[2].base_ptr_offset != offset || width <= 0 || engine != plane::TransferEngine::Udma ||
@@ -49,7 +55,7 @@ __aicore__ inline void DispatchHomePrefix(const MulticoreRuntime::TaskDesc &task
     AscendC::Trap();
     return;
   }
-  for (int32_t h = 0; h < 2; ++h) {
+  for (int32_t h = piece == kTailOnly; h < (piece == kHeadOnly ? 1 : 2); ++h) {
     const uint32_t credit = h ? credits >> 16 : credits & 0xffffU;
     const int64_t first = h ? split : 0, count = h ? total - split : split;
     if (credit > p || (count && !credit) || (credit && !count && peer != launch->rank)) {

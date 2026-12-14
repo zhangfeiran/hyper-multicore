@@ -193,9 +193,12 @@ class Resources(_MegaMoeExecutionResources):
         put = os.getenv('HYPER_MULTICORE_A5_MX_PUT', 'off')
         if put not in ('off', 'stripe'):
             raise ValueError("HYPER_MULTICORE_A5_MX_PUT must be off or stripe")
+        heads = os.getenv('HYPER_MULTICORE_A5_MX_FORWARD_HEADS', '0')
+        if heads not in ('0', '1', '2'):
+            raise ValueError("MX forward heads must be 0, 1 or 2")
         key = (coverage, capacity, route_experts, priority, row_only_input, packed_input,
                packet_row_offsets, packet_fold_empty, waves, ready_head, local_empty, guest_bands, home_prefix, stripes,
-               reserve_return, rotation, tail, independent_dx, home_output, put)
+               reserve_return, rotation, tail, independent_dx, home_output, put, heads)
         if key not in self._plans:
             if put == 'stripe':
                 # Query the initialized transport on a cache miss. Environment
@@ -213,6 +216,7 @@ class Resources(_MegaMoeExecutionResources):
                                           direct_workers=direct, ready_head=ready_head, local_empty=local_empty,
                                           guest_bands=guest_bands, home_prefix=home_prefix, put=put,
                                           interleave_guest=waves == 'interleave_guest', home_output=home_output,
+                                          early_heads=int(heads),
                                           local_stripes=stripes, rotate_cubes=rotation != 'off', tail_split=tail)
             backward = build_mxfp8_runtime(spec, forward=False, home_experts=home_experts,
                                           gradient_helpers=home_experts is not None,

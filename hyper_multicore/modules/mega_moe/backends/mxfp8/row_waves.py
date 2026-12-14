@@ -145,6 +145,38 @@ def bind_guest_bands(cfg, op, values, *, split_output, home_prefix=False, home_o
     op.task_num += peers
 
 
+def add_dispatch_tails(cfg, op, values, width):
+    """Split early home slots on remote peers only, keeping both halves on the same FIFO."""
+    peers, local = values.ep, values.single_rank_expert_num
+    start = values.pre_task_num - op.task_num
+    for slot in range(width):
+        for lane in range(peers - 1):
+            peer = (values.rank_id + lane + 1) % peers
+            extra = slot * (peers - 1) + lane
+            head = cfg.all_tasks[start + peer * local + slot]
+            tail = values.pre_task_num + extra
+            # The original event and high half of the credit word belong to
+            # different pieces. Neither task may recreate the other's credit.
+            cfg.all_tasks[tail] = head
+            head.extra_value_0 |= 1 << 28
+            cfg.all_tasks[tail].extra_value_0 |= 1 << 27
+            cfg.vector_task_indices[values.pre_vector_task_num + extra] = tail
+    count = width * (peers - 1)
+    cfg.task_index_num[1] += count
+    advance_tsv_vector_only(values, count)
+    op.task_num += count
+
+
+def order_dispatch_tails(cfg, spec, width):
+    """RATR already placed the early heads first. Insert their tails before later slots."""
+    peers = spec.ep_size
+    pos = width * peers
+    tail = spec.num_experts + peers
+    end = tail + width * (peers - 1)
+    ids = cfg.vector_task_indices
+    ids[pos:end] = ids[tail:end] + ids[pos:tail]
+
+
 def stripe_local_bands(cfg, op, values, rows, stripes):
     """Partition each local transfer, including the appended guest band, in whole rows."""
     local, rank = values.single_rank_expert_num, values.rank_id

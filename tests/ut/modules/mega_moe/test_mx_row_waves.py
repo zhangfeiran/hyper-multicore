@@ -879,3 +879,59 @@ def test_striped_put_cache_checks_bound_qps(monkeypatch):
     assert select("stripe") is striped
     for phase in ("forward", "backward"):
         assert getattr(striped, phase).host.config.schedule_info["mx_second_qp"] == 5
+
+
+@pytest.mark.parametrize('ep,rank', [(2, 0), (8, 7), (16, 8), (48, 11), (64, 63)])
+@pytest.mark.parametrize('early', [1, 2])
+def test_early_dispatch_heads_keep_peer_owner_and_original_credits(ep, rank, early):
+    local = 7
+    spec = replace(_spec(True, rank, 0), ep_size=ep, num_experts=ep * local, apply_probs_before_fc2=True)
+    opts = dict(forward=True, home_experts=6, guest_bands=True, home_prefix=True, home_output=True,
+                row_waves=True, split_input=True, wave_lookahead=True, direct_workers=True, put='stripe')
+    baseline = build_mxfp8_runtime(spec, **opts)
+    after = build_mxfp8_runtime(spec, early_heads=early, **opts)
+    cfg = after.config
+    assert cfg.schedule_info['mx_early_heads'] == early
+    assert cfg.all_event_num_triggers[:] == baseline.config.all_event_num_triggers[:]
+    assert baseline.gradient_ready_events == after.gradient_ready_events
+    assert baseline.gmm_descriptors == after.gmm_descriptors
+    assert baseline.quant_descriptors == after.quant_descriptors
+    head, tail = 1 << 28, 1 << 27
+    extra = early * (ep - 1)
+    count = ep * (local + 1)
+    assert cfg.task_num == baseline.config.task_num + extra
+    # Restore the old task ids by dropping only suffix tasks. The order of
+    # every other task on every compute and transfer worker must be unchanged.
+    before = explain_schedule(baseline.config)['queues']
+    copies = Counter()
+    for q, original in zip(explain_schedule(cfg)['queues'], before, strict=True):
+        previous, opened, has_tail = [], {}, False
+        for tid in q['tasks']:
+            if tid >= count + extra:
+                previous.append(tid - extra)
+                continue
+            t = cfg.all_tasks[tid]
+            peer, slot = divmod(t.task_index, local)
+            if tid < count:
+                previous.append(tid)
+                if peer == spec.rank_id or slot >= early:
+                    assert not t.extra_value_0 & (head | tail)
+                    continue
+                assert t.extra_value_0 & (head | tail) == head
+                assert not has_tail
+                opened[t.task_index] = t
+            else:
+                assert t.extra_value_0 & (head | tail) == tail
+                has_tail = True
+                first = opened.pop(t.task_index)
+                assert first.extra_value_0 ^ t.extra_value_0 == head | tail
+                assert first.trigger_event == t.trigger_event and first.dependent_event == t.dependent_event
+                assert first.extra_value_1 == t.extra_value_1
+                copies[peer, slot] += 1
+        assert not opened and previous == original['tasks']
+    assert copies == Counter((p, j) for p in range(ep) if p != rank for j in range(early))
+    with pytest.raises(ValueError, match='Early heads'):
+        build_mxfp8_runtime(spec, **dict(opts, home_prefix=False, early_heads=early))
+
+    with pytest.raises(ValueError, match='Early heads'):
+        build_mxfp8_runtime(spec, **dict(opts, early_heads=3))

@@ -629,6 +629,9 @@ tuning_options = MegaMoeTuningOptions(
   HotReplica 用 QP0、5，给预取和回传留出 QP1–4，因此在初始化前将
   `HYPER_MULTICORE_SHMEM_UDMA_QP_NUM` 设为 `8`。普通路径使用 QP0、1。
   默认 `off`。回退时所有 rank 关闭分流，重启进程后可恢复原来的 QP 数。
+- `HYPER_MULTICORE_A5_MX_FORWARD_HEADS=2` 让每条发送队列先交付前两个常驻槽的首段，再发送这两个槽的后段。
+  仅适用于有界 HotReplica 的 FIFO Push 前向与重算，需启用常驻槽分段和借槽分段。
+  首段和后段仍由同一核按原信用发送。反向、本卡传输和切分位置不变。可设为 `1` 只提前首槽，设为 `0` 恢复默认顺序。
 - `SOURCE_ROWS=words` 在无保存前向把数据和尺度组成的 FP8 行包按 16 位搬运。
   `TOKEN_IO=both` 使用有序 Top8 归并和对应的反向展开。重算与反向仍按原始精度生成列量化数据。
 - `batch_both` 在前向和反向分别按投影批量提交权重。`grouped_empty` 将同一目标的梯度

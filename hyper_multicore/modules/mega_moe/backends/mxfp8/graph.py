@@ -29,7 +29,8 @@ from hyper_multicore.tasks.quantization_mxfp8 import (MX_QUANT_TASK, MX_SWIGLU_T
 from hyper_multicore.tasks.activation import encode_activation_bound
 from hyper_multicore.tasks.swiglu_mxfp8 import Mxfp8SwiGLUFillConfig
 from hyper_multicore.tasks.utils import add_dynamic_data, add_terminate, advance_tsv_vector_only
-from .row_waves import bind_guest_bands, expand_row_waves, stripe_local_bands
+from .row_waves import (add_dispatch_tails, bind_guest_bands, expand_row_waves, order_dispatch_tails,
+                        stripe_local_bands)
 from ...spec import MegaMoeSpec
 from ...probability import ProbabilityLayout, probability_stride
 from ...task_options import MegaMoeTransportPayload
@@ -182,7 +183,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
                        home_output: bool = False, split_dx: bool = False, interleave_guest: bool = False,
                        local_stripes: str = 'off', put: str = 'off',
                        reserve_return: bool = False, rotate_cubes: bool = False,
-                       tail_split: str = 'off', independent_dx: bool = False) -> MXFP8Runtime:
+                       tail_split: str = 'off', independent_dx: bool = False,
+                       early_heads: int = 0) -> MXFP8Runtime:
     """Wire per-expert dependencies; preserve adopted math, transport and task boundaries."""
     activation_parameters = spec.activation_parameters
     validate_mxfp8_activation(activation_parameters)
@@ -335,6 +337,10 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
     tasks = 1 + sum(op.task_num * (2 if op.name in waves else 1) for op in graph.topological_sort())
     if guest_bands:
         tasks += 2 * spec.ep_size
+    if early_heads not in (0, 1, 2) or early_heads and (
+            not forward or not home_prefix or early_heads >= spec.local_experts or spec.ep_size < 2):
+        raise ValueError("Early heads require FIFO forward home prefixes and enough home slots")
+    tasks += early_heads * (spec.ep_size - 1)
     stripes = {}
     if local_stripes != 'off':
         # The two guest transfers are separate messages. A source sends at
@@ -407,6 +413,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
         if guest_bands:
             bind_guest_bands(cfg, op, values, split_output=forward or split_dx,
                              home_prefix=home_prefix, home_output=home_output)
+        if early_heads and op.name == 'dispatch':
+            add_dispatch_tails(cfg, op, values, early_heads)
         if op.name in stripes:
             stripe_local_bands(cfg, op, values, rows, stripes[op.name])
         if prioritize_routed and op.name in ('dw1', 'dw2'):
@@ -451,6 +459,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
         # guest pieces have already been ordered by bind_guest_bands.
         base_combine = spec.num_experts if guest_bands else combine.task_num
         revise_task_queue(cfg, values, dispatch_vectors, combine_vector_start - dispatch_vectors, base_combine)
+        if early_heads:
+            order_dispatch_tails(cfg, spec, early_heads)
     add_dynamic_data(cfg, values, glist)
     cfg.task_num = sum(op.task_num for op in graph.topological_sort())
     cfg.atomic_add_values[0] = 1
@@ -469,6 +479,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
         cfg.schedule_info['mx_local_empty_dispatch'] = True
     if guest_bands:
         cfg.schedule_info['mx_guest_bands'] = True
+    if early_heads:
+        cfg.schedule_info['mx_early_heads'] = early_heads
     if home_prefix:
         cfg.schedule_info['mx_home_prefix'] = True
     if home_output:
