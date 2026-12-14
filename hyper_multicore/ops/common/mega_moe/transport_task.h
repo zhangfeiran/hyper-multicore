@@ -10,6 +10,17 @@
 namespace MulticoreMoE {
 namespace plane = hyper_multicore::shmem::data_plane;
 
+struct CompletePut {
+  static constexpr bool kDeferred = false;
+
+  template <typename T>
+  __aicore__ static inline void Issue(GM_ADDR dst, GM_ADDR src, int64_t count, int32_t peer,
+                                     plane::TransferEngine engine) {
+    plane::put_complete<T>(dst, src, count, peer, engine);
+  }
+};
+
+template <class Put = CompletePut>
 __aicore__ inline void TransferProbability(const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs,
                                           uint64_t first, int64_t count, int64_t source, int64_t destination,
                                           int64_t hidden, int32_t peer, plane::TransferEngine engine, bool pull) {
@@ -29,13 +40,13 @@ __aicore__ inline void TransferProbability(const MulticoreRuntime::TaskDesc &tas
                                                                   : ProbabilityLayout::SOURCE) +
                       (source + first) / hidden * sizeof(float);
     if (pull) plane::get_complete<float>(scalar_dst, scalar_src, count / hidden, peer, engine);
-    else plane::put_complete<float>(scalar_dst, scalar_src, count / hidden, peer, engine);
+    else Put::template Issue<float>(scalar_dst, scalar_src, count / hidden, peer, engine);
   }
 }
 
 // Keep token transport separate from the scalar plane. The caller publishes
 // the original credit after both planes have drained, including split rows.
-template <typename T>
+template <typename T, class Put = CompletePut>
 __aicore__ inline void TransferPayload(const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs,
                                       GM_ADDR dst, GM_ADDR src, uint64_t first, int64_t count,
                                       int64_t source, int64_t destination, int64_t hidden, int32_t peer,
@@ -47,16 +58,16 @@ __aicore__ inline void TransferPayload(const MulticoreRuntime::TaskDesc &task, G
     if (engine != plane::TransferEngine::Udma || count <= 0) AscendC::Trap();
     // Replica helpers reserve QP1 through QP4 during both projections.
     const uint32_t other = (task.extra_value_1 & (1U << 9)) ? 5 : 1;
-    plane::put_striped_complete(dst, src, count * sizeof(T), peer, other);
+    plane::put_striped<Put::kDeferred>(dst, src, count * sizeof(T), peer, other);
 #endif
   } else {
-    plane::put_complete<T>(dst, src, count, peer, engine);
+    Put::template Issue<T>(dst, src, count, peer, engine);
   }
-  TransferProbability(task, inputs, first, count, source, destination, hidden, peer, engine, pull);
+  TransferProbability<Put>(task, inputs, first, count, source, destination, hidden, peer, engine, pull);
 }
 
 /** Translate expert routing descriptors; transport mechanisms remain in SHMEM. */
-template <typename T, bool OffsetsInRows = false>
+template <typename T, bool OffsetsInRows = false, class Put = CompletePut>
 __aicore__ inline void ExecuteTransfer(const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs,
                                       GM_ADDR metadata, GM_ADDR events, int64_t row_width = 0,
                                       bool fold_empty_push = false, GM_ADDR incoming_sizes = nullptr) {
@@ -80,6 +91,9 @@ __aicore__ inline void ExecuteTransfer(const MulticoreRuntime::TaskDesc &task, G
   if (extent == 0) AscendC::Trap();
   const uint64_t tile = task.task_index % fragments;
   const uint64_t valid_tiles = total / extent + (total % extent != 0);
+  if constexpr (Put::kDeferred) {
+    if (pull || fragments != 1 || valid_tiles > 1 || fold_empty_push || incoming_sizes) AscendC::Trap();
+  }
   if (tile < valid_tiles) {
     const uint64_t first = tile * extent;
     const int64_t count = total - first < extent ? total - first : extent;
@@ -97,8 +111,11 @@ __aicore__ inline void ExecuteTransfer(const MulticoreRuntime::TaskDesc &task, G
     const int64_t source = source_offset * unit, destination = destination_offset * unit;
     auto dst = inputs[task.outputs[0].input_position] + (destination + first) * sizeof(T);
     auto src = inputs[task.inputs[1].input_position] + (source + first) * sizeof(T);
-    TransferPayload<T>(task, inputs, dst, src, first, count, source, destination, hidden, peer, engine, pull);
+    TransferPayload<T, Put>(task, inputs, dst, src, first, count, source, destination, hidden, peer, engine, pull);
   }
+  // The sole owner of a deferred queue publishes the sum of its credits
+  // after both token and scalar payloads on that peer have completed.
+  if constexpr (Put::kDeferred) return;
   // Tile zero can add the credits of all empty fragments on the same peer and event.
   // Pull completion is published locally by the runtime after this function returns.
   if (!pull) {

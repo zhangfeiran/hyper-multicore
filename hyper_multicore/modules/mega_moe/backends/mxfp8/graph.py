@@ -29,8 +29,8 @@ from hyper_multicore.tasks.quantization_mxfp8 import (MX_QUANT_TASK, MX_SWIGLU_T
 from hyper_multicore.tasks.activation import encode_activation_bound
 from hyper_multicore.tasks.swiglu_mxfp8 import Mxfp8SwiGLUFillConfig
 from hyper_multicore.tasks.utils import add_dynamic_data, add_terminate, advance_tsv_vector_only
-from .row_waves import (add_dispatch_tails, bind_guest_bands, expand_row_waves, order_dispatch_tails,
-                        stripe_local_bands)
+from .row_waves import (add_dispatch_tails, bind_guest_bands, expand_row_waves, group_combine_credits,
+                        order_dispatch_tails, stripe_local_bands)
 from ...spec import MegaMoeSpec
 from ...probability import ProbabilityLayout, probability_stride
 from ...task_options import MegaMoeTransportPayload
@@ -181,7 +181,7 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
                        direct_workers: bool = False, ready_head: bool = False,
                        local_empty: bool = False, guest_bands: bool = False, home_prefix: bool = False,
                        home_output: bool = False, split_dx: bool = False, interleave_guest: bool = False,
-                       local_stripes: str = 'off', put: str = 'off',
+                       local_stripes: str = 'off', put: str = 'off', peer_drain: bool = False,
                        reserve_return: bool = False, rotate_cubes: bool = False,
                        tail_split: str = 'off', independent_dx: bool = False,
                        early_heads: int = 0) -> MXFP8Runtime:
@@ -258,6 +258,11 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
         raise ValueError("Home prefixes require a single unstriped FIFO Dispatch with guest bands")
     if home_output and (not forward or not guest_bands or interleave_guest or spec.combine_split < spec.local_num_tokens):
         raise ValueError("Home output waves require unsplit forward Combine with ordered guest bands")
+    if peer_drain and (not guest_bands or spec.local_experts != 7 or spec.combine_split < spec.local_num_tokens
+                       or spec.local_num_tokens * max(4, 2 * spec.hidden_size) > (1 << 28)
+                       or interleave_guest or local_empty
+                       or not spec.apply_probs_before_fc2 or (forward and not home_output)):
+        raise ValueError("Peer drain requires unsplit ordered MX Combine with six homes and two guest bands")
     if split_dx and (forward or not guest_bands or not activation_first):
         raise ValueError("Two dX deliveries require the activation-first backward with guest bands")
     if interleave_guest and (not forward or not guest_bands or spec.local_experts < 4):
@@ -473,6 +478,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
                                   local_stripes=bool(stripes), reserve_return=reserve_return)
     if put == 'stripe':
         cfg.schedule_info.update(mx_put=put, mx_second_qp=5 if home_experts is not None else 1)
+    if peer_drain:
+        group_combine_credits(cfg, spec, forward=forward)
     if stripes:
         cfg.schedule_info['mx_local_stripes'] = stripes
     if local_empty:

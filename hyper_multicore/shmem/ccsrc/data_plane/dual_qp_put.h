@@ -7,9 +7,11 @@
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
 namespace hyper_multicore::shmem::data_plane {
 // The same sender owns both QPs to this peer. Each post has its own MTE
-// staging area. Return only once the entire range is visible on the peer.
-__aicore__ inline void put_striped_complete(GM_ADDR dst, GM_ADDR src, uint64_t bytes, int32_t peer,
-                                            uint32_t other) {
+// staging area. Deferred completion requires a quiet on both queues before
+// any signal or source reuse. Intermediate batches always drain here.
+template <bool Defer>
+__aicore__ inline void put_striped(GM_ADDR dst, GM_ADDR src, uint64_t bytes, int32_t peer,
+                                   uint32_t other) {
   if (!other || other >= udma_qp_count() || peer == my_pe()) AscendC::Trap();
   AscendC::TPipe pipe;
   AscendC::TBuf<AscendC::TPosition::VECOUT> staging;
@@ -23,8 +25,10 @@ __aicore__ inline void put_striped_complete(GM_ADDR dst, GM_ADDR src, uint64_t b
       aclshmemx_udma_qp_put_nbi<uint8_t>(dst + head, src + head, scratch + ACLSHMEM_UDMA_MTE_STAGING_UB_SIZE,
                                          batch - head, peer, other, 0);
     }
-    aclshmemx_udma_qp_quiet(peer, 0);
-    if (batch > head) aclshmemx_udma_qp_quiet(peer, other);
+    if (!Defer || bytes > batch) {
+      aclshmemx_udma_qp_quiet(peer, 0);
+      if (batch > head) aclshmemx_udma_qp_quiet(peer, other);
+    }
     bytes -= batch;
     dst += batch;
     src += batch;

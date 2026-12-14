@@ -190,6 +190,10 @@ class Resources(_MegaMoeExecutionResources):
         if output not in ('off', 'home'):
             raise ValueError("HYPER_MULTICORE_A5_MX_OUTPUT_WAVES must be off or home")
         home_output = guest_bands and output == 'home'
+        drain = os.getenv('HYPER_MULTICORE_A5_MX_COMBINE_DRAIN', 'off')
+        if drain not in ('off', 'peer'):
+            raise ValueError("HYPER_MULTICORE_A5_MX_COMBINE_DRAIN must be off or peer")
+        peer_drain = guest_bands and drain == 'peer'
         put = os.getenv('HYPER_MULTICORE_A5_MX_PUT', 'off')
         if put not in ('off', 'stripe'):
             raise ValueError("HYPER_MULTICORE_A5_MX_PUT must be off or stripe")
@@ -198,7 +202,7 @@ class Resources(_MegaMoeExecutionResources):
             raise ValueError("MX forward heads must be 0, 1 or 2")
         key = (coverage, capacity, route_experts, priority, row_only_input, packed_input,
                packet_row_offsets, packet_fold_empty, waves, ready_head, local_empty, guest_bands, home_prefix, stripes,
-               reserve_return, rotation, tail, independent_dx, home_output, put, heads)
+               reserve_return, rotation, tail, independent_dx, home_output, put, heads, peer_drain)
         if key not in self._plans:
             if put == 'stripe':
                 # Query the initialized transport on a cache miss. Environment
@@ -214,7 +218,7 @@ class Resources(_MegaMoeExecutionResources):
                                           packet_row_offsets=packet_row_offsets, packet_fold_empty=packet_fold_empty,
                                           row_waves=streamed, split_input=streamed, wave_lookahead=streamed,
                                           direct_workers=direct, ready_head=ready_head, local_empty=local_empty,
-                                          guest_bands=guest_bands, home_prefix=home_prefix, put=put,
+                                          guest_bands=guest_bands, home_prefix=home_prefix, put=put, peer_drain=peer_drain,
                                           interleave_guest=waves == 'interleave_guest', home_output=home_output,
                                           early_heads=int(heads),
                                           local_stripes=stripes, rotate_cubes=rotation != 'off', tail_split=tail)
@@ -222,7 +226,7 @@ class Resources(_MegaMoeExecutionResources):
                                           gradient_helpers=home_experts is not None,
                                           split_activation=streamed, wave_lookahead=streamed,
                                           direct_workers=direct, ready_head=ready_head, local_empty=local_empty,
-                                          guest_bands=guest_bands, home_prefix=home_prefix, put=put,
+                                          guest_bands=guest_bands, home_prefix=home_prefix, put=put, peer_drain=peer_drain,
                                           split_dx=waves == 'stream_bands_dx',
                                           local_stripes=stripes, reserve_return=reserve_return == '1',
                                           rotate_cubes=rotation == 'both', tail_split=tail,

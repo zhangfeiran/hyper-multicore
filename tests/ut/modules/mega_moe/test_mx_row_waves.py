@@ -935,3 +935,69 @@ def test_early_dispatch_heads_keep_peer_owner_and_original_credits(ep, rank, ear
 
     with pytest.raises(ValueError, match='Early heads'):
         build_mxfp8_runtime(spec, **dict(opts, early_heads=3))
+
+
+@pytest.mark.parametrize('ep', [8, 16, 48, 64])
+@pytest.mark.parametrize('phase', ['F', 'R', 'B', 'splitB', 'earlyF', 'earlyR'])
+@pytest.mark.parametrize('put', ['off', 'stripe'])
+def test_remote_combine_drains_only_after_final_guest_band(ep, phase, put):
+    rank = ep // 2
+    spec = replace(_spec(True, rank, 0), ep_size=ep, num_experts=ep * 7, apply_probs_before_fc2=True)
+    early = phase.startswith('early')
+    phase = phase.removeprefix('early')
+    forward = phase in ('F', 'R')
+    opts = dict(forward=forward, home_experts=6, gradient_helpers=not forward,
+                row_waves=forward, split_input=forward, split_activation=not forward,
+                row_only_input=phase == 'F', packed_input=phase == 'F',
+                direct_workers=True, wave_lookahead=True, guest_bands=True, home_prefix=True,
+                local_stripes='combine' if phase in ('F', 'splitB') else 'off',
+                home_output=forward, early_heads=2 if early else 0, split_dx=phase == 'splitB')
+    ref, alt = [build_mxfp8_runtime(spec, peer_drain=x, put=put, **opts).config for x in (False, True)]
+    assert alt.schedule_info['mx_peer_drain'] and 'mx_peer_drain' not in ref.schedule_info
+    queues = explain_schedule(alt)['queues']
+    assert queues == explain_schedule(ref)['queues']
+    assert list(alt.all_event_num_triggers) == list(ref.all_event_num_triggers)
+    seen = {peer: [] for peer in range(ep) if peer != rank}
+    for q in queues:
+        for i in q['tasks']:
+            t, src = alt.all_tasks[i], ref.all_tasks[i]
+            if t.task_type == TaskType.TASK_SHMEM_PUT_MEM_SIGNAL and t.inputs[3].input_position == 4:
+                assert not t.extra_value_0 & (1 << 26)
+            peer = t.task_index // max(t.task_split_num // ep, 1)
+            if t.num_inputs == 4 and t.inputs[3].input_position == (15 if forward else 16) and peer != rank:
+                assert q['kind'] == 'aiv' and q['queue_ready_lookahead'] == 0
+                assert t.extra_value_0 == (src.extra_value_0 | (1 << 26))
+                assert t.extra_value_1 & 640 == (640 if put == 'stripe' else 0)
+                seen[peer].append((q['worker'], t.inputs[3].base_ptr_offset, t.trigger_event))
+                t.extra_value_0 ^= 1 << 26
+            assert bytes(t) == bytes(src)
+    for peer, records in seen.items():
+        assert len(records) == 8 and len({v[0] for v in records}) == 1
+        assert records[-1][1] == ep * 7 + peer
+        assert sorted(v[1] for v in records[:-1]) == list(range(peer * 7, peer * 7 + 7))
+        assert len({v[2] for v in records}) == 1
+    with pytest.raises(ValueError, match='Peer drain'):
+        build_mxfp8_runtime(replace(spec, apply_probs_before_fc2=False), peer_drain=True, **opts)
+
+
+def test_peer_drain_cache_and_event_checks(monkeypatch):
+    resources = Resources.__new__(Resources)
+    resources.spec = replace(_spec(True, 1, 0), num_experts=48, apply_probs_before_fc2=True)
+    resources.workspace = SimpleNamespace(event_experts=56)
+    resources._plans = OrderedDict()
+    resources._plan_cache_size = 4
+    resources._token_capacity = 4096
+    monkeypatch.setenv('HYPER_MULTICORE_A5_MX_ROW_WAVES', 'stream_bands_dx')
+    monkeypatch.setenv('HYPER_MULTICORE_A5_MX_OUTPUT_WAVES', 'home')
+    monkeypatch.setenv('HYPER_MULTICORE_A5_MX_LOCAL_STRIPES', 'combine')
+
+    def plan(mode):
+        monkeypatch.setenv('HYPER_MULTICORE_A5_MX_COMBINE_DRAIN', mode)
+        return resources.plan_for_capacity(65536, 'cpu', route_experts=56, guest_bands=True, home_prefix=True)
+
+    ref, trial = plan('off'), plan('peer')
+    assert ref is not trial and ref is plan('off') and trial is plan('peer')
+    assert trial.forward.host.config.schedule_info['mx_peer_drain']
+    assert trial.backward.host.config.schedule_info['mx_peer_drain']
+    with pytest.raises(ValueError, match='COMBINE_DRAIN'):
+        plan('unknown')

@@ -85,10 +85,32 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
 
 #ifndef __DAV_CUBE__
   static constexpr uint32_t kHomeOutput = 1U << 29;
+  static constexpr uint32_t kPeerDrain = 1U << 26;
+
+  // Scalar and unstriped writes use QP0. The scratch is consumed when the WQE is posted.
+  // GM sources are private to this call and live through the final quiet.
+  struct CombinePost {
+    static constexpr bool kDeferred = true;
+    template <typename T>
+    __aicore__ static inline void Issue(GM_ADDR dst, GM_ADDR src, int64_t count, int32_t peer,
+                                       MulticoreMoE::plane::TransferEngine engine) {
+      namespace device = hyper_multicore::shmem::cann::device;
+      uint64_t addr, size;
+      device::query_mte_resources(peer, addr, size);
+      if (engine != MulticoreMoE::plane::TransferEngine::Udma || size < ACLSHMEM_UDMA_MTE_STAGING_UB_SIZE ||
+          count <= 0 || count > (1U << 28) / sizeof(T)) {
+        AscendC::Trap();
+        return;
+      }
+      auto scratch = reinterpret_cast<__ubuf__ uint8_t *>(addr);
+      aclshmemx_udma_qp_put_nbi<uint8_t>(dst, src, scratch, static_cast<uint32_t>(count * sizeof(T)), peer, 0, 0);
+    }
+  };
 
   // Forward Combine only. The worker has already acquired the first Down
   // fence. A remote may own zero rows, one contiguous half or a crossing
   // span. Retain one sender and publish exactly one credit after both puts.
+  template <class Put = MulticoreMoE::CompletePut>
   __aicore__ inline void CombineHomeRows(const TaskDesc &task, __gm__ MulticoreMx::MxLaunchDescriptor *launch) {
     namespace plane = hyper_multicore::shmem::data_plane;
     const int64_t experts = launch->experts, local = experts / launch->ep, width = launch->hidden;
@@ -132,17 +154,61 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
       const int64_t head = cut <= src ? 0 : (cut - src < count ? cut - src : count);
       auto target = input_list[12] + dst * sizeof(bfloat16_t);
       auto source = input_list[11] + src * sizeof(bfloat16_t);
-      if (head) MulticoreMoE::TransferPayload<bfloat16_t>(task, input_list, target, source, 0, head,
+      if (head) MulticoreMoE::TransferPayload<bfloat16_t, Put>(task, input_list, target, source, 0, head,
                                                         src, dst, width, peer, engine);
       if (head < count) {
         WaitForDependency(tail, 5);
         const int64_t bytes = head * sizeof(bfloat16_t);
-        MulticoreMoE::TransferPayload<bfloat16_t>(task, input_list, target + bytes, source + bytes, head,
+        MulticoreMoE::TransferPayload<bfloat16_t, Put>(task, input_list, target + bytes, source + bytes, head,
                                                   count - head, src, dst, width, peer, engine);
       }
     }
-    plane::signal(reinterpret_cast<__gm__ int32_t *>(input_list[EVENT_IDX]) + task.trigger_event,
-                  1, plane::SignalOp::Add, peer);
+    if constexpr (!Put::kDeferred) {
+      plane::signal(reinterpret_cast<__gm__ int32_t *>(input_list[EVENT_IDX]) + task.trigger_event,
+                    1, plane::SignalOp::Add, peer);
+    }
+  }
+
+  __aicore__ inline void IssueCombine(TaskDesc &task, __gm__ MulticoreMx::MxLaunchDescriptor *launch) {
+    namespace plane = hyper_multicore::shmem::data_plane;
+    constexpr uint32_t slots = 7;
+    const uint32_t peer = task.task_index / slots;
+    const uint32_t experts = launch->experts;
+    const uint32_t size_port = task.inputs[3].input_position;
+    const uint64_t offset = task.inputs[3].base_ptr_offset;
+    const bool final = offset >= experts;
+    const bool home = !final && task.task_index % slots != slots - 1;
+    task.extra_value_0 ^= kPeerDrain;
+    if (launch->ep <= 0 || experts != slots * launch->ep || peer >= launch->ep || peer == launch->rank ||
+        !MulticoreMx::MxUdmaPeer(peer) || task.task_type != TaskType::TASK_SHMEM_PUT_MEM_SIGNAL ||
+        task.num_inputs != 4 || task.num_outputs < 1 || task.task_split_num != experts ||
+        task.inputs[1].data_type != 2 || (size_port != 15 && size_port != 16) ||
+        task.inputs[0].input_position != size_port - 2 || task.inputs[2].input_position != size_port - 1 ||
+        task.inputs[1].input_position != size_port - 4 || task.outputs[0].input_position != size_port - 3 ||
+        task.inputs[0].base_ptr_offset != offset || task.inputs[2].base_ptr_offset != offset ||
+        (final ? (offset != experts + peer || task.task_index % slots != slots - 1) : offset != task.task_index) ||
+        task.trigger_event >= runtime_event_capacity) {
+      AscendC::Trap();
+      return;
+    }
+    const bool striped = (task.extra_value_1 & (1U << 7)) != 0;
+    if (striped && (!(task.extra_value_1 & (1U << 9)) || plane::udma_qp_count() <= 5)) AscendC::Trap();
+    if (size_port == 15 && home) {
+      if (!(task.extra_value_0 & kHomeOutput)) AscendC::Trap();
+      CombineHomeRows<CombinePost>(task, launch);
+      return;
+    }
+    if (task.extra_value_0 != 0) AscendC::Trap();
+    MulticoreMoE::ExecuteTransfer<bfloat16_t, false, CombinePost>(
+        task, input_list, input_list[TILING_IDX], input_list[EVENT_IDX]);
+    // The last guest record owes all eight credits even if its own range is
+    // empty. The receiver does not consume any part before termination.
+    if (final) {
+      aclshmemx_udma_qp_quiet(peer, 0);
+      if (striped) aclshmemx_udma_qp_quiet(peer, 5);
+      plane::signal(reinterpret_cast<__gm__ int32_t *>(input_list[EVENT_IDX]) + task.trigger_event,
+                    slots + 1, plane::SignalOp::Add, peer);
+    }
   }
 #endif
 
@@ -179,6 +245,10 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
         }
         const uint32_t port = task.extra_value_0;
         constexpr uint32_t kPacketRowOffsets = 1U << 5;
+        if (port & kPeerDrain) {
+          IssueCombine(task, launch);
+          break;
+        }
         if (port & kHomeOutput) {
           CombineHomeRows(task, launch);
           break;

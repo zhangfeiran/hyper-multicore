@@ -2,7 +2,7 @@
 """Split independent M rows while preserving the physical expert and full TN fences."""
 from dataclasses import replace
 
-from hyper_multicore.scheduler.config import ATOMIC_ADD_VALUE_LEN, TaskDescC
+from hyper_multicore.scheduler.config import ATOMIC_ADD_VALUE_LEN, TaskDescC, TaskType
 from hyper_multicore.tasks.utils import advance_tsv_cube_only, advance_tsv_vector_only
 
 
@@ -201,3 +201,43 @@ def stripe_local_bands(cfg, op, values, rows, stripes):
     advance_tsv_vector_only(values, added)
     cfg.task_index_num[1] += added
     op.task_num += added
+
+
+def group_combine_credits(cfg, spec, *, forward):
+    """One remote termination ADD after the last put on each sender."""
+    peers, local = spec.ep_size, spec.local_experts
+    moves = {p: [] for p in range(peers) if p != spec.rank_id}
+    size_port = 15 if forward else 16
+    for worker in range(cfg.num_workers // 2, len(cfg.worker_queues)):
+        lane = cfg.worker_queues[worker]
+        for tid in cfg.vector_task_indices[lane.begin:lane.end:lane.stride]:
+            task = cfg.all_tasks[tid]
+            if (task.task_type != TaskType.TASK_SHMEM_PUT_MEM_SIGNAL or task.num_inputs != 4
+                    or task.inputs[3].input_position != size_port):
+                continue
+            # Local striping multiplies both dimensions of the virtual grid.
+            # Only remote slots use the original, one-fragment descriptor.
+            if task.task_split_num % spec.ep_size or task.task_split_num == 0:
+                raise ValueError("Malformed Combine peer grid")
+            peer, slot = divmod(task.task_index, task.task_split_num // peers)
+            if peer == spec.rank_id:
+                continue
+            idx = task.inputs[3].base_ptr_offset
+            if (lane.ready_depth or task.task_split_num != peers * local or peer not in moves or
+                    not (idx == task.task_index or (slot == local - 1 and idx == peers * local + peer))):
+                raise ValueError("Peer drain needs an unsplit FIFO per remote rank")
+            flags = task.extra_value_1 & ((1 << 7) | (1 << 9))
+            if flags != (((1 << 7) | (1 << 9)) if cfg.schedule_info.get('mx_put') == 'stripe' else 0):
+                raise ValueError("All deferred Combine messages must drain the same queues")
+            moves[peer].append((worker, tid, local if idx >= peers * local else slot, task.trigger_event))
+
+    events = {v[3] for group in moves.values() for v in group}
+    if len(events) != 1 or cfg.all_event_num_triggers[next(iter(events))] < (local + 1) * peers:
+        raise ValueError("Combine puts must signal one termination event")
+    for group in moves.values():
+        if (len({v[0] for v in group}) != 1 or sorted(v[2] for v in group) != list(range(local + 1))
+                or group[-1][2] != local):
+            raise ValueError("One sender must issue every slot before the final guest band")
+        for _, tid, _, _ in group:
+            cfg.all_tasks[tid].extra_value_0 |= 1 << 26
+    cfg.schedule_info['mx_peer_drain'] = True
