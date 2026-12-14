@@ -98,5 +98,106 @@ struct ReplicaCuts {
             Fit<true>(p, cap, hi);
         }
     }
+
+    // The two bounds are those of the completed, re-centered plan. They
+    // account for both the home prefix remaining at each owner and the new
+    // longest slot at a receiver. Reuse next as a symmetric sibling map.
+#ifdef __NPU_ARCH__
+    __aicore__
+#endif
+    inline int64_t GuestCost(int32_t receiver, int32_t rows) {
+        const int32_t slot = largest.GetValue(receiver);
+        return int64_t{base.GetValue(receiver)} + rows + (rows > slot ? rows : slot);
+    }
+
+#ifdef __NPU_ARCH__
+    __aicore__
+#endif
+    inline bool PreservesOrder(int32_t from, int32_t to) {
+        const int32_t sibling = next.GetValue(from);
+        return sibling < 0 || ((from < sibling) == (to < sibling));
+    }
+
+#ifdef __NPU_ARCH__
+    __aicore__
+#endif
+    inline void Exchange(Tensor copies, Tensor nodes, Tensor access, Tensor incoming, int32_t peers) {
+        // Call once after Adjust. Each incoming edge owns one slot and
+        // never forwards rows. Each home expert has at most two guests.
+        for (int32_t p = 0; p < peers; ++p) {
+            int32_t rows = 0, longest = 0;
+            for (int32_t e = p * home; e < (p + 1) * home; ++e) {
+                int32_t n = totals.GetValue(e);
+                const int32_t g = first.GetValue(e);
+                if (g >= 0) {
+                    incoming.SetValue(g, n - keep.GetValue(g));
+                    n = keep.GetValue(g);
+                    const int32_t other = next.GetValue(g);
+                    if (other >= 0) {
+                        incoming.SetValue(other, n - keep.GetValue(other));
+                        next.SetValue(other, g);
+                        n = keep.GetValue(other);
+                    }
+                }
+                rows += n;
+                if (n > longest) longest = n;
+            }
+            base.SetValue(p, rows);
+            largest.SetValue(p, longest);
+        }
+        int32_t cap = 0;
+        int64_t bound = 0;
+        for (int32_t p = 0; p < peers; ++p) {
+            const int32_t guest = copies.GetValue(p) < 0 ? 0 : incoming.GetValue(p);
+            const int32_t load = base.GetValue(p) + guest;
+            const int64_t cost = GuestCost(p, guest);
+            if (load > cap) cap = load;
+            if (cost > bound) bound = cost;
+        }
+        // Each accepted transposition removes one or two same-host links.
+        // Other experts retain both the size and order of their K64 pieces.
+        for (int32_t p = 0; p < peers; ++p) {
+            const int32_t a = copies.GetValue(p);
+            const int32_t local = nodes.GetValue(p);
+            if (a < 0 || nodes.GetValue(a / home) != local) continue;
+            const int32_t left = incoming.GetValue(p);
+            int32_t best = -1, best_diff = 0;
+            bool best_pair = false;
+            int64_t best_cost = 0;
+            for (int32_t q = 0; q < peers; ++q) {
+                const int32_t b = copies.GetValue(q);
+                if (b < 0 || local == nodes.GetValue(q) || local == nodes.GetValue(b / home)) continue;
+                if (!access.GetValue((a / home) * peers + q) || !access.GetValue((b / home) * peers + p) ||
+                    !PreservesOrder(p, q) || !PreservesOrder(q, p)) continue;
+                const int32_t right = incoming.GetValue(q);
+                if (right > cap - base.GetValue(p) || left > cap - base.GetValue(q)) continue;
+                const int64_t x = GuestCost(p, right), y = GuestCost(q, left);
+                const int64_t cost = x > y ? x : y;
+                if (cost > bound) continue;
+                const bool pair = nodes.GetValue(b / home) == nodes.GetValue(q);
+                const int32_t diff = left > right ? left - right : right - left;
+                if (best < 0 || (pair != best_pair ? pair :
+                    (cost < best_cost || (cost == best_cost && diff < best_diff)))) {
+                    best = q;
+                    best_cost = cost;
+                    best_pair = pair;
+                    best_diff = diff;
+                }
+            }
+            if (best < 0) continue;
+            const int32_t cut = keep.GetValue(p);
+            const int32_t l = next.GetValue(p), r = next.GetValue(best);
+            if (l >= 0) next.SetValue(l, best);
+            if (r >= 0) next.SetValue(r, p);
+            next.SetValue(p, r);
+            next.SetValue(best, l);
+            copies.SetValue(p, copies.GetValue(best));
+            copies.SetValue(best, a);
+            keep.SetValue(p, keep.GetValue(best));
+            keep.SetValue(best, cut);
+            incoming.SetValue(p, incoming.GetValue(best));
+            incoming.SetValue(best, left);
+        }
+    }
 };
 }  // namespace hyper_multicore::moe_route

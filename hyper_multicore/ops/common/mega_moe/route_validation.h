@@ -39,9 +39,12 @@ struct BoundedRouteValidation {
 
     // The four-bit parameter is a row price only for parallel bound search.
     // Ordered fill can adjust cuts, then lay out rows across or within slots.
+    __aicore__ static inline bool ExchangeGuests(int32_t flags) {
+        return !(flags & parallel_search) && (flags & volume_mask) == (12 << volume_shift);
+    }
     __aicore__ static inline bool LocalSources(int32_t flags) {
         const int32_t layout = (flags & volume_mask) >> volume_shift;
-        return !(flags & parallel_search) && (layout == 8 || layout == 10);
+        return !(flags & parallel_search) && (layout == 8 || layout == 10 || ExchangeGuests(flags));
     }
     __aicore__ static inline bool GuestBands(int32_t flags) {
         return LocalSources(flags) || (!(flags & parallel_search) && (flags & (1 << volume_shift)));
@@ -51,7 +54,7 @@ struct BoundedRouteValidation {
     }
     __aicore__ static inline bool PrefixRecenter(int32_t flags) {
         const int32_t layout = (flags & volume_mask) >> volume_shift;
-        return !(flags & parallel_search) && (layout == 9 || layout == 10);
+        return !(flags & parallel_search) && (layout == 9 || layout == 10 || ExchangeGuests(flags));
     }
     __aicore__ static inline bool HomePrefix(int32_t flags) {
         return LocalSources(flags) || PrefixRecenter(flags) || BalanceLinks(flags) ||

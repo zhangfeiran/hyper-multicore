@@ -947,3 +947,38 @@ def test_volume_compares_empty_and_partial_at_the_real_receive_limit(monkeypatch
         else:
             assert copies.tolist() == [-1] * 8
             assert (keep == torch.iinfo(torch.int32).max).all()
+
+
+def test_exchange_keeps_both_cuts_and_requires_two_reachable_endpoints(monkeypatch):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import (
+        _cpu_replica_plan, _local_sources, guest_bands, home_prefix, replica_share_mask, spread_sources,
+    )
+
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_REPLICA_SHARE", "multi_owner_exchange")
+    monkeypatch.setenv("HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE", "1")
+    flags = replica_share_mask()
+    assert (flags >> 16) & 15 == 12
+    assert _local_sources(flags) and guest_bands(flags) and home_prefix(flags) and spread_sources(flags)
+    counts = torch.tensor([[900, 32, 900, 32]], dtype=torch.int32)
+    for phase in (0, 1):
+        for blocked in (None, (0, 3), (2, 1)):
+            access = [[(src, dst) != blocked for dst in range(4)] for src in range(4)]
+            assignments, kept = _cpu_replica_plan(counts, (11, 11, 7, 7), access, 1, 900, flags | phase)
+            assert assignments.tolist() == ([-1, 0, -1, 2] if blocked else [-1, 2, -1, 0])
+            assert kept[[1, 3]].tolist() == [448, 448]
+
+
+@pytest.mark.parametrize("totals, home, edges, nodes", [
+    # A local pair stays in place if swapping increases peak rows.
+    ([320, 8, 256, 72], 1, [(1, 0, 128), (3, 2, 128)], (1, 1, 2, 2)),
+    # Peak would still be 192, but peak plus longest would rise from 288 to 320.
+    ([192, 0, 0, 0, 128, 0, 64, 0, 96, 96], 2, [(1, 0, 64), (3, 4, 64)], (1, 1, 2, 2, 3)),
+    # Moving guest 1 past guest 2 would exchange the order of FP32 additions.
+    ([384, 0, 0, 256, 0], 1, [(1, 0, 256), (2, 0, 128), (4, 3, 128)], (1, 1, 2, 2, 2)),
+    # No owner should become a guest, even on an empty table.
+    ([64, 32], 1, [], (1, 2)),
+])
+def test_exchange_preserves_both_bounds_and_peer_order(totals, home, edges, nodes):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import _exchange_guests
+
+    assert _exchange_guests(totals, home, edges, nodes, ()) == edges

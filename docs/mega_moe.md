@@ -624,6 +624,10 @@ tuning_options = MegaMoeTuningOptions(
 - 同一超节点的 EP48 可选择 `HYPER_MULTICORE_A5_MX_REPLICA_SHARE=multi_owner_local_recenter`。
   该策略会调整 K64 份额，在满足接收上限和可达性约束的前提下优先安排同机来源。
   保留以上分段依赖。跨尺寸时请重新评估同机来源占比和整步时间。
+- `HYPER_MULTICORE_A5_MX_REPLICA_SHARE=multi_owner_exchange` 在上述切分后尝试交换两张接收卡。
+  在同一超节点内，它优先减少原卡与接收卡同机的副本边，并保持 K64 份额、接收上限和相同专家的接收卡次序。
+  需要双方可达。来源的物理归组可能变化，FP32 权重梯度可能出现舍入差异。
+  所有 rank 须选择相同的策略。回退时恢复 `multi_owner_local_recenter`。
 - `HYPER_MULTICORE_A5_MX_PUT=stripe` 在 Ascend950 的 UDMA Push 路径将每条远端 token 消息按约 3 比 1 分流。
   主段向上对齐到 512 字节并截到消息末尾。发送核等两路和概率平面完成后沿用原信用。
   HotReplica 用 QP0、5，给预取和回传留出 QP1–4，因此在初始化前将

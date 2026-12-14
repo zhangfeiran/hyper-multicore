@@ -40,6 +40,7 @@ _SPLIT_POLICIES = {
     "multi_owner_spread_bands": _SOFT_TARGET | _ONE_EXPERT | (3 << _VOLUME_SHIFT),
     "multi_owner_domain_spread_bands": _SOFT_TARGET | _ONE_EXPERT | (11 << _VOLUME_SHIFT),
     "multi_owner_local_sources": _SOFT_TARGET | _ONE_EXPERT | (8 << _VOLUME_SHIFT),
+    "multi_owner_exchange": _SOFT_TARGET | _ONE_EXPERT | (12 << _VOLUME_SHIFT),
     "multi_owner_local_recenter": _SOFT_TARGET | _ONE_EXPERT | (10 << _VOLUME_SHIFT),
     "multi_owner_prefix_recenter_bands": _SOFT_TARGET | _ONE_EXPERT | (9 << _VOLUME_SHIFT),
     "multi_owner_link_balance": _SOFT_TARGET | _ONE_EXPERT | (13 << _VOLUME_SHIFT),
@@ -102,7 +103,7 @@ def logical_source(mask):
 
 def _local_sources(mask):
     return logical_source(mask) and not mask & _PARALLEL_SEARCH and (mask & _VOLUME_MASK) in (
-        8 << _VOLUME_SHIFT, 10 << _VOLUME_SHIFT
+        8 << _VOLUME_SHIFT, 10 << _VOLUME_SHIFT, 12 << _VOLUME_SHIFT
     )
 
 
@@ -118,7 +119,9 @@ def _balance_links(mask):
 
 
 def _prefix_recenter(mask):
-    return guest_bands(mask) and (mask & _VOLUME_MASK) in (9 << _VOLUME_SHIFT, 10 << _VOLUME_SHIFT)
+    return guest_bands(mask) and (mask & _VOLUME_MASK) in (
+        9 << _VOLUME_SHIFT, 10 << _VOLUME_SHIFT, 12 << _VOLUME_SHIFT
+    )
 
 
 def home_prefix(mask):
@@ -361,6 +364,45 @@ def _recenter_cuts(totals, base, home, edges):
     return adjusted
 
 
+def _exchange_guests(totals, home, edges, nodes, access):
+    """Exchange complete, ordered contributions after the final cut decision."""
+    remaining = totals.copy()
+    table = {}
+    for guest, expert, keep in edges:
+        table[guest] = (expert, keep, remaining[expert] - keep)
+        remaining[expert] = keep
+    blocks = [remaining[i:i + home] for i in range(0, len(totals), home)]
+
+    def cost(guest, rows):
+        load = sum(blocks[guest]) + rows
+        return load, load + max(max(blocks[guest]), rows)
+
+    def ordered(old, new):
+        return all(k == old or (k < old) == (k < new)
+                   for k, entry in table.items() if entry[0] == table[old][0])
+
+    cap, bound = map(max, zip(*(cost(p, table[p][2] if p in table else 0) for p in range(len(nodes)))))
+    for p in sorted(table):
+        a, _, left = table[p]
+        if nodes[a // home] != nodes[p]:
+            continue
+        candidates = []
+        for q, (b, _, right) in table.items():
+            if nodes[p] in (nodes[q], nodes[b // home]):
+                continue
+            if access and not (access[a // home][q] and access[b // home][p]):
+                continue
+            load, penalty = map(max, zip(cost(p, right), cost(q, left)))
+            if load <= cap and penalty <= bound and ordered(p, q) and ordered(q, p):
+                candidates.append((nodes[b // home] != nodes[q], penalty, abs(left - right), q))
+        if candidates:
+            q = min(candidates)[-1]
+            table[p], table[q] = table[q], table[p]
+    # Preserve the original order of the cuts, even when a target has two guests.
+    destinations = {(e, k): p for p, (e, k, _) in table.items()}
+    return [(destinations[e, k], e, k) for _, e, k in edges]
+
+
 def _cpu_replica_plan(counts, nodes, access, home, cap, flags=0):
     """CPU reference for exercising the tensor renderer without an NPU runtime."""
     totals = counts.sum(0).tolist()
@@ -416,6 +458,8 @@ def _cpu_replica_plan(counts, nodes, access, home, cap, flags=0):
         elif edges is not None and logical_source(flags):
             if _prefix_recenter(flags) or (flags & (4 << _VOLUME_SHIFT) and not home_prefix(flags)):
                 edges = _recenter_cuts(totals, loads, home, edges)
+                if flags & _VOLUME_MASK == 12 << _VOLUME_SHIFT:
+                    edges = _exchange_guests(totals, home, edges, nodes, access)
         if edges is None and mapped:
             # The original augmenting path remains available on the MTE graph.
             nodes = (0,) * len(nodes)
