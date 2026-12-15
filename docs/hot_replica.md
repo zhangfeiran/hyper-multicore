@@ -31,7 +31,7 @@ experts = MegaMoeExperts(
 
 要求显式 EP 组（至少 2 rank）、各 rank 有效配置一致，以及芯片对应的融合梯度回传制品。A5 BF16 为 `ascend950`，执行器按当前 SHMEM heap 核验 owner 与 guest 之间的双向 MTE 可达性。A3 BF16 为 `ascend910_93`。活跃副本使用普通 `forward` 入口。
 
-A5 MXFP8 使用 `MegaMoeNumericsOptions(partial_weight_grad_dtype="float32")`，FP32 原属参数、TN 累加和公开 dW 使用 FP32。运行时设置 `HCCL_OP_EXPANSION_MODE=AICPU_CacheDisable`、`HYPER_MULTICORE_SHMEM_DATA_ENGINE=mte_udma`。全组将 `HYPER_MULTICORE_SHMEM_UDMA_QP_NUM` 设为 5、8、16 或 32，QP0 用于 token，QP1 到 QP4 用于副本。内部切点按 64 行对齐，显式接收硬限继续生效。重算拉取当前列轴权重，反向使用当前行轴权重。
+A5 MXFP8 使用 `MegaMoeNumericsOptions(partial_weight_grad_dtype="float32")`，FP32 原属参数、TN 累加和公开 dW 使用 FP32。运行时设置 `HCCL_OP_EXPANSION_MODE=AICPU_CacheDisable`、`HYPER_MULTICORE_SHMEM_DATA_ENGINE=mte_udma`。全组将 `HYPER_MULTICORE_SHMEM_UDMA_QP_NUM` 设为 5、8、16 或 32，QP0 用于 token，QP1 到 QP4 用于副本。内部切点按 64 行对齐。重算拉取当前列轴权重，反向使用当前行轴权重。
 
 在 Ascend 950 的 `mte_udma` 模式下，如果已核实每个层 0 网络实例内的所有对端均有 Mesh 直连，
 可在启动前为所有 rank 设置 `HYPER_MULTICORE_SHMEM_UDMA_LOCAL_ROUTE=mesh`。
@@ -52,19 +52,20 @@ A5 MXFP8 使用 `MegaMoeNumericsOptions(partial_weight_grad_dtype="float32")`，
 | 参数 | 默认值 | 含义与约束 |
 | --- | --- | --- |
 | `replica_slots_per_rank` | `None` | 每 rank 副本槽上限；Host 规划默认等于每 rank 原属专家数 L，显式值须为 1..L 整数（上限而非每次实际副本数）。 |
-| `receive_capacity_percent` | `"auto"` | `"auto"` / `None` 按成本自动决策；`>= 100` 整数作为每 rank 接收行数的硬上限 `ceil(T * p / (100 * P))`（按 Top-K 展开总行数 T 计，与 SHMEM 字节上限不同）。 |
+| `receive_capacity_percent` | `"auto"` | `"auto"` / `None` 在 Host 上按成本自动决策，`>= 100` 整数作为每 rank 接收行数的硬上限 `ceil(T * p / (100 * P))`（按 Top-K 展开总行数 T 计，与 SHMEM 字节上限不同）。 |
 | `cross_node_cost` | `None` | 跨节点副本传输相对成本倍率（`None` 等同 1.0，须为有限正数，非带宽限制）。 |
 
 默认 `route_mode="exact"` 使用 Host 规划。Ascend 950 MXFP8 Push 还可通过
 `route_mode="bounded_device"` 启用设备规划，使用内置 `HotReplicaPlanner` 和 FP32 权重梯度。
 设备规划有以下约束。
 
-- 每卡一个借入槽，`replica_slots_per_rank` 可省略或设为 1。设备规划按可达关系选择传输边，`cross_node_cost` 仅接受默认值或 1.0。
-- `receive_capacity_percent` 必须是至少 100 的整数。`"auto"` 和 `None` 只用于 Host 规划。
-- 每卡源 token 上界 `B = device_route_token_bound` 必填。按 `ceil(B × top_k × p / 100)` 预留接收行数，按上表的本轮实际总行数 T 执行硬限制。输入不等长时也沿用该公式。
-- 设备规划有单槽、可达性和切分对齐限制。即使预留空间充足，也可能找不到可行布局。越限会触发设备错误，不会自动扩容重试。
+- 建议只写 `HotReplicaPlanner(receive_capacity_percent=200)`。设备模式至少提供百分比或槽数之一。`cross_node_cost` 仅接受默认值或 1.0。
+- 百分比 `p` 为不小于 100 的整数。省略槽数时，从 1 到 L 取首个满足[容量条件](design/hot_replica_design.md#mxfp8-设备规划)的槽数，找不到时按 L 个槽尝试规划。每卡 6 个原属专家时，267%、200%、150%、125% 分别预留 1、2、3、5 个槽。
+- 只提供 `replica_slots_per_rank` 时，百分比为 `"auto"` 或 `None`，执行器反推满足条件的整数百分比。每卡 6 个原属专家时，1、2 个槽分别对应 267%、169%。同时显式设置两项时，保留指定的两项预算。过紧组合可能无解。
+- 每卡源 token 上界 `B = device_route_token_bound` 必填。接收硬限为 `ceil(B × top_k × p / 100)`，不使用对齐填充。常规规划目标为 `ceil(T × p / (100 × P))`，T 是本轮全组展开后的行数，P 是 EP 大小。
+- 极小输入可能无法在本轮目标内完成 K64 切分。常规规划失败时，设备可在预留硬限内将本轮目标提高到 K64 修复所需行数。例如每卡 6 个原属专家且只设置 200% 时，该值为 768 行。拓扑受限、预留不足或过紧配置仍可能触发设备错误。不会丢弃 token、跨步扩容或转为 Host 规划。
 
-设置显式百分比后，若原属峰值超限，执行器必须找到并执行满足限制的布局（即使净收益非正），找不到可行布局则报错。
+Host 规划保持原语义。显式百分比约束本轮实际平均行数。原属峰值超限时，必须找到并执行满足限制的布局，即使净收益非正，找不到则报错。
 
 A5 BF16 UDMA Push 在双机各 8 rank、32 Cube、H5120/I1792 和 `HYPER_MULTICORE_SHMEM_UDMA_QP_NUM=8` 的默认 Auto 配置下，前向通过原属准入后按整份专家权重复制计价。计价与重算阶段共用已有的权重端点和每边成本，接收硬限由原有策略处理。
 

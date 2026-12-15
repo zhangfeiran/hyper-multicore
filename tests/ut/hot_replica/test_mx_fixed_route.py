@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from hyper_multicore.modules.mega_moe.hot_replica import mx_fixed_route as device_route
 from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import MXDeviceReplicaRoute, MXFixedReplicaRoute
 
 
@@ -1009,12 +1010,6 @@ def test_exchange_preserves_both_bounds_and_peer_order(totals, home, edges, node
 @pytest.mark.parametrize("length, prefixed", [(4096, True), (8192, False)])
 def test_public_bounded_policy_and_repair_operator(monkeypatch, length, prefixed):
     """The public configuration alone selects multi-owner planning and the matching layout."""
-    from types import SimpleNamespace
-    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import (
-        guest_bands, home_prefix, logical_source, replica_share_mask, spread_sources,
-    )
-    from hyper_multicore.torch import ops
-
     share = "HYPER_MULTICORE_A5_MX_REPLICA_SHARE"
     logical = "HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE"
     monkeypatch.delenv(share, raising=False)
@@ -1022,14 +1017,15 @@ def test_public_bounded_policy_and_repair_operator(monkeypatch, length, prefixed
     spec = SimpleNamespace(device_replica_planner=True, transport_engine="udma", dispatch_split=4096,
                            local_num_tokens=length, ready_depth=0, local_experts=6, ep_size=48,
                            num_experts=288, max_receive_rows=65536)
-    flags = replica_share_mask(spec)
-    assert logical_source(flags)
-    assert guest_bands(flags) == home_prefix(flags) == spread_sources(flags) == prefixed
+    flags = device_route.replica_share_mask(spec)
+    assert device_route.logical_source(flags)
+    assert device_route.guest_bands(flags) == device_route.home_prefix(flags) == prefixed
+    assert device_route.spread_sources(flags) == prefixed
     route = MXDeviceReplicaRoute(spec, (0,) * 48, "cpu", receive_percent=200, slots=2)
     route.native_inputs = ("nodes", "edges", 253952, length, 8)
-    monkeypatch.setattr(ops, "capacity_replica_route", lambda *args: args)
+    monkeypatch.setattr(device_route.multicore_ops, "capacity_replica_route", lambda *args: args)
     args = route.prepare_logical("wire", 3, 5120, bands=prefixed, spread=prefixed, prefix=prefixed)
     assert args == ("wire", "nodes", "edges", 3, 253952, 65536, length, 8, 5120, 200, 2, prefixed)
     monkeypatch.setenv(share, "multi_owner_exchange" if prefixed else "multi_owner_recenter")
     monkeypatch.setenv(logical, "1")
-    assert flags == replica_share_mask()
+    assert flags == device_route.replica_share_mask()

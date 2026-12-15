@@ -352,16 +352,14 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
     const auto copies = reinterpret_cast<const __gm__ int32_t *>(record[10]);
     MulticoreMx::MxGradientTargets targets;
     const uint32_t slots = record[2];
-    for (uint32_t peer = 0; peer < ep; ++peer) {
-      for (uint32_t slot = 0; slot < slots; ++slot) {
-        const int32_t expert = copies[peer * slots + slot];
-        if (expert < 0 || expert / home != record[1]) continue;
-        // Earlier slots belong to a repair. Multiple reads from the same
-        // peer must share a single ordered team on QP lane+1.
-        if (slot + 1 != slots) return;
-        targets.Add(expert % home);
-        if (!grouped && targets.repeated) return;
-      }
+    for (uint32_t i = 0; i < ep * slots; ++i) {
+      const int32_t expert = copies[i];
+      if (expert < 0 || expert / home != record[1]) continue;
+      // Earlier slots belong to a repair. Multiple reads from the same
+      // peer must share a single ordered team on QP lane+1.
+      if ((i + 1) % slots != 0) return;
+      targets.Add(expert % home);
+      if (!grouped && targets.repeated) return;
     }
     if (grouped) {
       targets.Assign(team, vector_num);

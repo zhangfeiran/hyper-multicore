@@ -77,8 +77,16 @@ extern "C" void HmcLaunchParallelRouteMetadata_arch3510(unsigned, void*, uint8_t
   CheckStripes(3510, rows, ep, e, bytes, stride, source, bound, top_k);
 }
 
-static void CheckLogical(int arch, uint8_t* rows, int ep, int e, int bytes, int stride, uint8_t* map, int bands) {
-  if (!map || !rows || ep != 64 || e != 448 || stride != 464 ||
+static void CheckLogical(int arch, uint8_t* rows, int ep, int e, int bytes, int stride, uint8_t* map, int bands, int slots) {
+  if (!map || !rows || ep != 64) throw std::logic_error("missing logical stripes");
+  if (slots) {
+    if (e != 512 || stride != 528 || slots != 2 || bands != 2 ||
+        bytes != (8 + 520 + 2 * 448 + 3 * 576 + 4 * 8) * 4)
+      throw std::logic_error("wrong multi-slot stripe geometry");
+    RecordLaunch(arch);
+    return;
+  }
+  if (e != 448 || stride != 464 ||
       bytes != (8 + 456 + 2 * 384 + 3 * (bands ? 512 : 448) + 4 * 8) * 4)
     throw std::logic_error("wrong logical stripes");
   RecordLaunch(arch);
@@ -86,16 +94,16 @@ static void CheckLogical(int arch, uint8_t* rows, int ep, int e, int bytes, int 
 
 extern "C" void HmcLaunchLogicalRouteMetadata_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t* rows,
     int32_t ep, int32_t e, int32_t, int32_t, int32_t, int32_t, int32_t bytes, int32_t stride,
-    int32_t, int32_t, int32_t, int32_t, int32_t percent, uint8_t* map, int32_t bands) {
+    int32_t, int32_t, int32_t, int32_t, int32_t percent, uint8_t* map, int32_t bands, int32_t slots) {
   if (percent != 200) throw std::logic_error("wrong logical receive percentage");
-  CheckLogical(2201, rows, ep, e, bytes, stride, map, bands);
+  CheckLogical(2201, rows, ep, e, bytes, stride, map, bands, slots);
 }
 
 extern "C" void HmcLaunchLogicalRouteMetadata_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t* rows,
     int32_t ep, int32_t e, int32_t, int32_t, int32_t, int32_t, int32_t bytes, int32_t stride,
-    int32_t, int32_t, int32_t, int32_t, int32_t percent, uint8_t* map, int32_t bands) {
+    int32_t, int32_t, int32_t, int32_t, int32_t percent, uint8_t* map, int32_t bands, int32_t slots) {
   if (percent != 200) throw std::logic_error("wrong logical receive percentage");
-  CheckLogical(3510, rows, ep, e, bytes, stride, map, bands);
+  CheckLogical(3510, rows, ep, e, bytes, stride, map, bands, slots);
 }
 
 extern "C" void HmcLaunchMxRouteSummary_arch3510(unsigned, void*, const int32_t*, int64_t*, uint32_t, uint32_t, bool) {
@@ -145,6 +153,22 @@ extern "C" void HmcLaunchSplitReplicaPlan_arch3510(unsigned blocks, void*, uint8
     uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t percent, int32_t) {
   if (percent != 200) throw std::logic_error("wrong planner receive percentage");
   if (blocks != 24) throw std::logic_error("expected split expert stripes");
+  RecordLaunch(3510);
+}
+
+extern "C" void HmcLaunchCapacityReplicaPlan_arch2201(unsigned blocks, void*, uint8_t*, uint8_t*, uint8_t*,
+    uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t percent,
+    int32_t, int32_t slots, int32_t spread) {
+  if (blocks != 24 || percent != 200 || slots != 2 || spread != 1)
+    throw std::logic_error("wrong capacity plan");
+  RecordLaunch(2201);
+}
+
+extern "C" void HmcLaunchCapacityReplicaPlan_arch3510(unsigned blocks, void*, uint8_t*, uint8_t*, uint8_t*,
+    uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t percent,
+    int32_t, int32_t slots, int32_t spread) {
+  if (blocks != 24 || percent != 200 || slots != 2 || spread != 1)
+    throw std::logic_error("wrong capacity plan");
   RecordLaunch(3510);
 }
 
@@ -388,6 +412,16 @@ int main(int argc, char** argv) {
       auto result = op.redispatch(key, rows, at::zeros({tokens * 8}, options), expand);
       if (result.size(0) != tokens * (expand ? 8 : 1) || result.size(1) != width ||
           result.scalar_type() != rows.scalar_type()) return 12;
+    } else if (operation == "capacity") {
+      using Capacity = std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>(
+          const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t, int64_t, int64_t, int64_t, int64_t,
+          int64_t, int64_t, int64_t, bool);
+      auto op = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::capacity_replica_route_k64", "")
+                    .typed<Capacity>();
+      auto [wire, copies, off, sz] = op.redispatch(key, at::zeros({64, 387}, options), at::zeros({64}, options),
+          at::ones({64, 64}, options), 0, 253952, 65536, 4096, 8, 5120, 200, 2, true);
+      if (wire.size(1) != 515 || copies.size(0) != 64 || copies.size(1) != 2 ||
+          off.numel() != 2 * (4 * 576 + 8) || sz.numel() != 4 * (576 + 64 * 8)) return 13;
     } else if (std::string(argv[3]) == "logical" || search || bands || spread) {
       using Ordered = std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>(
           const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t, int64_t, int64_t, int64_t, int64_t,
@@ -453,7 +487,7 @@ int main(int argc, char** argv) {
       return 1;
     }
   }
-  const bool ordered = std::string(argv[3]) == "logical" || std::string(argv[3]) == "search" ||
+  const bool ordered = operation == "capacity" || operation == "logical" || std::string(argv[3]) == "search" ||
                        std::string(argv[3]) == "bands" || std::string(argv[3]) == "spread" ||
                        std::string(argv[3]) == "spread_bands";
   const auto expected = ordered && !raised ? 2 : 1;

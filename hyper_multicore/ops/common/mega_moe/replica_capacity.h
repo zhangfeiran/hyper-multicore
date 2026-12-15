@@ -16,7 +16,9 @@ inline int32_t ReplicaRepairLimit(int32_t live, int32_t reserved, int32_t slots,
     const int64_t a = static_cast<int64_t>(slots) * percent;
     const int64_t slack = a - 100LL * (slots + 1);
     if (slack <= 0 || !live) return live;
-    const int64_t floor = (64 * (slots + 1) * a + slack - 1) / slack;
+    // Factor out the integral part before multiplying by the slot count.
+    const int64_t parts = slots + 1;
+    const int64_t floor = 64 * parts + (6400 * parts * parts + slack - 1) / slack;
     if (floor <= live) return live;
     return floor < reserved ? static_cast<int32_t>(floor) : reserved;
 }
@@ -42,9 +44,7 @@ struct ReplicaCapacityPlan {
 #ifdef __NPU_ARCH__
     __aicore__
 #endif
-    inline bool Repair(Tensor totals, Tensor access, Tensor loads, Tensor retained, int32_t cap) {
-        const int32_t chunk = cap / (slots + 1);
-        if (chunk <= 0) return false;
+    inline bool SelectCuts(Tensor totals, Tensor loads, Tensor retained, int32_t cap, int32_t chunk) {
         for (int32_t rank = 0; rank < peers; ++rank) {
             int32_t rows = 0;
             for (int32_t i = rank * home; i < (rank + 1) * home; ++i) {
@@ -67,28 +67,45 @@ struct ReplicaCapacityPlan {
                 rows -= n - keep;
             }
         }
+        return true;
+    }
+
+#ifdef __NPU_ARCH__
+    __aicore__
+#endif
+    inline int32_t Append(int32_t peer, int32_t slot, int32_t expert, int32_t cut, int32_t last) {
+        const int32_t i = peer * slots + slot;
+        // Merge adjacent chunks to avoid a second transfer of the same
+        // expert. The next free slot is unchanged after merging.
+        if (slot && ids.GetValue(i - 1) == expert) {
+            begin.SetValue(i - 1, cut);
+            return slot;
+        }
+        ids.SetValue(i, expert);
+        begin.SetValue(i, cut);
+        end.SetValue(i, last);
+        return slot + 1;
+    }
+
+#ifdef __NPU_ARCH__
+    __aicore__
+#endif
+    inline bool Repair(Tensor totals, Tensor access, Tensor loads, Tensor retained, int32_t cap) {
+        const int32_t chunk = cap / (slots + 1);
+        if (chunk <= 0 || !SelectCuts(totals, loads, retained, cap, chunk)) return false;
         for (int32_t e = 0; e < peers * home; ++e) {
             int32_t last = totals.GetValue(e);
             const int32_t stop = retained.GetValue(e);
             for (int32_t peer = 0; last > stop && peer < peers; ++peer) {
                 int32_t load = loads.GetValue(peer);
-                if (cap - load < chunk || !access.GetValue(e / home * peers + peer)) continue;
-                for (int32_t s = 0; last > stop && s < slots && cap - load >= chunk; ++s) {
-                    const int32_t index = peer * slots + s;
-                    if (ids.GetValue(index) >= 0) continue;
+                if (!access.GetValue(e / home * peers + peer)) continue;
+                int32_t slot = 0;
+                while (slot < slots && ids.GetValue(peer * slots + slot) >= 0) ++slot;
+                while (last > stop && slot < slots && cap - load >= chunk) {
                     const int32_t cut = last - stop <= chunk ? stop :
                         (static_cast<int64_t>(last) - chunk + 63) / 64 * 64;
                     if (cut >= last) return false;
-                    if (s && ids.GetValue(index - 1) == e) {
-                        begin.SetValue(index - 1, cut);
-                        // A merged piece consumes the same amount of capacity
-                        // but needs no second weight or gradient transfer.
-                        --s;
-                    } else {
-                        ids.SetValue(index, e);
-                        begin.SetValue(index, cut);
-                        end.SetValue(index, last);
-                    }
+                    slot = Append(peer, slot, e, cut, last);
                     load += last - cut;
                     last = cut;
                 }

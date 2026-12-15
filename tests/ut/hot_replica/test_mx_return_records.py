@@ -63,6 +63,7 @@ def test_skip_empty_rejects_host_routes():
 
 
 def test_multi_slot_return_preserves_each_guest_event_and_peer_qps():
+    """Keep the event table per slot and the QP table per peer."""
     placement, rank, home, events, *rest = _inputs()
     placement.borrowed_capacity = 2
     placement.copies = torch.full((8, 2), -1, dtype=torch.int32)

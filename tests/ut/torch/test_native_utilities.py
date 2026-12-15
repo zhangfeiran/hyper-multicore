@@ -128,7 +128,8 @@ class TestNativeUtilities(unittest.TestCase):
             executable = _compile_native_utilities(Path(directory))
             routes = product(((2201, 0), (2201, 17), (3510, 0), (3510, 17), (9999, 0)),
                              ("route", "prepare", "bounded", "replica", "parallel", "offsets", "ids", "split",
-                              "logical", "search", "bands", "spread", "spread_bands", "reduce", "expand", "packet"))
+                              "logical", "capacity", "search", "bands", "spread", "spread_bands",
+                              "reduce", "expand", "packet"))
             for (arch, status), operation in [*routes, ((3510, 0), "indexed"), ((3510, 17), "indexed")]:
                 with self.subTest(arch=arch, status=status, operation=operation):
                     result = subprocess.run([str(executable), str(status), str(arch), operation],

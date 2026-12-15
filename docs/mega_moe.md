@@ -138,24 +138,23 @@ experts = MegaMoeExperts(
         dispatch_mode="push",
         route_mode="bounded_device",
         device_route_token_bound=4096,
-        expert_placement=HotReplicaPlanner(
-            replica_slots_per_rank=1,
-            receive_capacity_percent=200,
-        ),
+        expert_placement=HotReplicaPlanner(receive_capacity_percent=200),
     ),
 )
 ```
 
-每个 rank 保留一个借入槽。执行器按 `ceil(4096 × 8 × 200 / 100) = 65536` 行预留接收空间。
-规划器按本轮全组的实际输入量重新计算硬上限。例如每卡平均输入 2048 个 token 时，每卡最多接收 32768 行。
-存储对齐产生的额外空间不计入上限。
+以上示例按 EP48 计算。每卡有 6 个原属专家，200% 自动预留 2 个借入槽和
+`ceil(4096 × 8 × 200 / 100) = 65536` 行接收空间。常规规划每卡最多借入 1 个专家。
+规划器按本轮实际输入量计算目标。例如每卡平均输入 2048 个 token 时，每卡目标上限为 32768 行。
+小输入可能无法按 64 行切分。常规规划失败时，本例允许设备在 768 行与本轮目标两者中的较大值内重新分配。
+所有调用均受 65536 行的预留硬限约束，对齐填充不计入上限。
 
 设备规划器选择原属专家、接收方和按 64 行对齐的内部切点。权重在使用前按投影传送，反向把借入专家的
 FP32 梯度归并到原属参数。模型继续传入原始专家参数和逻辑路由。该路径使用 FIFO 调度，保持默认的
 `forward_dispatch_dtype="bf16"` 和 `backward_dispatch_dtype="bf16"`，不支持共享专家融合、选择性重算或 token wave。
 
 源输入越限或规划器找不到满足上限的落位时，设备校验会使调用失败，可能异步报错并终止训练。
-执行器不会丢弃 token，也不会自动切换到 Host 规划或放宽上限。需要动态接收容量时使用默认的
+执行器不会丢弃 token，也不会自动切换到 Host 规划或突破预留硬限。需要动态接收容量时使用默认的
 `route_mode="exact"`，不传 `device_route_token_bound`。更多限制见 [HotReplica 指南](hot_replica.md)。
 
 ## 平台与功能支持
@@ -396,7 +395,7 @@ return self.experts.forward_fx(
 | --- | --- | --- |
 | 关闭 | Pull，等长输入 | 本轮每卡输入 token 数 × Top-K，向上对齐到 128 行，最少 128 行 |
 | 关闭 | MXFP8 索引 Push | 等长时同 Pull。指定 `device_route_token_bound` 后允许不等长，改用该上界 × Top-K 对齐 |
-| 内置 `HotReplicaPlanner` | Ascend 950 MXFP8 整专家 Push | 必须指定 `device_route_token_bound`。按本轮全组平均接收量和 `receive_capacity_percent` 计算，向上取整到行 |
+| 内置 `HotReplicaPlanner` | Ascend 950 MXFP8 整专家 Push | 按 `device_route_token_bound × top_k × 百分比` 向上取整预留。本轮按实际平均行数规划，必要时使用 K64 修复预算 |
 
 关闭 HotReplica 时，如需按本轮实际接收量管理空间，使用 `MegaMoeTuningOptions(dispatch_mode="push")`，
 同时移除设备路由模式和源 token 上界。无副本的有界路径要求调用方保证最忙目标卡的接收量也在上限内。

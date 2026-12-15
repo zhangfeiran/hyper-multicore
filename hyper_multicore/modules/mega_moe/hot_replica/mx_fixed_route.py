@@ -71,16 +71,20 @@ def _replica_volume_units(spec):
     return min(15, max(1, units))
 
 
+def _device_policy(spec):
+    # Source-local exchange needs full Dispatch messages and a paired
+    # FIFO. Other shapes retain the same multi-owner K64 search.
+    prefixed = (spec.transport_engine == "udma" and spec.dispatch_split >= spec.local_num_tokens
+                and not spec.ready_depth and spec.local_experts > 1)
+    return "multi_owner_exchange" if prefixed else "multi_owner_recenter"
+
+
 def replica_share_mask(spec=None):
     """Include the quota policy in the all-rank agreement on the count wire."""
     policy = os.environ.get("HYPER_MULTICORE_A5_MX_REPLICA_SHARE")
     builtin = policy is None and getattr(spec, "device_replica_planner", False)
     if builtin:
-        # Source-local exchange needs full Dispatch messages and a paired
-        # FIFO. Other shapes retain the same multi-owner K64 search.
-        prefixed = (spec.transport_engine == "udma" and spec.dispatch_split >= spec.local_num_tokens
-                    and not spec.ready_depth and spec.local_experts > 1)
-        policy = "multi_owner_exchange" if prefixed else "multi_owner_recenter"
+        policy = _device_policy(spec)
     pairs = _BALANCED | _OPTIONAL_EDGE | _SECOND_EDGE
     if policy == "multi_owner":
         return pairs | _MULTI_OWNER

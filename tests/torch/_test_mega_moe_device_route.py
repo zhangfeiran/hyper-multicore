@@ -32,6 +32,7 @@ from hyper_multicore.experimental import (
 from hyper_multicore._loader import query_npu_arch
 from hyper_multicore._device import device_ub_bytes
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import backend as mx_backend
+from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import replica_share_mask
 from hyper_multicore.modules.mega_moe.route import (
     RouteMetadata,
     _INVALID_WEIGHT_MASK,
@@ -59,6 +60,35 @@ def _assert_metadata_equal(actual, expected, hidden_size):
         found, target = actual.for_kernel(unit), expected.for_kernel(unit)
         for name in fields:
             torch.testing.assert_close(getattr(found, name).cpu(), getattr(target, name), rtol=0, atol=0)
+
+
+def _check_replica_capacity_repair(device):
+    """Run EP48 counterexamples on one NPU, including a single expert with more than two guests."""
+    ep, home = 48, 6
+    ub = device_ub_bytes(device.index)
+    nodes = torch.zeros(ep, dtype=torch.int32, device=device)
+    edges = torch.ones((ep, ep), dtype=torch.int32, device=device)
+    for prefix, policy in ((False, "multi_owner_recenter"), (True, "multi_owner_exchange")):
+        with patch.dict(os.environ, HYPER_MULTICORE_A5_MX_REPLICA_SHARE=policy,
+                        HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE="1"):
+            flags = replica_share_mask()
+        for breadth, percent, slots, required in ((90, 200, 2, 2), (150, 150, 3, 3), (228, 125, 5, 4), (8, 200, 2, 1)):
+            counts = torch.bincount(torch.arange(4096 * 8) % breadth, minlength=ep * home)
+            payload = torch.zeros((ep, 3 + ep * home), dtype=torch.int32)
+            payload[:, 1], payload[:, 2], payload[:, 3:] = 4096, flags, counts
+            cap = 4096 * 8 * percent // 100
+            wire, copies, _, _ = ops.capacity_replica_route(
+                payload.to(device), nodes, edges, 0, ub, cap, 4096, 8, 512, percent, slots, prefix)
+            physical = wire[:, 3:].cpu().view(ep, ep, home + slots)
+            ids = copies.cpu().long()
+            assert ids.shape == (ep, slots) and (ids >= 0).sum(1).max() >= required
+            assert physical.min() >= 0 and physical.sum((0, 2)).max() <= cap
+            logical = physical[:, :, :home].reshape(ep, -1).long()
+            for rank, slot in (ids >= 0).nonzero().tolist():
+                logical[:, ids[rank, slot]] += physical[:, rank, home + slot]
+            torch.testing.assert_close(logical, counts.expand_as(logical), atol=0, rtol=0)
+            if breadth == 8:
+                assert torch.bincount(ids[ids >= 0]).max() > 2
 
 
 def _check_replica_receive_percent(device):
@@ -140,6 +170,7 @@ def test_shared_metadata_entries():
                     checked.append({'ep': ep, 'hidden': hidden, 'unequal': unequal, 'rank': rank})
     if query_npu_arch(device.index) == 3510:
         _check_replica_receive_percent(device)
+        _check_replica_capacity_repair(device)
     output = Path(os.environ['HP_MEGA_MOE_EVIDENCE_DIR'])
     output.mkdir(parents=True, exist_ok=True)
     (output / 'shared-metadata.json').write_text(json.dumps(checked, indent=2))
