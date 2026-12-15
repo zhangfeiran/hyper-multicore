@@ -31,6 +31,7 @@ struct ConfigInput {
   std::optional<std::string> timeout;
   std::optional<std::string> data_engine;
   std::optional<std::string> udma_qp_count;
+  std::optional<std::string> udma_local_route;
   std::optional<std::string> bootstrap_endpoint_base;
 };
 
@@ -134,6 +135,15 @@ Result<Config> ParseConfig(const ConfigInput &input) {
     }
   }
 
+  if (input.udma_local_route.has_value()) {
+    const auto &route = *input.udma_local_route;
+    if (route != "auto" && (route != "mesh" || !multi_qp)) {
+      return Result<Config>::Failure(InvalidConfig(std::string(kUdmaLocalRouteEnv) +
+                                    " must be auto or mesh (mesh requires Ascend 950 mte_udma)"));
+    }
+    config.udma_local_mesh = route == "mesh";
+  }
+
   const std::string_view endpoint = input.bootstrap_endpoint_base.has_value()
                                       ? std::string_view(*input.bootstrap_endpoint_base)
                                       : kDefaultBootstrapEndpoint;
@@ -152,6 +162,7 @@ Result<Config> LoadConfigFromEnvironment() {
   ConfigInput input;
   input.heap_size = ReadEnvironment(kHeapSizeEnv);
   input.timeout = ReadEnvironment(kTimeoutEnv);
+  input.udma_local_route = ReadEnvironment(kUdmaLocalRouteEnv);
   input.udma_qp_count = ReadEnvironment(kUdmaQpNumEnv);
   input.data_engine = ReadEnvironment(kDataEngineEnv);
   input.bootstrap_endpoint_base = ReadEnvironment(kBootstrapEndpointEnv);

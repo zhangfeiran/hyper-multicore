@@ -22,6 +22,7 @@ namespace hyper_multicore::shmem::runtime {
 inline constexpr std::string_view kHeapSizeEnv = "HYPER_MULTICORE_SHMEM_HEAP_SIZE";
 inline constexpr std::string_view kTimeoutEnv = "HYPER_MULTICORE_SHMEM_TIMEOUT_SEC";
 inline constexpr std::string_view kDataEngineEnv = "HYPER_MULTICORE_SHMEM_DATA_ENGINE";
+inline constexpr std::string_view kUdmaLocalRouteEnv = "HYPER_MULTICORE_SHMEM_UDMA_LOCAL_ROUTE";
 inline constexpr std::string_view kUdmaQpNumEnv = "HYPER_MULTICORE_SHMEM_UDMA_QP_NUM";
 inline constexpr std::string_view kBootstrapEndpointEnv = "HYPER_MULTICORE_SHMEM_BOOTSTRAP_ENDPOINT";
 
@@ -46,6 +47,7 @@ struct Config {
   DataEngine data_engine;
   std::string bootstrap_endpoint_base;
   uint32_t udma_qp_count{1U};
+  bool udma_local_mesh{false};
 };
 
 /**
