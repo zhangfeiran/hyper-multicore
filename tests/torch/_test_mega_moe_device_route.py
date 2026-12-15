@@ -90,6 +90,15 @@ def _check_replica_capacity_repair(device):
             if breadth == 8:
                 assert torch.bincount(ids[ids >= 0]).max() > 2
 
+        # The ordinary search allows two guests per expert. Four cold ranks
+        # can satisfy the 256-row live limit without using the 768-row floor.
+        payload = torch.zeros((8, 3 + 8 * home), dtype=torch.int32)
+        payload[:, 1:4] = torch.tensor([128, flags, 128], dtype=torch.int32)
+        wire, copies, _, _ = ops.capacity_replica_route(
+            payload.to(device), nodes[:8], edges[:8, :8].contiguous(), 0, ub, 1024, 512, 1, 512, 200, 2, prefix)
+        loads = wire[:, 3:].cpu().reshape(8, 8, -1).sum((0, 2))
+        assert loads.sum() == 1024 and loads.max() <= 256 and (copies.cpu() == 0).sum() >= 3
+
 
 def _check_replica_receive_percent(device):
     """Hold the hot rank at 153 rows while varying the other rank and the live ceiling."""
