@@ -98,12 +98,6 @@ __aicore__ inline void AddReplicaGradient(GM_ADDR output, GM_ADDR source, int64_
 
 }  // namespace MulticoreRuntime
 
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201 || __NPU_ARCH__ == 3510)
-#define HMC_REPLICA_BANDS_ENABLED 1
-#else
-#define HMC_REPLICA_BANDS_ENABLED 0
-#endif
-
 namespace MulticoreMoE {
 struct ReplicaGradientBandRecord {
   uint64_t home, slots, epoch, rows, columns, band_rows, bands;
@@ -156,7 +150,7 @@ __aicore__ inline uint64_t GradientBandExpertFlags(const __gm__ ReplicaGradientB
   return base + (expert < record->home ? expert : expert - record->home) * stride;
 }
 
-#if HMC_REPLICA_BANDS_ENABLED && !defined(__DAV_CUBE__) && !defined(__DAV_C220_CUBE__)
+#if HMC_BF16_REPLICA_ENABLED && !defined(__DAV_CUBE__) && !defined(__DAV_C220_CUBE__)
 __aicore__ inline void ValidateReplicaBandGeometry(const __gm__ ReplicaGradientBandRecord *record,
                                                    uint32_t worker, uint32_t cubes, uint32_t ep) {
   if (cubes == 0 || worker >= cubes || record->band_rows == 0 || record->rows == 0 || record->columns == 0 ||
@@ -251,7 +245,7 @@ __aicore__ inline void ReduceFp32ReplicaEdge(const __gm__ ReplicaGradientBandRec
 __aicore__ inline void ReturnReplicaGradientBands(const __gm__ ReplicaGradientBandRecord *record,
                                                  GM_ADDR groups_address, uint32_t worker, uint32_t cubes, uint32_t ep,
                                                  ReplicaGradientTrace &trace) {
-#if HMC_REPLICA_BANDS_ENABLED && !defined(__DAV_CUBE__) && !defined(__DAV_C220_CUBE__)
+#if HMC_BF16_REPLICA_ENABLED && !defined(__DAV_CUBE__) && !defined(__DAV_C220_CUBE__)
   if (record == nullptr || record->owned == 0) return;
   ValidateReplicaBandGeometry(record, worker, cubes, ep);
 #if __NPU_ARCH__ == 3510
@@ -282,7 +276,7 @@ __aicore__ inline void ReturnReplicaGradientBands(const __gm__ ReplicaGradientBa
 #endif
 }
 
-#if HMC_REPLICA_BANDS_ENABLED && !defined(__DAV_CUBE__) && !defined(__DAV_C220_CUBE__)
+#if HMC_BF16_REPLICA_ENABLED && !defined(__DAV_CUBE__) && !defined(__DAV_C220_CUBE__)
 __aicore__ inline uint32_t WaitForBf16BandPartials(const __gm__ ReplicaGradientBandRecord *record,
                                                  const __gm__ ReplicaGradientBandEdge *edges, uint32_t first,
                                                  uint64_t owner, bool owner_produces, uint64_t signal,
@@ -356,7 +350,7 @@ __aicore__ inline void ReduceBf16OwnerBand(const __gm__ ReplicaGradientBandRecor
 __aicore__ inline void ReturnBf16ReplicaGradientBands(const __gm__ ReplicaGradientBandRecord *record,
                                                      GM_ADDR groups_address, uint32_t worker,
                                                      uint32_t cubes, uint32_t ep, ReplicaGradientTrace &trace) {
-#if HMC_REPLICA_BANDS_ENABLED && !defined(__DAV_CUBE__) && !defined(__DAV_C220_CUBE__)
+#if HMC_BF16_REPLICA_ENABLED && !defined(__DAV_CUBE__) && !defined(__DAV_C220_CUBE__)
   if (record == nullptr || record->owned == 0) return;
   ValidateReplicaBandGeometry(record, worker, cubes, ep);
   if (record->scratch != 0) AscendC::Trap();
@@ -403,7 +397,7 @@ __aicore__ inline void ReturnBf16ReplicaGradientBands(const __gm__ ReplicaGradie
 
 __aicore__ inline void WaitReplicaGradientAcks(const __gm__ ReplicaGradientBandRecord *record, uint32_t ep,
                                              const ReplicaGradientTrace &trace) {
-#if HMC_REPLICA_BANDS_ENABLED && !defined(__DAV_CUBE__) && !defined(__DAV_C220_CUBE__)
+#if HMC_BF16_REPLICA_ENABLED && !defined(__DAV_CUBE__) && !defined(__DAV_C220_CUBE__)
   if (record == nullptr || record->epoch == 0 || record->epoch > 0x7fffffff ||
       record->ack == 0 || record->slots > record->home) AscendC::Trap();
   const auto owners = GradientBandGuestOwners(record);
