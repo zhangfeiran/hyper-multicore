@@ -155,7 +155,7 @@ def test_placement_checkpoint_and_close():
                 for grad, ref in zip(actual[-2:], expected[-2:], strict=True):
                     # Casting BF16 back to FP32 would pass the dtype check alone.
                     assert grad.dtype == ref.dtype == torch.float32
-                    assert torch.linalg.vector_norm(grad - ref) <= 1e-5 * torch.linalg.vector_norm(ref)
+                    assert (grad - ref).norm() <= 1e-5 * ref.norm()
                 pool = op._resource_group.resources.placement.pool  # pylint: disable=protected-access
                 assert pool.statistics["device_publications"] >= 2
             assert pool.closed
