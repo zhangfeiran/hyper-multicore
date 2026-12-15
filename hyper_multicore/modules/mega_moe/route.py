@@ -1276,7 +1276,7 @@ def _prepare_bounded_route(
     if invalid:
         # The rank has already joined the exchange and the same device check also fails on its peers.
         stream.synchronize()
-        raise RuntimeError("Input exceeds max_source_tokens or has invalid MegaMoe route participation")
+        raise RuntimeError("Input exceeds device_route_token_bound or has invalid MegaMoe route participation")
     prepare_workspace(spec.local_num_tokens, spec.max_receive_rows)
     return PreparedTopKRoute(
         routed_tokens=permuted[0], unpermute_mapping=permuted[1], tokens_per_expert=counts,
@@ -1285,13 +1285,17 @@ def _prepare_bounded_route(
     )
 
 
-def _bounded_route_metadata(gathered: torch.Tensor, spec: MegaMoeSpec, tokens: int) -> RouteMetadata:
+def _bounded_route_metadata(
+    gathered: torch.Tensor, spec: MegaMoeSpec, tokens: int, *, receive_percent: int = 0,
+) -> RouteMetadata:
     """Compute exact descriptors while checking every source and destination on the device."""
     parallel = spec.architecture == 3510 and os.getenv("HYPER_MULTICORE_A5_MX_PARALLEL_OFFSETS", "0") == "1"
     options = {"parallel": True} if parallel else {}
     ub = _packed_route_ub(gathered, spec, header=3, **options)
     if ub is None:
         raise RuntimeError("Bounded device route metadata does not fit this NPU's UB")
+    if receive_percent:
+        options["receive_percent"] = receive_percent
     offsets, sizes = multicore_ops.bounded_route_offsets(
         gathered, spec.rank_id, ub, spec.hidden_size, spec.max_local_num_tokens, spec.max_receive_rows, spec.top_k,
         **options,

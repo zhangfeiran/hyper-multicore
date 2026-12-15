@@ -168,17 +168,14 @@ class MegaMoeTuningOptions:
             values for dA and requantizes them along the column axis for dW2, changing dW2 numerics.
         route_mode: Exact routing uses the actual receive counts. Experimental
             bounded_device routing uses a receive bound and validates counts on Device.
-        device_route_token_bound: Common maximum input rows per EP rank for variable-length
-            routing. Requires bounded_device routing and indexed MXFP8 Push. The bound times Top-K, aligned
-            to 128 rows, must cover the most heavily loaded destination.
-        expert_placement: HotReplica planner for a multi-rank EP group. MXFP8 Push accepts
-            the built-in planner with FP32 weight gradients.
-        max_source_tokens: Upper bound on tokens submitted by one rank for bounded MXFP8 Push.
-        max_receive_rows: Hard bound on received rows after placement, including borrowed rows.
-        fixed_replica_experts: Logical expert ID per rank, or -1 for unused slots.
-        device_replica_planner: Compute placement from device counts within both bounds.
-            This uses FIFO replica queues, independently of the ordinary worker lookahead.
-            None keeps experts on their home ranks.
+        device_route_token_bound: Positive per-rank source token ceiling for bounded_device
+            indexed MXFP8 Push or Ascend950 MXFP8 HotReplica. Indexed Push reserves the
+            ceiling times Top-K, aligned to 128 rows. HotReplica also applies its receive
+            percentage and checks each placement against the current group load.
+        expert_placement: None keeps experts on their home ranks. MXFP8 Push accepts the
+            built-in HotReplicaPlanner with FP32 weight gradients. With bounded_device it
+            requires an explicit token ceiling, an integer receive_capacity_percent and
+            one guest slot per rank. Device placement uses FIFO replica queues.
         replica_bank: "shared" leases one compatible bank across serial layers.
             "dedicated" reserves a separate bank for this executor's resource group.
     """
@@ -197,7 +194,3 @@ class MegaMoeTuningOptions:
     shared_compute_split: int | None = None
     route_mode: Literal["exact", "bounded_device"] = "exact"
     device_route_token_bound: int | None = None
-    max_source_tokens: int | None = None
-    max_receive_rows: int | None = None
-    fixed_replica_experts: tuple[int, ...] | None = None
-    device_replica_planner: bool = False

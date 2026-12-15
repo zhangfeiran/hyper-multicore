@@ -8,7 +8,7 @@ from unittest.mock import patch
 import pytest
 
 from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions
-from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
+from hyper_multicore.experimental import HotReplicaPlanner, MegaMoeSchedulerOptions, MegaMoeTuningOptions
 from hyper_multicore.modules.mega_moe import module
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import launch_contract
 from tests.common.native_sources import native_source
@@ -22,13 +22,16 @@ def test_bounded_replica_push_keeps_fifo():
             numerics_options=MegaMoeNumericsOptions(
                 apply_probs_before_fc2=True, partial_weight_grad_dtype="float32"),
             tuning_options=MegaMoeTuningOptions(
-                max_source_tokens=4096, max_receive_rows=65536, device_replica_planner=True,
+                route_mode="bounded_device", device_route_token_bound=4096,
+                expert_placement=HotReplicaPlanner(replica_slots_per_rank=1, receive_capacity_percent=200),
                 scheduler=MegaMoeSchedulerOptions(prioritize_routed_backward=True)),
         )
     try:
         spec = experts._resource_group.specification  # pylint: disable=protected-access
         assert spec["hot_replica"] and spec["dispatch_mode"] == "push"
         assert spec["replica_slots_per_rank"] == 1 and spec["ready_depth"] == 0
+        assert spec["max_local_num_tokens"] == spec["device_route_token_bound"] == 4096
+        assert spec["max_receive_rows"] == 65536 and spec["device_replica_planner"]
         assert not spec["udma_dual_qp"] and not spec["pair_peer_puts"]
         assert experts._backend.__name__.endswith(".replica_backend")  # pylint: disable=protected-access
     finally:

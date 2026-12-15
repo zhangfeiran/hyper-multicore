@@ -9,6 +9,7 @@ import torch
 from hyper_multicore._device import device_ub_bytes
 from hyper_multicore.torch import ops as multicore_ops
 from ..route import _upload_route_tensor
+from .planner.receive import receive_limit
 
 
 _PREFER_WHOLE = 1 << 12
@@ -565,12 +566,13 @@ def _cpu_split_slots(counts, flat_ids, inverse, rank, copies, keep, home):
 class MXDeviceReplicaRoute:
     """Choose one-slot capacity relief on the negotiated bidirectional MTE graph."""
 
-    def __init__(self, spec, rank_nodes, device, *, mte_edges=()):
+    def __init__(self, spec, rank_nodes, device, *, mte_edges=(), receive_percent=0):
         self.home = spec.local_experts
         self.width = self.home + 1
         self.peers = spec.ep_size
         self.num_experts = spec.num_experts
         self.cap = spec.max_receive_rows
+        self.receive_percent = receive_percent
         self.native_inputs = None
         if torch.device(device).type == "cpu":
             self.cpu_inputs = rank_nodes, mte_edges
@@ -591,7 +593,7 @@ class MXDeviceReplicaRoute:
     def prepare_logical(self, gathered, rank, hidden_size, *, bands=False, spread=False, prefix=False):
         """Preserve logical source order through both phases of the exchange."""
         nodes, edges, ub, source_cap, top_k = self.native_inputs
-        args = gathered, nodes, edges, rank, ub, self.cap, source_cap, top_k, hidden_size
+        args = gathered, nodes, edges, rank, ub, self.cap, source_cap, top_k, hidden_size, self.receive_percent
         if prefix:
             return multicore_ops.logical_replica_route(*args, bands=bands, spread=spread, prefix=True)
         if spread:
@@ -607,7 +609,10 @@ class MXDeviceReplicaRoute:
         counts = gathered[:, 3:]
         if self.native_inputs is None:
             flags = int(gathered[0, 2])
-            copies, keep = _cpu_replica_plan(counts, *self.cpu_inputs, self.home, self.cap, flags)
+            cap = self.cap
+            if self.receive_percent:
+                cap = min(cap, receive_limit(self.receive_percent, int(counts.sum()), self.peers))
+            copies, keep = _cpu_replica_plan(counts, *self.cpu_inputs, self.home, cap, flags)
             if flags & _MULTI_OWNER and flags & _SECOND_GUEST:
                 layout, virtual = _cpu_split_slots(counts, flat_ids, inverse, rank, copies, keep, self.home)
                 return torch.cat((gathered[:, :3], layout), dim=1), virtual, copies.view(self.peers, 1)
@@ -615,7 +620,7 @@ class MXDeviceReplicaRoute:
             nodes, edges, ub, source_cap, top_k = self.native_inputs
             split = os.environ.get("HYPER_MULTICORE_A5_MX_REPLICA_SHARE") in _SPLIT_POLICIES
             wire, copies, mapping = multicore_ops.bounded_replica_plan(
-                gathered.contiguous(), nodes, edges, rank, ub, self.cap, source_cap, top_k,
+                gathered.contiguous(), nodes, edges, rank, ub, self.cap, source_cap, top_k, self.receive_percent,
                 parallel=split or os.environ.get("HYPER_MULTICORE_A5_MX_PARALLEL_PLAN") == "1",
                 split=split,
             )

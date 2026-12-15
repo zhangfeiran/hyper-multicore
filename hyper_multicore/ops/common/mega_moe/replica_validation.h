@@ -6,12 +6,22 @@
 #include "kernel_operator.h"
 
 namespace hyper_multicore::moe_route {
+// Both the planner and the final physical wire enforce the live group mean.
+// The unpadded reservation is an independent upper bound. The host limits
+// the group row count and the percentage to INT32, so their product fits.
+__aicore__ inline int32_t ReplicaReceiveLimit(int64_t rows, int32_t peers, int32_t percent, int32_t reserved) {
+    if (percent == 0) return reserved;
+    const int64_t divisor = 100LL * peers;
+    const auto limit = (rows * percent + divisor - 1) / divisor;
+    return limit < reserved ? static_cast<int32_t>(limit) : reserved;
+}
+
 // Exact routing performs its validation on the host summary.
 struct ExactReplicaRouteValidation {
     __aicore__ inline int32_t Source(AscendC::LocalTensor<int32_t>, int64_t) const { return 0; }
     __aicore__ inline void Count(int32_t, int32_t) const {}
     __aicore__ inline void SourceTotal(int64_t, int32_t) const {}
-    __aicore__ inline void DestinationTotal(int64_t) const {}
+    __aicore__ inline void CheckDestination(int64_t, AscendC::LocalTensor<int32_t>, int32_t, int32_t) const {}
 };
 
 // The owner blocks validate the gathered header and all rows before expert
@@ -74,6 +84,7 @@ struct ReplicaRouteValidation {
     int32_t max_source_tokens;
     int32_t max_receive_rows;
     int32_t top_k;
+    int32_t receive_percent;
 
     __aicore__ inline int32_t Source(AscendC::LocalTensor<int32_t> wire, int64_t base, bool logical = false) const {
         constexpr int32_t participation_mask = 0x1f | (1 << 8) | balanced_share | optional_edge |
@@ -113,8 +124,20 @@ struct ReplicaRouteValidation {
     __aicore__ inline void SourceTotal(int64_t rows, int32_t tokens) const {
         if (rows != static_cast<int64_t>(tokens) * top_k) AscendC::Trap();
     }
-    __aicore__ inline void DestinationTotal(int64_t rows) const {
-        if (rows > max_receive_rows) AscendC::Trap();
+    __aicore__ inline int32_t ReceiveLimit(AscendC::LocalTensor<int32_t> tokens, int32_t peers,
+                                           int32_t stride) const {
+        if (receive_percent == 0) return max_receive_rows;
+        int64_t total = 0;
+        for (int32_t i = 0; i < peers; ++i) {
+            const int32_t n = tokens.GetValue(i * stride);
+            if (n < 0 || n > max_source_tokens) AscendC::Trap();
+            total += n;
+        }
+        return ReplicaReceiveLimit(total * top_k, peers, receive_percent, max_receive_rows);
+    }
+    __aicore__ inline void CheckDestination(int64_t rows, AscendC::LocalTensor<int32_t> wire,
+                                           int32_t peers, int32_t stride) const {
+        if (rows > ReceiveLimit(wire[1], peers, stride)) AscendC::Trap();
     }
 };
 }  // namespace hyper_multicore::moe_route

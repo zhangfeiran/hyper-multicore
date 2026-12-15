@@ -470,9 +470,9 @@ TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) {
 TORCH_LIBRARY_IMPL(hyper_multicore, Meta, m) { m.impl("moe_token_permute_from_mapping_out", &PermuteFromMappingMeta); }
 
 extern "C" void HmcLaunchBoundedReplicaPlan_arch2201(unsigned, void *, uint8_t *, uint8_t *, uint8_t *,
-    uint8_t *, uint8_t *, uint8_t *, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
+    uint8_t *, uint8_t *, uint8_t *, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
 extern "C" void HmcLaunchBoundedReplicaPlan_arch3510(unsigned, void *, uint8_t *, uint8_t *, uint8_t *,
-    uint8_t *, uint8_t *, uint8_t *, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
+    uint8_t *, uint8_t *, uint8_t *, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
 extern "C" decltype(HmcLaunchBoundedReplicaPlan_arch2201) HmcLaunchParallelReplicaPlan_arch2201;
 extern "C" decltype(HmcLaunchBoundedReplicaPlan_arch3510) HmcLaunchParallelReplicaPlan_arch3510;
 extern "C" decltype(HmcLaunchBoundedReplicaPlan_arch2201) HmcLaunchSplitReplicaPlan_arch2201;
@@ -531,24 +531,33 @@ extern "C" void HmcLaunchReplicaRouteMetadata_arch2201(unsigned blocks, void* st
                                        uint8_t* sizes, uint8_t* summary, int32_t ep, int32_t experts,
                                        int32_t rank, int32_t stride, int32_t group,
                                        int32_t programs, int32_t bytes, int32_t row_stride, int32_t hidden_size,
-                                       int32_t max_source_tokens, int32_t max_receive_rows, int32_t top_k);
+                                       int32_t max_source_tokens, int32_t max_receive_rows, int32_t top_k,
+                                       int32_t receive_percent);
 extern "C" void HmcLaunchReplicaRouteMetadata_arch3510(unsigned blocks, void* stream, uint8_t* counts, uint8_t* offsets,
                                        uint8_t* sizes, uint8_t* summary, int32_t ep, int32_t experts,
                                        int32_t rank, int32_t stride, int32_t group,
                                        int32_t programs, int32_t bytes, int32_t row_stride, int32_t hidden_size,
-                                       int32_t max_source_tokens, int32_t max_receive_rows, int32_t top_k);
+                                       int32_t max_source_tokens, int32_t max_receive_rows, int32_t top_k,
+                                       int32_t receive_percent);
 extern "C" decltype(HmcLaunchReplicaRouteMetadata_arch2201) HmcLaunchParallelRouteMetadata_arch2201;
 extern "C" decltype(HmcLaunchReplicaRouteMetadata_arch3510) HmcLaunchParallelRouteMetadata_arch3510;
 extern "C" void HmcLaunchLogicalRouteMetadata_arch2201(
     unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t,
-    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint8_t*, int32_t);
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint8_t*, int32_t);
 extern "C" decltype(HmcLaunchLogicalRouteMetadata_arch2201) HmcLaunchLogicalRouteMetadata_arch3510;
 namespace {
 struct RouteBounds {
   int64_t max_source_tokens = 0;
   int64_t max_receive_rows = 0;
   int64_t top_k = 0;
+  int64_t receive_percent = 0;
 };
+
+void CheckReceivePercent(int64_t percent, int64_t peers, int64_t source_cap, int64_t top_k) {
+  TORCH_CHECK(percent == 0 || (percent >= 100 && percent <= INT32_MAX &&
+                               source_cap <= INT32_MAX / top_k / peers),
+              "invalid replica receive percentage or group row bound");
+}
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> RouteMetadata(const at::Tensor& counts, int64_t rank, int64_t ub,
                                                           int64_t hidden_size, bool include_summary,
@@ -581,6 +590,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> RouteMetadata(const at::Tensor& c
                     bounds.max_source_tokens <= INT32_MAX / std::max(hidden_size, bounds.top_k) &&
                     bounds.max_receive_rows > 0 && bounds.max_receive_rows <= INT32_MAX,
                 "invalid bounded route geometry");
+    CheckReceivePercent(bounds.receive_percent, p, bounds.max_source_tokens, bounds.top_k);
   }
   const int64_t copies = hidden_size == 1 ? 1 : 2;
   c10::DeviceGuard guard(counts.device());
@@ -621,7 +631,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> RouteMetadata(const at::Tensor& c
       ordered(blocks, stream, static_cast<uint8_t*>(counts.data_ptr()), static_cast<uint8_t*>(offsets.data_ptr()),
               static_cast<uint8_t*>(sizes.data_ptr()), static_cast<uint8_t*>(aux.data_ptr()),
               p, e, rank, stride, group, programs, bytes, row_stride, hidden_size,
-              bounds.max_source_tokens, bounds.max_receive_rows, bounds.top_k,
+              bounds.max_source_tokens, bounds.max_receive_rows, bounds.top_k, bounds.receive_percent,
               static_cast<uint8_t*>(logical_map.data_ptr()), bands);
       return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
     }
@@ -633,7 +643,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> RouteMetadata(const at::Tensor& c
     launch(blocks, stream, static_cast<uint8_t*>(counts.data_ptr()), static_cast<uint8_t*>(offsets.data_ptr()),
            static_cast<uint8_t*>(sizes.data_ptr()), aux.defined() ? static_cast<uint8_t*>(aux.data_ptr()) : nullptr,
            p, e, rank, stride, group, programs, bytes, row_stride, hidden_size,
-           bounds.max_source_tokens, bounds.max_receive_rows, bounds.top_k);
+           bounds.max_source_tokens, bounds.max_receive_rows, bounds.top_k, bounds.receive_percent);
     return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
   };
   at_npu::native::OpCommand::RunOpApi(parallel ? "HmcParallelRouteOffsets" : "HmcRouteOffsets", run);
@@ -654,17 +664,17 @@ std::tuple<OptionalTensor, OptionalTensor, OptionalTensor> RouteOffsetsAndSummar
 template <bool Parallel>
 std::tuple<at::Tensor, at::Tensor> BoundedRouteOffsets(
     const at::Tensor& payload, int64_t rank, int64_t ub, int64_t hidden_size,
-    int64_t max_source_tokens, int64_t max_receive_rows, int64_t top_k) {
+    int64_t max_source_tokens, int64_t max_receive_rows, int64_t top_k, int64_t receive_percent) {
   TORCH_CHECK(max_receive_rows > 0, "bounded route requires a positive receive limit");
   auto [offsets, sizes, unused] = RouteMetadata(payload, rank, ub, hidden_size, false,
-                                                {max_source_tokens, max_receive_rows, top_k}, Parallel);
+                                                {max_source_tokens, max_receive_rows, top_k, receive_percent}, Parallel);
   return {offsets, sizes};
 }
 
 template <bool Parallel, bool Split = false, bool Search = false, bool Spread = false>
 std::tuple<OptionalTensor, OptionalTensor, OptionalTensor> BoundedReplicaPlan(
     const at::Tensor& payload, const at::Tensor& nodes, const at::Tensor& edges,
-    int64_t rank, int64_t ub, int64_t cap, int64_t source_cap, int64_t top_k) {
+    int64_t rank, int64_t ub, int64_t cap, int64_t source_cap, int64_t top_k, int64_t receive_percent) {
   TORCH_CHECK(payload.dim() == 2 && payload.is_contiguous() && payload.scalar_type() == at::kInt,
               "bounded replica planning needs a contiguous INT32 count wire");
   const auto peers = payload.size(0), experts = payload.size(1) - 3;
@@ -672,6 +682,7 @@ std::tuple<OptionalTensor, OptionalTensor, OptionalTensor> BoundedReplicaPlan(
                   cap > 0 && cap <= INT32_MAX && source_cap > 0 && source_cap <= INT32_MAX &&
                   top_k > 0 && top_k <= experts,
               "invalid bounded replica topology");
+  CheckReceivePercent(receive_percent, peers, source_cap, top_k);
   TORCH_CHECK(nodes.dim() == 1 && nodes.size(0) == peers && edges.dim() == 2 &&
                   edges.size(0) == peers && edges.size(1) == peers &&
                   nodes.is_contiguous() && edges.is_contiguous() &&
@@ -734,7 +745,7 @@ std::tuple<OptionalTensor, OptionalTensor, OptionalTensor> BoundedReplicaPlan(
     launch(blocks, stream, static_cast<uint8_t*>(payload.data_ptr()), static_cast<uint8_t*>(nodes.data_ptr()),
            static_cast<uint8_t*>(edges.data_ptr()), compact ? nullptr : static_cast<uint8_t*>(wire.data_ptr()),
            static_cast<uint8_t*>(copies.data_ptr()), static_cast<uint8_t*>(mapping.data_ptr()),
-           peers, experts / peers, rank, cap, source_cap, top_k, words * 4);
+           peers, experts / peers, rank, cap, source_cap, top_k, receive_percent, words * 4);
     return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
   };
   const char* name = Search ? "HmcSearchReplicaPlan" :
@@ -749,11 +760,13 @@ std::tuple<OptionalTensor, OptionalTensor, OptionalTensor> BoundedReplicaPlan(
 template <bool Search, int32_t Bands = 0, bool Spread = false>
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> LogicalReplicaRoute(
     const at::Tensor& payload, const at::Tensor& nodes, const at::Tensor& edges,
-    int64_t rank, int64_t ub, int64_t cap, int64_t source_cap, int64_t top_k, int64_t hidden_size) {
+    int64_t rank, int64_t ub, int64_t cap, int64_t source_cap, int64_t top_k, int64_t hidden_size,
+    int64_t receive_percent) {
   auto [wire, copies, map] =
-      BoundedReplicaPlan<true, true, Search, Spread>(payload, nodes, edges, rank, ub, cap, source_cap, top_k);
+      BoundedReplicaPlan<true, true, Search, Spread>(payload, nodes, edges, rank, ub, cap, source_cap, top_k,
+                                                    receive_percent);
   auto [offsets, sizes, unused] = RouteMetadata(*wire, rank, ub, hidden_size, false,
-                                                {source_cap, cap, top_k}, true, *map, Bands);
+                                                {source_cap, cap, top_k, receive_percent}, true, *map, Bands);
   return {*wire, *copies, offsets, sizes};
 }
 
@@ -794,27 +807,33 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
   m.def("route_offsets_and_summary(Tensor payload, int rank, int ub, int hidden_size) -> "
         "(Tensor?, Tensor?, Tensor?)");
   m.def("bounded_route_offsets(Tensor payload, int rank, int ub, int hidden_size, "
-        "int max_source_tokens, int max_receive_rows, int top_k) -> (Tensor, Tensor)");
+        "int max_source_tokens, int max_receive_rows, int top_k, int receive_percent=0) -> (Tensor, Tensor)");
   m.def("parallel_bounded_route_offsets(Tensor payload, int rank, int ub, int hidden_size, "
-        "int max_source_tokens, int max_receive_rows, int top_k) -> (Tensor, Tensor)");
+        "int max_source_tokens, int max_receive_rows, int top_k, int receive_percent=0) -> (Tensor, Tensor)");
   m.def("bounded_replica_plan_k64(Tensor payload, Tensor nodes, Tensor edges, int rank, int ub, int cap, "
-        "int max_source_tokens, int top_k) -> (Tensor?, Tensor?, Tensor?)");
+        "int max_source_tokens, int top_k, int receive_percent=0) -> (Tensor?, Tensor?, Tensor?)");
   m.def("parallel_replica_plan_k64(Tensor payload, Tensor nodes, Tensor edges, int rank, int ub, int cap, "
-        "int max_source_tokens, int top_k) -> (Tensor?, Tensor?, Tensor?)");
+        "int max_source_tokens, int top_k, int receive_percent=0) -> (Tensor?, Tensor?, Tensor?)");
   m.def("split_replica_plan_k64(Tensor payload, Tensor nodes, Tensor edges, int rank, int ub, int cap, "
-        "int max_source_tokens, int top_k) -> (Tensor?, Tensor?, Tensor?)");
+        "int max_source_tokens, int top_k, int receive_percent=0) -> (Tensor?, Tensor?, Tensor?)");
   m.def("logical_replica_route_k64(Tensor payload, Tensor nodes, Tensor edges, int rank, int ub, int cap, "
-        "int max_source_tokens, int top_k, int hidden_size) -> (Tensor, Tensor, Tensor, Tensor)");
+        "int max_source_tokens, int top_k, int hidden_size, int receive_percent=0) "
+        "-> (Tensor, Tensor, Tensor, Tensor)");
   m.def("searched_replica_route_k64(Tensor payload, Tensor nodes, Tensor edges, int rank, int ub, int cap, "
-        "int max_source_tokens, int top_k, int hidden_size) -> (Tensor, Tensor, Tensor, Tensor)");
+        "int max_source_tokens, int top_k, int hidden_size, int receive_percent=0) "
+        "-> (Tensor, Tensor, Tensor, Tensor)");
   m.def("banded_replica_route_k64(Tensor payload, Tensor nodes, Tensor edges, int rank, int ub, int cap, "
-        "int max_source_tokens, int top_k, int hidden_size) -> (Tensor, Tensor, Tensor, Tensor)");
+        "int max_source_tokens, int top_k, int hidden_size, int receive_percent=0) "
+        "-> (Tensor, Tensor, Tensor, Tensor)");
   m.def("spread_replica_route_k64(Tensor payload, Tensor nodes, Tensor edges, int rank, int ub, int cap, "
-        "int max_source_tokens, int top_k, int hidden_size) -> (Tensor, Tensor, Tensor, Tensor)");
+        "int max_source_tokens, int top_k, int hidden_size, int receive_percent=0) "
+        "-> (Tensor, Tensor, Tensor, Tensor)");
   m.def("spread_banded_replica_route_k64(Tensor payload, Tensor nodes, Tensor edges, int rank, int ub, int cap, "
-        "int max_source_tokens, int top_k, int hidden_size) -> (Tensor, Tensor, Tensor, Tensor)");
+        "int max_source_tokens, int top_k, int hidden_size, int receive_percent=0) "
+        "-> (Tensor, Tensor, Tensor, Tensor)");
   m.def("prefixed_replica_route_k64(Tensor payload, Tensor nodes, Tensor edges, int rank, int ub, int cap, "
-        "int max_source_tokens, int top_k, int hidden_size) -> (Tensor, Tensor, Tensor, Tensor)");
+        "int max_source_tokens, int top_k, int hidden_size, int receive_percent=0) "
+        "-> (Tensor, Tensor, Tensor, Tensor)");
 }
 TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) {
   m.impl("route_offsets_and_summary", RouteOffsetsAndSummary);

@@ -42,16 +42,16 @@ extern "C" void HmcLaunchTopEight_arch3510(unsigned blocks, void*, uint8_t* outp
 extern "C" void HmcLaunchReplicaRouteMetadata_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
                                        int32_t, int32_t, int32_t,
                                        int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
-                                       int32_t source, int32_t bound, int32_t top_k) {
-  if (source || bound || top_k) throw std::logic_error("unexpected bounds for route_offsets");
+                                       int32_t source, int32_t bound, int32_t top_k, int32_t percent) {
+  if (source || bound || top_k || percent) throw std::logic_error("unexpected bounds for route_offsets");
   RecordLaunch(2201);
 }
 
 extern "C" void HmcLaunchReplicaRouteMetadata_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
                                        int32_t, int32_t, int32_t,
                                        int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
-                                       int32_t source, int32_t bound, int32_t top_k) {
-  if (source || bound || top_k) throw std::logic_error("unexpected bounds for route_offsets");
+                                       int32_t source, int32_t bound, int32_t top_k, int32_t percent) {
+  if (source || bound || top_k || percent) throw std::logic_error("unexpected bounds for route_offsets");
   RecordLaunch(3510);
 }
 
@@ -65,13 +65,15 @@ static void CheckStripes(int arch, uint8_t* rows, int32_t ep, int32_t e, int32_t
 
 extern "C" void HmcLaunchParallelRouteMetadata_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t* rows,
     int32_t ep, int32_t e, int32_t, int32_t, int32_t, int32_t, int32_t bytes, int32_t stride,
-    int32_t, int32_t source, int32_t bound, int32_t top_k) {
+    int32_t, int32_t source, int32_t bound, int32_t top_k, int32_t percent) {
+  if (percent != 175) throw std::logic_error("wrong stripe receive percentage");
   CheckStripes(2201, rows, ep, e, bytes, stride, source, bound, top_k);
 }
 
 extern "C" void HmcLaunchParallelRouteMetadata_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t* rows,
     int32_t ep, int32_t e, int32_t, int32_t, int32_t, int32_t, int32_t bytes, int32_t stride,
-    int32_t, int32_t source, int32_t bound, int32_t top_k) {
+    int32_t, int32_t source, int32_t bound, int32_t top_k, int32_t percent) {
+  if (percent != 175) throw std::logic_error("wrong stripe receive percentage");
   CheckStripes(3510, rows, ep, e, bytes, stride, source, bound, top_k);
 }
 
@@ -84,13 +86,15 @@ static void CheckLogical(int arch, uint8_t* rows, int ep, int e, int bytes, int 
 
 extern "C" void HmcLaunchLogicalRouteMetadata_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t* rows,
     int32_t ep, int32_t e, int32_t, int32_t, int32_t, int32_t, int32_t bytes, int32_t stride,
-    int32_t, int32_t, int32_t, int32_t, uint8_t* map, int32_t bands) {
+    int32_t, int32_t, int32_t, int32_t, int32_t percent, uint8_t* map, int32_t bands) {
+  if (percent != 200) throw std::logic_error("wrong logical receive percentage");
   CheckLogical(2201, rows, ep, e, bytes, stride, map, bands);
 }
 
 extern "C" void HmcLaunchLogicalRouteMetadata_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t* rows,
     int32_t ep, int32_t e, int32_t, int32_t, int32_t, int32_t, int32_t bytes, int32_t stride,
-    int32_t, int32_t, int32_t, int32_t, uint8_t* map, int32_t bands) {
+    int32_t, int32_t, int32_t, int32_t, int32_t percent, uint8_t* map, int32_t bands) {
+  if (percent != 200) throw std::logic_error("wrong logical receive percentage");
   CheckLogical(3510, rows, ep, e, bytes, stride, map, bands);
 }
 
@@ -101,7 +105,8 @@ extern "C" void HmcLaunchMxRouteSummary_arch3510(unsigned, void*, const int32_t*
 extern "C" void HmcLaunchBoundedReplicaPlan_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
                                                   uint8_t*, uint8_t*, uint8_t*,
                                                   int32_t, int32_t home, int32_t, int32_t,
-                                                  int32_t, int32_t, int32_t) {
+                                                  int32_t, int32_t, int32_t percent, int32_t) {
+  if (percent != 200) throw std::logic_error("wrong planner receive percentage");
   if (home != 1) throw std::logic_error("expected one home expert per rank");
   RecordLaunch(2201);
 }
@@ -109,55 +114,64 @@ extern "C" void HmcLaunchBoundedReplicaPlan_arch2201(unsigned, void*, uint8_t*, 
 extern "C" void HmcLaunchBoundedReplicaPlan_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
                                                   uint8_t*, uint8_t*, uint8_t*,
                                                   int32_t, int32_t home, int32_t, int32_t,
-                                                  int32_t, int32_t, int32_t) {
+                                                  int32_t, int32_t, int32_t percent, int32_t) {
+  if (percent != 200) throw std::logic_error("wrong planner receive percentage");
   if (home != 1) throw std::logic_error("expected one home expert per rank");
   RecordLaunch(3510);
 }
 
 extern "C" void HmcLaunchParallelReplicaPlan_arch2201(unsigned blocks, void*, uint8_t*, uint8_t*, uint8_t*,
-    uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) {
+    uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t percent, int32_t) {
+  if (percent != 200) throw std::logic_error("wrong planner receive percentage");
   if (blocks != 24) throw std::logic_error("expected 24 expert stripes");
   RecordLaunch(2201);
 }
 
 extern "C" void HmcLaunchParallelReplicaPlan_arch3510(unsigned blocks, void*, uint8_t*, uint8_t*, uint8_t*,
-    uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) {
+    uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t percent, int32_t) {
+  if (percent != 200) throw std::logic_error("wrong planner receive percentage");
   if (blocks != 24) throw std::logic_error("expected 24 expert stripes");
   RecordLaunch(3510);
 }
 
 extern "C" void HmcLaunchSplitReplicaPlan_arch2201(unsigned blocks, void*, uint8_t*, uint8_t*, uint8_t*,
-    uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) {
+    uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t percent, int32_t) {
+  if (percent != 200) throw std::logic_error("wrong planner receive percentage");
   if (blocks != 24) throw std::logic_error("expected split expert stripes");
   RecordLaunch(2201);
 }
 
 extern "C" void HmcLaunchSplitReplicaPlan_arch3510(unsigned blocks, void*, uint8_t*, uint8_t*, uint8_t*,
-    uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) {
+    uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t percent, int32_t) {
+  if (percent != 200) throw std::logic_error("wrong planner receive percentage");
   if (blocks != 24) throw std::logic_error("expected split expert stripes");
   RecordLaunch(3510);
 }
 
 extern "C" void HmcLaunchSpreadReplicaPlan_arch2201(unsigned blocks, void*, uint8_t*, uint8_t*, uint8_t*,
-    uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) {
+    uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t percent, int32_t) {
+  if (percent != 200) throw std::logic_error("wrong planner receive percentage");
   if (blocks != 24) throw std::logic_error("expected spread expert stripes");
   RecordLaunch(2201);
 }
 
 extern "C" void HmcLaunchSpreadReplicaPlan_arch3510(unsigned blocks, void*, uint8_t*, uint8_t*, uint8_t*,
-    uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) {
+    uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t percent, int32_t) {
+  if (percent != 200) throw std::logic_error("wrong planner receive percentage");
   if (blocks != 24) throw std::logic_error("expected spread expert stripes");
   RecordLaunch(3510);
 }
 
 extern "C" void HmcLaunchSearchReplicaPlan_arch2201(unsigned blocks, void*, uint8_t*, uint8_t*, uint8_t*,
-    uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) {
+    uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t percent, int32_t) {
+  if (percent != 200) throw std::logic_error("wrong planner receive percentage");
   if (blocks != 32) throw std::logic_error("expected 32 independent replica trials");
   RecordLaunch(2201);
 }
 
 extern "C" void HmcLaunchSearchReplicaPlan_arch3510(unsigned blocks, void*, uint8_t*, uint8_t*, uint8_t*,
-    uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) {
+    uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t percent, int32_t) {
+  if (percent != 200) throw std::logic_error("wrong planner receive percentage");
   if (blocks != 32) throw std::logic_error("expected 32 independent replica trials");
   RecordLaunch(3510);
 }
@@ -376,14 +390,15 @@ int main(int argc, char** argv) {
           result.scalar_type() != rows.scalar_type()) return 12;
     } else if (std::string(argv[3]) == "logical" || search || bands || spread) {
       using Ordered = std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>(
-          const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+          const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t, int64_t, int64_t, int64_t, int64_t,
+          int64_t, int64_t);
       auto name = spread && bands ? "hyper_multicore::spread_banded_replica_route_k64" :
                   spread ? "hyper_multicore::spread_replica_route_k64" :
                   bands ? "hyper_multicore::banded_replica_route_k64" :
                   search ? "hyper_multicore::searched_replica_route_k64" : "hyper_multicore::logical_replica_route_k64";
       auto op = c10::Dispatcher::singleton().findSchemaOrThrow(name, "").typed<Ordered>();
       auto [wire, copies, off, sz] = op.redispatch(key, at::zeros({64, 387}, options), at::zeros({64}, options),
-          at::ones({64, 64}, options), 0, 253952, 65536, 4096, 8, 5120);
+          at::ones({64, 64}, options), 0, 253952, 65536, 4096, 8, 5120, 200);
       const int stride = bands ? 512 : 448;
       if (wire.size(1) != 451 || copies.numel() != 64 || off.numel() != 2 * (4 * stride + 7) ||
           sz.numel() != 4 * stride) return 11;
@@ -398,22 +413,22 @@ int main(int argc, char** argv) {
       if (out.numel() != 32769 || out.scalar_type() != at::kInt) return 13;
     } else if (std::string(argv[3]) == "offsets") {
       using Route = std::tuple<at::Tensor, at::Tensor>(const at::Tensor&, int64_t, int64_t, int64_t,
-                                                       int64_t, int64_t, int64_t);
+                                                       int64_t, int64_t, int64_t, int64_t);
       auto route = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::parallel_bounded_route_offsets", "")
                        .typed<Route>();
       auto wire = at::zeros({64, 848}, options).narrow(1, 0, 835);
-      auto [offsets, sizes] = route.redispatch(key, wire, 63, 32768, 5120, 4096, 65536, 8);
+      auto [offsets, sizes] = route.redispatch(key, wire, 63, 32768, 5120, 4096, 65536, 8, 175);
       if (offsets.numel() != 2 * (4 * 832 + 13) || sizes.numel() != 4 * 832) return 11;
     } else if (std::string(argv[3]) == "replica" || parallel) {
       using Output = std::tuple<c10::optional<at::Tensor>, c10::optional<at::Tensor>, c10::optional<at::Tensor>>;
       using Plan = Output(const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t,
-                          int64_t, int64_t, int64_t, int64_t);
+                          int64_t, int64_t, int64_t, int64_t, int64_t);
       auto name = parallel ? "hyper_multicore::parallel_replica_plan_k64" : "hyper_multicore::bounded_replica_plan_k64";
       if (split) name = "hyper_multicore::split_replica_plan_k64";
       auto plan = c10::Dispatcher::singleton().findSchemaOrThrow(name, "").typed<Plan>();
       const auto peers = parallel ? 64 : 2;
       auto [wire, copies, map] = plan.redispatch(key, at::zeros({peers, parallel ? 387 : 5}, options),
-          at::zeros({peers}, options), at::ones({peers, peers}, options), 0, 253952, 32, 16, 1);
+          at::zeros({peers}, options), at::ones({peers, peers}, options), 0, 253952, 32, 16, 1, 200);
       if (parallel && (!wire || wire->size(1) != 451 || wire->stride(0) != 464 ||
                        !copies || copies->numel() != 64 || !map || map->numel() != (split ? 5 : 3) * 384)) return 10;
     } else {

@@ -557,9 +557,10 @@ def test_logical_device_route_keeps_map_private(monkeypatch):
     planner = MXDeviceReplicaRoute.__new__(MXDeviceReplicaRoute)
     planner.native_inputs = ("nodes", "edges", 253952, 4096, 8)
     planner.cap = 65536
+    planner.receive_percent = 200
 
     def render(*args):
-        assert args == ("payload", "nodes", "edges", 31, 253952, 65536, 4096, 8, 5120)
+        assert args == ("payload", "nodes", "edges", 31, 253952, 65536, 4096, 8, 5120, 200)
         return "wire", "copies", "offsets", "sizes"
 
     monkeypatch.setattr(ops, "logical_replica_route", render)
@@ -841,6 +842,7 @@ def test_search_requires_logical_wire_and_uses_matching_operator(monkeypatch):
     planner = object.__new__(MXDeviceReplicaRoute)
     planner.native_inputs = "nodes", "edges", 253952, 4096, 8
     planner.cap = 65536
+    planner.receive_percent = 200
     monkeypatch.setattr(ops, "logical_replica_route", lambda *args, search=False: search)
     assert planner.prepare_logical("payload", 31, 5120)
     monkeypatch.setenv("HYPER_MULTICORE_A5_MX_REPLICA_SHARE", "multi_owner_fill")

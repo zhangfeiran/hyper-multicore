@@ -251,7 +251,10 @@ class MXPlacementResources:
         workspace = parent.workspace
         if self._bounded_route is None:
             if self.fixed_replica_experts is None:
-                self._bounded_route = MXDeviceReplicaRoute(spec, self.nodes, hidden.device, mte_edges=self.mte_edges)
+                self._bounded_route = MXDeviceReplicaRoute(
+                    spec, self.nodes, hidden.device, mte_edges=self.mte_edges,
+                    receive_percent=self.receive_capacity_percent,
+                )
             else:
                 self._bounded_route = MXFixedReplicaRoute(self.fixed_replica_experts, spec, hidden.device)
         planner = self._bounded_route
@@ -327,10 +330,12 @@ class MXPlacementResources:
             else:
                 virtual_wire, virtual_ids = planner.prepare(gathered, flat_ids, inverse, spec.rank_id)
                 copies = planner.copies
-            metadata = route._bounded_route_metadata(virtual_wire, active_spec, tokens)
+            metadata = route._bounded_route_metadata(
+                virtual_wire, active_spec, tokens, receive_percent=self.receive_capacity_percent or 0,
+            )
         if invalid:
             stream.synchronize()
-            raise RuntimeError("Input exceeds max_source_tokens or has invalid MegaMoe route participation")
+            raise RuntimeError("Input exceeds device_route_token_bound or has invalid MegaMoe route participation")
         cap = spec.max_receive_rows
         placement = _LoweredPlacement(
             virtual_ids=None if logical else virtual_ids.view_as(ids),

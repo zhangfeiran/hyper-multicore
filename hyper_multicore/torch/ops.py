@@ -1132,22 +1132,23 @@ def route_offsets_and_summary(
 def bounded_route_offsets(
     payload: torch.Tensor, rank: int, ub_bytes: int, hidden_size: int,
     max_source_tokens: int, max_receive_rows: int, top_k: int,
-    *, parallel: bool = False,
+    *, parallel: bool = False, receive_percent: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Validate the route and produce row and element descriptors on the device."""
     _load_native()
     if parallel:
         return torch.ops.hyper_multicore.parallel_bounded_route_offsets(
-            payload, rank, ub_bytes, hidden_size, max_source_tokens, max_receive_rows, top_k,
+            payload, rank, ub_bytes, hidden_size, max_source_tokens, max_receive_rows, top_k, receive_percent,
         )
     return torch.ops.hyper_multicore.bounded_route_offsets(
-        payload, rank, ub_bytes, hidden_size, max_source_tokens, max_receive_rows, top_k,
+        payload, rank, ub_bytes, hidden_size, max_source_tokens, max_receive_rows, top_k, receive_percent,
     )
 
 
 def logical_replica_route(
     payload: torch.Tensor, nodes: torch.Tensor, edges: torch.Tensor, rank: int, ub_bytes: int,
-    max_receive_rows: int, max_source_tokens: int, top_k: int, hidden_size: int, *, search: bool = False,
+    max_receive_rows: int, max_source_tokens: int, top_k: int, hidden_size: int,
+    receive_percent: int = 0, *, search: bool = False,
     bands: bool = False, spread: bool = False, prefix: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Render a split plan and its offsets for a buffer sorted by logical expert."""
@@ -1163,7 +1164,7 @@ def logical_replica_route(
              torch.ops.hyper_multicore.searched_replica_route_k64 if search else
              torch.ops.hyper_multicore.logical_replica_route_k64)
     return route(
-        payload, nodes, edges, rank, ub_bytes, max_receive_rows, max_source_tokens, top_k, hidden_size,
+        payload, nodes, edges, rank, ub_bytes, max_receive_rows, max_source_tokens, top_k, hidden_size, receive_percent,
     )
 
 
@@ -1177,7 +1178,7 @@ def replica_slot_ids(
 
 def bounded_replica_plan(
     payload: torch.Tensor, nodes: torch.Tensor, edges: torch.Tensor, rank: int, ub_bytes: int,
-    max_receive_rows: int, max_source_tokens: int, top_k: int,
+    max_receive_rows: int, max_source_tokens: int, top_k: int, receive_percent: int = 0,
     *, parallel: bool = False, split: bool = False,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """Return wire, copies and local map, or None, copies and per-guest prefixes in compact mode."""
@@ -1186,12 +1187,12 @@ def bounded_replica_plan(
         if not parallel:
             raise ValueError("Two guest cuts require the parallel source renderer")
         return torch.ops.hyper_multicore.split_replica_plan_k64(
-            payload, nodes, edges, rank, ub_bytes, max_receive_rows, max_source_tokens, top_k,
+            payload, nodes, edges, rank, ub_bytes, max_receive_rows, max_source_tokens, top_k, receive_percent,
         )
     if parallel:
         return torch.ops.hyper_multicore.parallel_replica_plan_k64(
-            payload, nodes, edges, rank, ub_bytes, max_receive_rows, max_source_tokens, top_k,
+            payload, nodes, edges, rank, ub_bytes, max_receive_rows, max_source_tokens, top_k, receive_percent,
         )
     return torch.ops.hyper_multicore.bounded_replica_plan_k64(
-        payload, nodes, edges, rank, ub_bytes, max_receive_rows, max_source_tokens, top_k,
+        payload, nodes, edges, rank, ub_bytes, max_receive_rows, max_source_tokens, top_k, receive_percent,
     )
