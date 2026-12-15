@@ -85,10 +85,17 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
     }
     // Reserved merge lanes still participate in the ordinary entry handshake.
     this->Process(recorder);
+#if !defined(__DAV_C220_CUBE__) && !defined(__DAV_CUBE__)
+    ReturnReplicaGradients();
+#endif
 #else
     this->Process();
 #endif
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201 || __NPU_ARCH__ == 3510) && !defined(__DAV_C220_CUBE__) && !defined(__DAV_CUBE__)
+  }
+
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201 || __NPU_ARCH__ == 3510) && \
+    !defined(__DAV_C220_CUBE__) && !defined(__DAV_CUBE__)
+  __aicore__ inline void ReturnReplicaGradients() {
     const auto first = gradient_bands_[0];
     if (first == nullptr || worker_id_ % VECTOR_WORKER_STRIDE != 0) return;
     const uint32_t worker = worker_id_ / VECTOR_WORKER_STRIDE;
@@ -123,8 +130,8 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
         MulticoreMoE::WaitReplicaGradientAcks(gradient_bands_[projection], ep, trace);
       }
     }
-#endif
   }
+#endif
 
   __aicore__ inline void ExecuteComputeKernel(TaskDesc task_desc) {
     if (!IsMoeTaskOptionsValid(task_desc, WORKSPACE_IDX)) AscendC::Trap();

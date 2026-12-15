@@ -42,6 +42,43 @@ __aicore__ inline void RunStandardGmm(const Problem& p, GM_ADDR a, GM_ADDR b, GM
   AscendC::PipeBarrier<PIPE_ALL>();
 }
 
+// A TN task writes to the public home gradient or the symmetric guest slot.
+// Do not form a pointer beyond the public output when resolving a guest.
+template <class Output>
+__aicore__ inline GM_ADDR ResolveOutput(const Output& output, GM_ADDR* inputs, const Problem& p,
+                                       uint32_t expert, uint32_t output_bytes,
+                                       const __gm__ MulticoreMoE::ReplicaGradientBandRecord* gradient) {
+  if (output.data_type != output_bytes) AscendC::Trap();
+  auto home = inputs[output.input_position];
+  if (gradient == nullptr) return home + p.c * output_bytes;
+  if (output_bytes != sizeof(float) || gradient->bands != 1 ||
+      p.m * p.n != gradient->rows * gradient->columns) AscendC::Trap();
+  if (expert < gradient->home) return home + p.c * sizeof(float);
+  const uint32_t slot = expert - gradient->home;
+  if (slot >= gradient->slots) {
+    if (p.k != 0) AscendC::Trap();
+    return nullptr;  // A wider shared graph can contain unused padding.
+  }
+  return reinterpret_cast<GM_ADDR>(gradient->guest + slot * p.m * p.n * sizeof(float));
+}
+
+__aicore__ inline void ClearEmptyPartial(GM_ADDR c, uint64_t words, uint32_t lane, uint32_t cores,
+                                        uint32_t expert,
+                                        const __gm__ MulticoreMoE::ReplicaGradientBandRecord* gradient) {
+  if (gradient != nullptr) {
+    // The launch stream prezeros empty homes. Only assigned guests have remote readers.
+    if (expert < gradient->home ||
+        MulticoreMoE::GradientBandGuestOwners(gradient)[expert - gradient->home] == UINT64_MAX) return;
+  }
+  AscendC::GlobalTensor<uint32_t> output;
+  output.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(c), words);
+  for (uint64_t line = lane; line < (words + 31) / 32; line += cores) {
+    for (uint64_t i = line * 32; i < (line + 1) * 32 && i < words; ++i) output.SetValue(i, 0);
+    AscendC::DataCacheCleanAndInvalid<uint32_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
+                                     AscendC::DcciDst::CACHELINE_OUT>(output[line * 32]);
+  }
+}
+
 template <class WeightOutput = bfloat16_t, class Task>
 __aicore__ inline void ExecuteGmmTask(const Task& task, GM_ADDR* inputs, uint32_t cores,
                                       const TCubeTiling& tiling,
@@ -66,56 +103,27 @@ __aicore__ inline void ExecuteGmmTask(const Task& task, GM_ADDR* inputs, uint32_
   }
   // TN writes partial dW; NN/NT retain the activation output dtype.
   const uint32_t output_bytes = ta ? sizeof(WeightOutput) : sizeof(bfloat16_t);
-  if (task.outputs[0].data_type != output_bytes) AscendC::Trap();
-  auto c = inputs[task.outputs[0].input_position];
-  GM_ADDR completion = nullptr;
-  if (ta && gradient != nullptr) {
-    if (output_bytes != sizeof(float) || gradient->bands != 1 ||
-        p.m * p.n != gradient->rows * gradient->columns) AscendC::Trap();
-    if (expert >= gradient->home) {
-      const uint32_t slot = expert - gradient->home;
-      if (slot >= gradient->slots) {
-        if (start != end) AscendC::Trap();
-        return;  // A wider shared graph can contain unused padding.
-      }
-      c = reinterpret_cast<GM_ADDR>(gradient->guest + slot * p.m * p.n * sizeof(float));
-    } else {
-      c += p.c * output_bytes;
-    }
-    const auto flags = MulticoreMoE::GradientBandExpertFlags(gradient, expert, cores);
-    completion = reinterpret_cast<GM_ADDR>(flags + lane * MulticoreRuntime::kReplicaFlagLineBytes);
-  } else {
-    c += p.c * output_bytes;
-  }
+  if (!ta) gradient = nullptr;
+  auto c = ResolveOutput(task.outputs[0], inputs, p, expert, output_bytes, gradient);
+  if (c == nullptr) return;
   if (start == end) {
-    // The launch stream has already initialized empty home gradients.
-    // Only a guest with an owner can have its partial read remotely.
-    const bool needs_zero = ta && (gradient == nullptr ||
-        (expert >= gradient->home &&
-         MulticoreMoE::GradientBandGuestOwners(gradient)[expert - gradient->home] != UINT64_MAX));
-    if (needs_zero) {
-      AscendC::GlobalTensor<uint32_t> output;
-      const uint64_t words = p.m * p.n * output_bytes / sizeof(uint32_t);
-      output.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(c), words);
-      for (uint64_t line = lane; line < (words + 31) / 32; line += cores) {
-        for (uint64_t i = line * 32; i < (line + 1) * 32 && i < words; ++i) output.SetValue(i, 0);
-        AscendC::DataCacheCleanAndInvalid<uint32_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
-                                         AscendC::DcciDst::CACHELINE_OUT>(output[line * 32]);
-      }
-    }
-    if (completion != nullptr) MulticoreRuntime::PublishReplicaEpoch(completion, gradient->epoch);
-    return;
-  }
-  AscendC::AscendCUtils::SetOverflow(1);
-  if (ta) {
-    RunStandardGmm<asc::te::dn_ext_layout_ptn, asc::te::nd_ext_layout_ptn, WeightOutput>(
-        p, a, b, c, lane, cores, expert);
-  } else if (tb) {
-    RunStandardGmm<asc::te::nd_ext_layout_ptn, asc::te::dn_ext_layout_ptn>(p, a, b, c, lane, cores, expert);
+    if (ta) ClearEmptyPartial(c, p.m * p.n * output_bytes / sizeof(uint32_t), lane, cores, expert, gradient);
   } else {
-    RunStandardGmm<asc::te::nd_ext_layout_ptn, asc::te::nd_ext_layout_ptn>(p, a, b, c, lane, cores, expert);
+    AscendC::AscendCUtils::SetOverflow(1);
+    if (ta) {
+      RunStandardGmm<asc::te::dn_ext_layout_ptn, asc::te::nd_ext_layout_ptn, WeightOutput>(
+          p, a, b, c, lane, cores, expert);
+    } else if (tb) {
+      RunStandardGmm<asc::te::nd_ext_layout_ptn, asc::te::dn_ext_layout_ptn>(p, a, b, c, lane, cores, expert);
+    } else {
+      RunStandardGmm<asc::te::nd_ext_layout_ptn, asc::te::nd_ext_layout_ptn>(p, a, b, c, lane, cores, expert);
+    }
   }
-  // RunStandardGmm drains the GM stores before publishing this logical Cube's full-K result.
-  if (completion != nullptr) MulticoreRuntime::PublishReplicaEpoch(completion, gradient->epoch);
+  if (gradient != nullptr) {
+    // RunStandardGmm drains the GM stores before publishing this Cube's full-K result.
+    const auto flags = MulticoreMoE::GradientBandExpertFlags(gradient, expert, cores);
+    auto completion = reinterpret_cast<GM_ADDR>(flags + lane * MulticoreRuntime::kReplicaFlagLineBytes);
+    MulticoreRuntime::PublishReplicaEpoch(completion, gradient->epoch);
+  }
 }
 }  // namespace MulticoreBf16
