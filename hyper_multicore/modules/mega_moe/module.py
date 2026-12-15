@@ -821,11 +821,9 @@ class MegaMoeExperts(MulticoreModule):
             if bounded:
                 prepare_local = partial(resources.prepare_bounded_shared, hidden_flat, shared_tilings)
         if framework_callbacks:
+            if self._planner is not None and self.precision == "mxfp8":
+                raise ValueError("MXFP8 replica execution owns its gradient and saved activation storage")
             shared["framework_callbacks"] = framework_callbacks
-        if self._planner is not None and self.precision == 'mxfp8':
-            if framework_callbacks:
-                raise ValueError('MXFP8 replica execution owns its gradient and saved activation storage')
-            shared['training'] = self.training
         with prepare_expert_invocation(
             hidden_flat, topk_ids, topk_weights, tokens_per_expert, weights, resources,
             weight_error=weight_error, tiling_error=tiling_error, planner=self._planner,

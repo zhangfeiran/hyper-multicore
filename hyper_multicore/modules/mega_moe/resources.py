@@ -246,7 +246,7 @@ class _MegaMoeExecutionResources:
                 self.placement.dedicated_bank,
                 self.placement.replica_slots_per_rank,
                 self.placement.receive_capacity_percent,
-                self.placement.cross_node_cost,
+                None if self.spec.device_replica_planner else self.placement.cross_node_cost,
             )
         )
         return (

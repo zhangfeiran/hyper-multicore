@@ -204,3 +204,32 @@ int main() {
     binary = tmp_path / "flags"
     subprocess.run(["g++", "-std=c++17", "-I", header.parent, source, "-o", binary], check=True)
     subprocess.run([binary], check=True)
+
+
+def test_device_placement_invocation_and_lifecycle():
+    """Run the public invocation and teardown contracts up to the first device operation."""
+    from types import SimpleNamespace
+    import torch
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_adapter import MXPlacementResources
+    from hyper_multicore.modules.mega_moe.resources import _MegaMoeExecutionResources
+    from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
+
+    options = MegaMoeTuningOptions(route_mode="bounded_device", device_route_token_bound=256,
+                                   expert_placement=HotReplicaPlanner(receive_capacity_percent=200))
+    with closing(_mx_experts(options)) as layer:
+        spec = MegaMoeSpec(local_num_tokens=256, hidden_size=512, intermediate_size=256, num_experts=24,
+                           top_k=8, initial_capacity_factor=4.0, receive_capacity=4096, ep_size=4, ep_group=None,
+                           rank_id=0, num_cube_cores=32, precision="mxfp8", device_replica_planner=True)
+        parent = SimpleNamespace(spec=spec)
+        parent.placement = MXPlacementResources(parent, replica_slots_per_rank=2, dedicated_bank=False,
+                                                 receive_capacity_percent=200, rank_nodes=(0,) * 4, mte_edges=())
+        x = torch.empty(1, 512)
+        with (patch.object(layer, "_prepare_forward_inputs", return_value=(x, False, None)),
+              patch.object(torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: False), create=True),
+              patch.object(layer, "_get_execution_resources", return_value=parent),
+              patch.object(parent.placement, "prepare_route", autospec=True) as prepare):
+            with layer._prepare_invocation(x, None, x, None, (x, x)) as (_, resources, route):
+                assert resources is parent and route is prepare.return_value
+            prepare.assert_called_once()
+        assert _MegaMoeExecutionResources.lifecycle_signature(parent)[1] == (False, 2, 200, None)
+        parent.placement.close()
