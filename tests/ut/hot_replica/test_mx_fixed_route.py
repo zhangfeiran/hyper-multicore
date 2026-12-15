@@ -35,6 +35,23 @@ def test_fixed_replica_spills_the_exact_source_suffix():
         assert virtual_wire[:, 3:].view(4, 4, 3).sum(dim=(0, 2)).tolist() == [256, 192, 64, 128]
 
 
+def test_live_receive_limit_tracks_variable_lengths_and_uses_ceiling():
+    """One executor, two unequal sources. Both peaks fit the static reservation."""
+    spec = SimpleNamespace(local_experts=2, ep_size=2, num_experts=4, max_receive_rows=341)
+    route = MXDeviceReplicaRoute(spec, (0, 0), "cpu", receive_percent=133)
+    for peak in (129, 153, 129):
+        # ceil(193 * 133 / 200) = 129. Only the second call must split expert 0.
+        counts = torch.tensor([[53, 9, 20, 0], [peak - 75, 13, 0, 173 - peak]], dtype=torch.int32)
+        wire = torch.zeros(2, 7, dtype=torch.int32)
+        wire[:, 1] = counts.sum(1)
+        wire[:, 3:] = counts
+        ids = torch.arange(4).repeat_interleave(counts[0]).int()
+        result, _, copies = route.prepare(wire, ids, torch.arange(ids.numel()).int(), 0)
+        assert copies.flatten().tolist() == [-1, -1 if peak == 129 else 0]
+        loads = result[:, 3:].view(2, 2, 3).sum((0, 2))
+        assert loads.sum() == 193 and loads.max() <= 129
+
+
 def test_device_planner_changes_weight_and_gradient_edges_with_route():
     """Rotate donor and guest while keeping the executor's physical width."""
     spec = SimpleNamespace(local_experts=2, ep_size=4, num_experts=8, max_receive_rows=256)

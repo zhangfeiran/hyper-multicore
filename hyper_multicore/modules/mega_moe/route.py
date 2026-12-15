@@ -1286,7 +1286,7 @@ def _prepare_bounded_route(
 
 
 def _bounded_route_metadata(
-    gathered: torch.Tensor, spec: MegaMoeSpec, tokens: int, *, receive_percent: int = 0,
+    gathered: torch.Tensor, spec: MegaMoeSpec, tokens: int, *, receive_percent: int | None = None,
 ) -> RouteMetadata:
     """Compute exact descriptors while checking every source and destination on the device."""
     parallel = spec.architecture == 3510 and os.getenv("HYPER_MULTICORE_A5_MX_PARALLEL_OFFSETS", "0") == "1"
@@ -1294,7 +1294,7 @@ def _bounded_route_metadata(
     ub = _packed_route_ub(gathered, spec, header=3, **options)
     if ub is None:
         raise RuntimeError("Bounded device route metadata does not fit this NPU's UB")
-    if receive_percent:
+    if receive_percent is not None:
         options["receive_percent"] = receive_percent
     offsets, sizes = multicore_ops.bounded_route_offsets(
         gathered, spec.rank_id, ub, spec.hidden_size, spec.max_local_num_tokens, spec.max_receive_rows, spec.top_k,

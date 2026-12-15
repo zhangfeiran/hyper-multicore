@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the boundary between indexed and replica launches without a device."""
 import subprocess
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,7 +12,96 @@ from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions
 from hyper_multicore.experimental import HotReplicaPlanner, MegaMoeSchedulerOptions, MegaMoeTuningOptions
 from hyper_multicore.modules.mega_moe import module
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import launch_contract
+from hyper_multicore.modules.mega_moe.module import _MXRouteReplayOptions
+from hyper_multicore.modules.mega_moe.spec import _initial_receive_capacity
 from tests.common.native_sources import native_source
+
+
+def _resolved(layer):
+    # Inspect the same private specification and launch backend for each mode.
+    spec = layer._resource_group.specification  # pylint: disable=protected-access
+    replica = layer._backend.__name__.endswith(".replica_backend")  # pylint: disable=protected-access
+    return spec, replica
+
+
+def _mx_experts(tuning):
+    with patch.object(module, "_resolve_ep_size", return_value=4):
+        return MegaMoeExperts(
+            hidden_size=512, intermediate_size=256, num_experts=24, top_k=8, precision="mxfp8",
+            numerics_options=MegaMoeNumericsOptions(
+                apply_probs_before_fc2=True, partial_weight_grad_dtype="float32"),
+            tuning_options=tuning,
+        )
+
+
+@pytest.mark.parametrize("name", [
+    "max_source_tokens", "max_receive_rows", "device_replica_planner", "fixed_replica_experts", "fix_router",
+])
+def test_device_replica_test_controls_are_not_public(name):
+    """Keep internal replay settings out of the experimental API."""
+    with pytest.raises(TypeError, match=name):
+        MegaMoeTuningOptions(**{name: 1})
+
+
+@pytest.mark.parametrize("placement", [None, HotReplicaPlanner(), HotReplicaPlanner(receive_capacity_percent=200)])
+def test_exact_push_keeps_dynamic_storage_with_or_without_placement(placement):
+    """A host planner can still use an explicit percentage with dynamic storage."""
+    with closing(_mx_experts(MegaMoeTuningOptions(dispatch_mode="push", expert_placement=placement))) as layer:
+        spec, replica = _resolved(layer)
+        assert spec["route_mode"] == "exact" and spec["auto_tokens"]
+        assert spec["hot_replica"] == (placement is not None)
+        assert not spec["device_replica_planner"]
+        assert spec["max_receive_rows"] is None and spec["max_local_num_tokens"] is None
+        assert replica == (placement is not None)
+
+
+@pytest.mark.parametrize("bound, planner, error", [
+    (4096, None, "indexed MXFP8 Push"),
+    (None, HotReplicaPlanner(receive_capacity_percent=200), "device_route_token_bound"),
+    (True, HotReplicaPlanner(receive_capacity_percent=200), "positive integer"),
+    (0, HotReplicaPlanner(receive_capacity_percent=200), "positive integer"),
+    (2**22, HotReplicaPlanner(receive_capacity_percent=200), "INT32 route limit"),
+    (4096, HotReplicaPlanner(), "receive_capacity_percent"),
+    (4096, HotReplicaPlanner(receive_capacity_percent=None), "receive_capacity_percent"),
+    (4096, HotReplicaPlanner(receive_capacity_percent=2**31), "receive_capacity_percent"),
+    (4096, HotReplicaPlanner(receive_capacity_percent=2**30), "receive capacity"),
+    (4096, HotReplicaPlanner(replica_slots_per_rank=2, receive_capacity_percent=200), "replica_slots_per_rank"),
+    (4096, HotReplicaPlanner(cross_node_cost=2, receive_capacity_percent=200), "cross_node_cost"),
+])
+def test_bounded_mx_rejects_unsupported_configuration_before_allocation(bound, planner, error):
+    """Reject impossible bounds and unsupported planner policies at construction."""
+    tuning = MegaMoeTuningOptions(dispatch_mode="push", route_mode="bounded_device",
+                                  device_route_token_bound=bound, expert_placement=planner)
+    with pytest.raises(ValueError, match=error):
+        _mx_experts(tuning)
+
+
+def test_bounded_mx_does_not_plan_against_padded_storage():
+    """Only the allocation rounds up to the tile size."""
+    tuning = MegaMoeTuningOptions(
+        route_mode="bounded_device", device_route_token_bound=127,
+        expert_placement=HotReplicaPlanner(receive_capacity_percent=133),
+    )
+    with closing(_mx_experts(tuning)) as layer:
+        spec, replica = _resolved(layer)
+        assert replica and spec["replica_slots_per_rank"] == 1
+        assert spec["max_local_num_tokens"] == 127 and spec["local_num_tokens"] == 128
+        assert spec["max_receive_rows"] == 1352  # ceil(127 * 8 * 1.33)
+        assert _initial_receive_capacity(spec) == 1408
+
+
+@pytest.mark.parametrize("copies", [None, (-1, -1, -1, 0)])
+def test_internal_route_replay_keeps_its_absolute_limit(copies):
+    """Preserve the internal fixed and home-only replay modes."""
+    tuning = _MXRouteReplayOptions(
+        device_route_token_bound=128, max_receive_rows=2400, fixed_replica_experts=copies,
+    )
+    with closing(_mx_experts(tuning)) as layer:
+        spec, replica = _resolved(layer)
+        assert spec["fixed_replica_experts"] == copies
+        assert spec["hot_replica"] == (copies is not None)
+        assert spec["max_receive_rows"] == 2400 and not spec["device_replica_planner"]
+        assert replica
 
 
 def test_bounded_replica_push_keeps_fifo():
@@ -27,13 +117,13 @@ def test_bounded_replica_push_keeps_fifo():
                 scheduler=MegaMoeSchedulerOptions(prioritize_routed_backward=True)),
         )
     try:
-        spec = experts._resource_group.specification  # pylint: disable=protected-access
+        spec, replica = _resolved(experts)
         assert spec["hot_replica"] and spec["dispatch_mode"] == "push"
         assert spec["replica_slots_per_rank"] == 1 and spec["ready_depth"] == 0
         assert spec["max_local_num_tokens"] == spec["device_route_token_bound"] == 4096
         assert spec["max_receive_rows"] == 65536 and spec["device_replica_planner"]
         assert not spec["udma_dual_qp"] and not spec["pair_peer_puts"]
-        assert experts._backend.__name__.endswith(".replica_backend")  # pylint: disable=protected-access
+        assert replica
     finally:
         experts.close()
 

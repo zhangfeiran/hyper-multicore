@@ -53,7 +53,6 @@ from .transport import requested_transport
 from .schedule import resolve_compute_split, resolve_shared_stage_endpoints, validate_schedule_options
 
 
-
 @dataclass(frozen=True, kw_only=True)
 class _MXRouteReplayOptions(MegaMoeTuningOptions):
     """Internal fixture for bounded home-only or fixed-placement route replays."""
@@ -236,20 +235,25 @@ def _resolve_route_options(tuning, precision, options):
     # pylint: disable-next=unidiomatic-typecheck
     if bound is not None and (type(bound) is not int or bound <= 0):
         raise ValueError("device_route_token_bound must be a positive integer")
-    replay = isinstance(tuning, _MXRouteReplayOptions)
-    if not options["hot_replica"] and not replay:
-        indexed = tuning.dispatch_mode == "push" and tuning.forward_dispatch_dtype == "mxfp8"
-        if bound is not None and not indexed:
-            raise ValueError("device_route_token_bound requires indexed MXFP8 Push or MXFP8 HotReplica")
-        if tuning.dispatch_mode != "pull" and not indexed:
-            raise ValueError("Device routing requires Pull, indexed MXFP8 Push or MXFP8 HotReplica")
+    if options["hot_replica"] or isinstance(tuning, _MXRouteReplayOptions):
+        _resolve_bounded_placement(tuning, precision, options)
         return
+    indexed = tuning.dispatch_mode == "push" and tuning.forward_dispatch_dtype == "mxfp8"
+    if bound is not None and not indexed:
+        raise ValueError("device_route_token_bound requires indexed MXFP8 Push or MXFP8 HotReplica")
+    if tuning.dispatch_mode != "pull" and not indexed:
+        raise ValueError("Device routing requires Pull, indexed MXFP8 Push or MXFP8 HotReplica")
+
+
+def _resolve_bounded_placement(tuning, precision, options):
+    """Bind MXFP8 placement to its source bound and live receive policy."""
+    bound = tuning.device_route_token_bound
     if precision != "mxfp8":
         raise ValueError("Bounded HotReplica requires Ascend950 MXFP8 Push")
     if bound is None:
         raise ValueError("Bounded MXFP8 HotReplica requires device_route_token_bound")
     options.update(local_num_tokens=_align_capacity(bound), max_local_num_tokens=bound)
-    if replay:
+    if isinstance(tuning, _MXRouteReplayOptions):
         options.update(max_receive_rows=tuning.max_receive_rows,
                        fixed_replica_experts=tuning.fixed_replica_experts)
         return
@@ -263,6 +267,18 @@ def _resolve_route_options(tuning, precision, options):
     options.update(replica_slots_per_rank=1, device_replica_planner=True)
 
 
+def _validate_replay_copies(copies, experts, peers):
+    """Accept only disjoint owner and guest pairs for fixed route replay."""
+    if (not isinstance(copies, tuple) or len(copies) != peers
+            or any(not isinstance(expert, int) or isinstance(expert, bool) or not -1 <= expert < experts
+                   for expert in copies)):
+        raise ValueError("fixed_replica_experts requires one logical expert ID or -1 per EP rank")
+    guests = {rank for rank, expert in enumerate(copies) if expert >= 0}
+    owners = {copies[guest] // (experts // peers) for guest in guests}
+    if not guests or len(owners) != len(guests) or guests & owners:
+        raise ValueError("Fixed replicas require distinct owners and guests with at most one edge each")
+
+
 def _resolve_mx_receive_bound(specification):
     """Reserve the full input ceiling. The device enforces the unpadded limit on live counts."""
     tokens = specification["device_route_token_bound"]
@@ -273,8 +289,11 @@ def _resolve_mx_receive_bound(specification):
     if specification["device_replica_planner"]:
         percent = specification["receive_capacity_percent"]
         specification["max_receive_rows"] = receive_limit(percent, tokens * top_k, 1)
+    copies = specification["fixed_replica_experts"]
+    if copies is not None:
+        _validate_replay_copies(copies, specification["num_experts"], specification["ep_size"])
     rows = specification["max_receive_rows"]
-    if type(rows) is not int or not 0 < rows <= 2**31 - _COMMUNICATION_SPLIT:
+    if not isinstance(rows, int) or isinstance(rows, bool) or not 0 < rows <= 2**31 - _COMMUNICATION_SPLIT:
         raise ValueError("MXFP8 receive capacity must fit INT32 after tile alignment")
 
 
@@ -529,16 +548,6 @@ class MegaMoeExperts(MulticoreModule):
                 and specification["top_k"] > 512):
             raise ValueError("MXFP8 FC2 preweighting requires top_k <= 512 for output restoration")
         local_num_tokens = specification["local_num_tokens"]
-        copies = specification.get("fixed_replica_experts")
-        if copies is not None:
-            experts, peers = specification["num_experts"], specification["ep_size"]
-            if (not isinstance(copies, tuple) or len(copies) != peers
-                    or any(type(expert) is not int or not -1 <= expert < experts for expert in copies)):
-                raise ValueError("fixed_replica_experts requires one logical expert ID or -1 per EP rank")
-            guests = {rank for rank, expert in enumerate(copies) if expert >= 0}
-            owners = {copies[guest] // (experts // peers) for guest in guests}
-            if not guests or len(owners) != len(guests) or guests & owners:
-                raise ValueError("Fixed replicas require distinct owners and guests with at most one edge each")
         if specification["max_local_num_tokens"] is not None:
             _resolve_mx_receive_bound(specification)
         if specification["dispatch_mode"] == "pull" and initial_capacity_factor > 1.0:

@@ -331,7 +331,7 @@ class MXPlacementResources:
                 virtual_wire, virtual_ids = planner.prepare(gathered, flat_ids, inverse, spec.rank_id)
                 copies = planner.copies
             metadata = route._bounded_route_metadata(
-                virtual_wire, active_spec, tokens, receive_percent=self.receive_capacity_percent or 0,
+                virtual_wire, active_spec, tokens, receive_percent=self.receive_capacity_percent,
             )
         if invalid:
             stream.synchronize()

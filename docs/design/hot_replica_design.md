@@ -1,6 +1,6 @@
 # HotReplica 设计
 
-HotReplica 将动态专家放置与计算后端分离：Host Planner 根据逻辑路由计数输出配额，MegaMoE 将其物化为物理执行槽，并把副本权重搬运、token 通信与梯度归并纳入同一执行流水。公开接口与支持范围见 [HotReplica](../hot_replica.md)。
+HotReplica 根据逻辑路由计数在 Host 或设备上规划执行配额。MegaMoE 将其物化为物理执行槽，并把副本权重搬运、token 通信与梯度归并纳入同一执行流水。公开接口与支持范围见 [HotReplica](../hot_replica.md)。
 
 ## 设计目标与整体结构
 
@@ -10,12 +10,16 @@ HotReplica 将动态专家放置与计算后端分离：Host Planner 根据逻�
 | --- | --- | --- |
 | 路由统计 | 各 source 有序 Top-K 路由 | EP 组逻辑计数、接收峰值与拓扑约束。 |
 | Host Planner | 逻辑计数、形状、拓扑、成本与容量策略 | 不可变逻辑配额或保持原属（不持有设备资源）。 |
+| 设备规划器 | 设备端逻辑计数、单槽预算、可达性与接收百分比 | 选择 K64 切点和副本边，生成物理计数与映射。 |
 | 放置物化 | 逻辑配额、实际路由 | 物理槽映射、逐 source 配额、虚拟专家 ID 与通信元数据。 |
 | MegaMoE 执行 | 物理路由、原属参数、资源约束 | 准入校验、绑定 workspace 与副本 bank、完成前反向与梯度归并。 |
 
 ```mermaid
 flowchart TD
-    A[EP 逻辑路由统计] --> B[Host Planner]
+    A[EP 逻辑路由统计] -->|精确路由| B[Host Planner]
+    A -->|MXFP8 有界路由| K[设备规划与物理计数校验]
+    K -->|通过| F
+    K -->|失败| I
     B --> C{选择原属布局?}
     C -->|是| H[普通 MegaMoE]
     C -->|否| D[物化并验证物理路由]
@@ -28,8 +32,17 @@ flowchart TD
     H --> J
 ```
 
-可选布局在副本缓冲或 workspace 分配超出堆预算，或训练所选 partial dW 缺少融合回传协议时，可以回到原属布局。
+Host 规划的可选布局在副本缓冲或 workspace 分配超出堆预算，或训练所选 partial dW 缺少融合回传协议时，可以回到原属布局。
 回退后重新验证并准备原属 workspace。强制布局遇到上述失败时直接报错。无效输入、EP 配额不一致或不支持的设备也直接报错。
+
+## MXFP8 设备规划
+
+有界模式复用内置规划器的配置和 EP 一致性检查。设备根据已收集的全组计数执行规划，不调用 Host 的
+`plan()`。即使本轮没有副本边，执行图也保留每卡一个借入槽，使用同一组 FIFO 队列和对称梯度缓冲区。
+
+预留量来自每卡源 token 上界。规划时按实际总行数和接收百分比计算本轮上限。物化后再根据各来源的
+token 数与 Top-K 校验逐源守恒和每个目标的最终接收量。整表路径直接读取本地计数表，分片路径复用
+接收分片的临时空间读取源长度。两条路径均在同一执行流提交数据传输前完成校验，无需把路由计数读回 Host。
 
 ## 放置模型与成本决策
 
@@ -68,7 +81,7 @@ flowchart LR
 
 ## 后端实现说明与源码索引
 
-A3 BF16 MTE Push/Pull 的 bank 以 BF16 专家记录为容量单位。BF16 partial 分配约 `2L`，FP32 partial 分配约 `3L`，两种协议的 guest 上限均为 `L`。副本 Pull 按有效行数切分 GET。A5 BF16 核内路径沿可直接映射的 MTE 边预取并归并 FP32 partial。A5 MXFP8 Push 用同一规划器选择 K64 区间，按投影进行权重 P2P，FP32 梯度回传使用独立的 UDMA helper 队列。 [依赖锁](../../hyper_multicore/_build/dependencies.lock.json)
+A3 BF16 MTE Push/Pull 的 bank 以 BF16 专家记录为容量单位。BF16 partial 分配约 `2L`，FP32 partial 分配约 `3L`，两种协议的 guest 上限均为 `L`。副本 Pull 按有效行数切分 GET。A5 BF16 核内路径沿可直接映射的 MTE 边预取并归并 FP32 partial。A5 MXFP8 Push 在 Host 或设备上选择 K64 区间，按投影预取权重，FP32 梯度回传使用独立的 UDMA helper 队列。 [依赖锁](../../hyper_multicore/_build/dependencies.lock.json)
 
 | 职责 | 当前入口 |
 | --- | --- |

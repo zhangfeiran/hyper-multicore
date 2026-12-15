@@ -61,6 +61,32 @@ def _assert_metadata_equal(actual, expected, hidden_size):
             torch.testing.assert_close(getattr(found, name).cpu(), getattr(target, name), rtol=0, atol=0)
 
 
+def _check_replica_receive_percent(device):
+    """Hold the hot rank at 153 rows while varying the other rank and the live ceiling."""
+    ub = device_ub_bytes(device.index)
+    nodes = torch.zeros(2, device=device, dtype=torch.int32)
+    edges = torch.ones((2, 2), device=device, dtype=torch.int32)
+    for parallel in (False, True):
+        for extra in (38, 0, 38):
+            # The reservation is 341. The live limit changes from 154 to 129 and back.
+            payload = torch.tensor([[0, 82 + extra, 0, 53, 9, 20 + extra, 0],
+                                    [0, 111, 0, 78, 13, 0, 20]], dtype=torch.int32, device=device)
+            wire, copies, _ = ops.bounded_replica_plan(
+                payload, nodes, edges, 0, ub, 341, 256, 1, receive_percent=133, parallel=parallel)
+            assert copies.cpu().flatten().tolist() == [-1, -1 if extra else 0]
+            loads = wire[:, 3:].cpu().reshape(2, 2, 3).sum((0, 2))
+            assert loads.sum() == 193 + extra and loads.max() <= (154 if extra else 129)
+            offsets, sizes = ops.bounded_route_offsets(
+                wire, 0, ub, 512, 256, 341, 1, parallel=parallel, receive_percent=133)
+            spec = MegaMoeSpec(local_num_tokens=82 + extra, hidden_size=512, intermediate_size=256,
+                               num_experts=6, top_k=1, initial_capacity_factor=None, receive_capacity=384,
+                               ep_size=2, ep_group=None, rank_id=0, num_cube_cores=32, auto_tokens=True)
+            counts = wire[:, 3:].cpu()
+            expected = _compute_route_metadata(counts[0], counts, None, spec, 384)
+            actual = _unpack_route_offsets(offsets, sizes, spec, 384)
+            _assert_metadata_equal(actual, expected, 512)
+
+
 def test_shared_metadata_entries():
     """Compare exact, summary and bounded entries with the same count oracle."""
     torch.npu.set_device(int(os.environ.get('LOCAL_RANK', 0)))
@@ -112,6 +138,8 @@ def test_shared_metadata_entries():
                     for value in actual:
                         _assert_metadata_equal(value, expected, hidden)
                     checked.append({'ep': ep, 'hidden': hidden, 'unequal': unequal, 'rank': rank})
+    if query_npu_arch(device.index) == 3510:
+        _check_replica_receive_percent(device)
     output = Path(os.environ['HP_MEGA_MOE_EVIDENCE_DIR'])
     output.mkdir(parents=True, exist_ok=True)
     (output / 'shared-metadata.json').write_text(json.dumps(checked, indent=2))

@@ -51,9 +51,18 @@ A5 MXFP8 使用 `MegaMoeNumericsOptions(partial_weight_grad_dtype="float32")`，
 
 | 参数 | 默认值 | 含义与约束 |
 | --- | --- | --- |
-| `replica_slots_per_rank` | `None` | 每 rank 副本槽上限；默认等于每 rank 原属专家数 L，显式值须为 1..L 整数（上限而非每次实际副本数）。 |
+| `replica_slots_per_rank` | `None` | 每 rank 副本槽上限；Host 规划默认等于每 rank 原属专家数 L，显式值须为 1..L 整数（上限而非每次实际副本数）。 |
 | `receive_capacity_percent` | `"auto"` | `"auto"` / `None` 按成本自动决策；`>= 100` 整数作为每 rank 接收行数的硬上限 `ceil(T * p / (100 * P))`（按 Top-K 展开总行数 T 计，与 SHMEM 字节上限不同）。 |
 | `cross_node_cost` | `None` | 跨节点副本传输相对成本倍率（`None` 等同 1.0，须为有限正数，非带宽限制）。 |
+
+默认 `route_mode="exact"` 使用 Host 规划。Ascend 950 MXFP8 Push 还可通过
+`route_mode="bounded_device"` 启用设备规划，使用内置 `HotReplicaPlanner` 和 FP32 权重梯度。
+设备规划有以下约束。
+
+- 每卡一个借入槽，`replica_slots_per_rank` 可省略或设为 1。设备规划按可达关系选择传输边，`cross_node_cost` 仅接受默认值或 1.0。
+- `receive_capacity_percent` 必须是至少 100 的整数。`"auto"` 和 `None` 只用于 Host 规划。
+- 每卡源 token 上界 `B = device_route_token_bound` 必填。按 `ceil(B × top_k × p / 100)` 预留接收行数，按上表的本轮实际总行数 T 执行硬限制。输入不等长时也沿用该公式。
+- 设备规划有单槽、可达性和切分对齐限制。即使预留空间充足，也可能找不到可行布局。越限会触发设备错误，不会自动扩容重试。
 
 设置显式百分比后，若原属峰值超限，执行器必须找到并执行满足限制的布局（即使净收益非正），找不到可行布局则报错。
 
