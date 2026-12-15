@@ -108,18 +108,27 @@ def _check_replica_receive_percent(device):
     for extra, limit, moved in ((110, 202, 0), (38, 154, 67), (0, 129, 67), (110, 202, 0)):
         payload = torch.tensor([[0, 82 + extra, 0, 53, 9, 20 + extra, 0],
                                 [0, 111, 0, 78, 13, 0, 20]], dtype=torch.int32, device=device)
-        wire, copies, offsets, sizes = ops.capacity_replica_route(
-            payload, nodes, edges, 0, ub, 341, 256, 1, 512, 133, 1, False)
-        assert copies.cpu().flatten().tolist() == [-1, 0 if moved else -1]
-        counts = wire[:, 3:].cpu()
-        loads = counts.reshape(2, 2, 3).sum((0, 2))
-        assert loads.tolist() == [153 - moved, 40 + extra + moved] and loads.max() <= limit
-        spec = MegaMoeSpec(local_num_tokens=82 + extra, hidden_size=512, intermediate_size=256,
-                           num_experts=6, top_k=1, initial_capacity_factor=None, receive_capacity=384,
-                           ep_size=2, ep_group=None, rank_id=0, num_cube_cores=32, auto_tokens=True)
-        expected = _compute_route_metadata(counts[0], counts, None, spec, 384)
-        actual = _unpack_route_offsets(offsets, sizes, spec, 384)
-        _assert_metadata_equal(actual, expected, 512)
+        counts = torch.tensor([[53, 9, 0, 20 + extra, 0, 0], [78 - moved, 13, 0, 0, 20, moved]],
+                              dtype=torch.int32)
+        # Both source buffers stay in logical expert order. The guest follows
+        # expert 0's retained rows, even though it is the last physical column.
+        starts = torch.tensor([[0, 53, 0, 62, 82 + extra, 0], [0, 78, 0, 91, 91, 0]])
+        if moved:
+            starts[:, 5] = counts[:, 0]
+        for rank in (0, 1):
+            wire, copies, offsets, sizes = ops.capacity_replica_route(
+                payload, nodes, edges, rank, ub, 341, 256, 1, 512, 133, 1, False)
+            assert copies.cpu().flatten().tolist() == [-1, 0 if moved else -1]
+            torch.testing.assert_close(wire[:, 3:].cpu(), counts, rtol=0, atol=0)
+            assert counts.reshape(2, 2, 3).sum((0, 2)).max() <= limit
+            spec = MegaMoeSpec(local_num_tokens=(82 + extra, 111)[rank], hidden_size=512, intermediate_size=256,
+                               num_experts=6, top_k=1, initial_capacity_factor=None, receive_capacity=384,
+                               ep_size=2, ep_group=None, rank_id=rank, num_cube_cores=32, auto_tokens=True)
+            expected = _compute_route_metadata(counts[rank], counts, None, spec, 384)
+            expected = replace(expected, dispatch_src_off=starts[rank],
+                               combine_target_off=starts[:, 3 * rank:3 * rank + 3].reshape(-1))
+            actual = _unpack_route_offsets(offsets, sizes, spec, 384)
+            _assert_metadata_equal(actual, expected, 512)
 
 
 def test_shared_metadata_entries():
