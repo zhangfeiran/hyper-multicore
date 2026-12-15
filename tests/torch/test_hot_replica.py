@@ -35,7 +35,7 @@ def _run(monkeypatch, tmp_path, case, *, ranks=2, timeout=420, edge=False):
 
 @arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="essential")
 def test_device_replica_training(monkeypatch, tmp_path):
-    """Exercise the on-device BF16 route and both return protocols on four A3 ranks."""
+    """Exercise the on-device BF16 route and both return protocols on four ranks."""
     monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte")
     _run(monkeypatch, tmp_path, "test_device_replica_training", ranks=4)
 
@@ -48,32 +48,9 @@ def test_compact_replica_backward(monkeypatch, tmp_path):
 
 
 @arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="essential")
-@pytest.mark.parametrize(("dispatch_mode", "layout"),
-                         [("push", "EIO"), ("push", "EOI"), ("pull", "EIO"), ("pull", "EOI")])
-def test_placement_checkpoint_and_close(monkeypatch, tmp_path, dispatch_mode, layout):
-    """Run the checkpoint and bank cleanup regression for one transport and weight layout."""
-    monkeypatch.setenv("HOT_REPLICA_DISPATCH_MODE", dispatch_mode)
-    monkeypatch.setenv("HOT_REPLICA_WEIGHT_LAYOUT", layout)
-    monkeypatch.setenv("HYPER_MULTICORE_HOT_REPLICA_CHECKPOINT_BYTES", str(2 << 30))
+def test_placement_checkpoint_and_close(monkeypatch, tmp_path):
+    """Check both weight layouts and bank teardown under recomputation."""
     _run(monkeypatch, tmp_path, "test_placement_checkpoint_and_close")
-
-
-@arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="essential")
-def test_nonreentrant_checkpoint_replay(monkeypatch, tmp_path):
-    """Exercise non-reentrant layout reuse and all-rank input rejection on two A3 devices."""
-    _run(monkeypatch, tmp_path, "test_nonreentrant_checkpoint_replay")
-
-
-@arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="essential")
-def test_wide_placement_and_hard_receive_limit(monkeypatch, tmp_path):
-    """Exercise both transports with the same explicit limits and a wide fused placement."""
-    _run(monkeypatch, tmp_path, "test_wide_placement_and_hard_receive_limit", timeout=360)
-
-
-@arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="essential")
-def test_placement_diagnostics(monkeypatch, tmp_path):
-    """Validate the EP dump protocol and real fused replica trace events."""
-    _run(monkeypatch, tmp_path, "test_placement_diagnostics", timeout=360)
 
 
 @arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="essential")

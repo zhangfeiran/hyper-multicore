@@ -14,7 +14,7 @@ def _spec(hot, rank, depth):
         top_k=8, initial_capacity_factor=5.0, receive_capacity=65536, ep_size=8, ep_group=None, rank_id=rank,
         num_cube_cores=32, dispatch_mode="push", dispatch_split=4096, combine_split=4096,
         architecture=3510, transport_engine="udma", precision="mxfp8",
-        partial_weight_grad_dtype="float32", device_replica_planner=hot, max_receive_rows=65536, ready_depth=depth,
+        partial_weight_grad_dtype="float32", hot_replica=hot, max_receive_rows=65536, ready_depth=depth,
     )
 
 

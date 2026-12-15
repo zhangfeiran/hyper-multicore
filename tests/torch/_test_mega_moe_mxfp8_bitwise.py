@@ -657,7 +657,7 @@ def test_mxfp8_token_wave_indexed_push():
                                                           apply_probs_before_fc2=True),
                     recompute_options=MegaMoeRecomputeOptions(permute=True, activation=True),
                     tuning_options=MegaMoeTuningOptions(
-                        dispatch_mode="push", route_mode="bounded_device", dispatch_split=128,
+                        dispatch_mode="push", dispatch_split=128,
                         combine_split=128, compute_split=split,
                         forward_dispatch_dtype="mxfp8", backward_dispatch_dtype=backward_dtype,
                         scheduler=scheduler),

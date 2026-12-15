@@ -39,7 +39,7 @@ from hyper_multicore.tasks.quantization_mxfp8 import MX_QUANT_TASK, MX_SWIGLU_TA
 def test_error_converges_in_existing_route_and_releases_source_lease(mode):
     """Use the existing collective to reject weights and release the Pull lease."""
     resources = SimpleNamespace(spec=SimpleNamespace(dispatch_mode=mode, auto_tokens=True,
-                                                   route_mode="exact"),
+                                                   fuse_token_permute=False),
                                 workspace=Mock(), prepare_auto_workspace=Mock(), placement=None)
     hidden, ids, probs = torch.ones(1, 64), torch.zeros(1, 1), torch.ones(1, 1)
     def _reject(*args, **options):
@@ -68,12 +68,12 @@ def test_framework_callbacks_use_existing_route_agreement():
     route_module._validate_route_flags([[0, 1, flags], [0, 1, flags]])
 
 
-@pytest.mark.parametrize("route_mode", ["exact", "bounded_device"])
-def test_early_forward_preparation_preserves_the_pull_lease(route_mode):
+@pytest.mark.parametrize("indexed", [False, True])
+def test_early_forward_preparation_preserves_the_pull_lease(indexed):
     """Pass early preparation only to device routing and keep the lease through execution."""
     prepared = Mock()
     resources = SimpleNamespace(
-        spec=SimpleNamespace(dispatch_mode="pull", auto_tokens=True, route_mode=route_mode,
+        spec=SimpleNamespace(dispatch_mode="pull", auto_tokens=True, fuse_token_permute=indexed,
                              compute_split=None),
         workspace=Mock(), prepare_auto_workspace=Mock(), prepare_forward=Mock(return_value=prepared), placement=None,
     )
@@ -83,7 +83,7 @@ def test_early_forward_preparation_preserves_the_pull_lease(route_mode):
 
     def _prepare(*_args, **options):
         options["prepare_workspace"](128, 1)
-        if route_mode == "bounded_device":
+        if indexed:
             route.forward_preparation = options["prepare_execution"](128, 1, hidden)
         else:
             assert "prepare_execution" not in options
@@ -92,7 +92,7 @@ def test_early_forward_preparation_preserves_the_pull_lease(route_mode):
     with patch.object(invocation, "prepare_topk_route", side_effect=_prepare):
         with invocation.prepare_expert_invocation(hidden, ids, probs, None, weights, resources) as result:
             assert result is route
-            assert route.forward_preparation is (prepared if route_mode == "bounded_device" else None)
+            assert route.forward_preparation is (prepared if indexed else None)
             resources.workspace.release.assert_not_called()
     resources.prepare_auto_workspace.assert_called_once_with(128, 1, hidden)
     resources.workspace.release.assert_called_once()

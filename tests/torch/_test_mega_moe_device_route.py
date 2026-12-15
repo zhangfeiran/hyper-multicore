@@ -27,7 +27,7 @@ import torch_npu  # pylint: disable=unused-import
 
 from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions
 from hyper_multicore.experimental import (
-    CubeScheduleOptions, MegaMoeSchedulerOptions, MegaMoeTuningOptions, PhaseScheduleOptions, VectorScheduleOptions,
+    CubeScheduleOptions, HotReplicaPlanner, MegaMoeSchedulerOptions, MegaMoeTuningOptions, PhaseScheduleOptions, VectorScheduleOptions,
 )
 from hyper_multicore._loader import query_npu_arch
 from hyper_multicore._device import device_ub_bytes
@@ -41,7 +41,7 @@ from hyper_multicore.modules.mega_moe.route import (
     _compute_route_metadata,
     _unpack_route_offsets,
 )
-from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, _device_route_capacity
+from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 from hyper_multicore.torch import ops
 from tests.common.multicore._mega_moe_utils import (
     mxfp8_test_device_supported, start_shmem_lifetime, write_evidence,
@@ -239,9 +239,8 @@ def test_bounded_metadata():
                 spec = MegaMoeSpec(local_num_tokens=tokens, hidden_size=5120, intermediate_size=1792,
                                    num_experts=experts, top_k=topk, initial_capacity_factor=None,
                                    receive_capacity=0, ep_size=ep, ep_group=None, rank_id=rank,
-                                   num_cube_cores=24, auto_tokens=True, dispatch_mode='pull',
-                                   route_mode="bounded_device")
-                capacity = _device_route_capacity(spec, tokens)
+                                   num_cube_cores=24, auto_tokens=True, dispatch_mode='pull')
+                capacity = max(128, _align_capacity(tokens * topk))
                 scratch_bytes = 16388 if ep == 8 and changed else 0
                 views = ops.bounded_route(payload, rank, device_ub_bytes(device.index), 5120,
                                           capacity, tokens, topk, scratch_bytes=scratch_bytes)
@@ -293,7 +292,9 @@ def test_bounded_training():
     mega = OwnedMegaMoeExperts(
         hidden_size=512, intermediate_size=128, num_experts=experts,
         top_k=topk, ep_group=dist.group.WORLD,
-        tuning_options=MegaMoeTuningOptions(dispatch_mode='pull', route_mode='bounded_device'),
+        tuning_options=MegaMoeTuningOptions(
+            dispatch_mode="push", device_route_token_bound=257,
+            expert_placement=HotReplicaPlanner(receive_capacity_percent=160)),
     ).to(device=device, dtype=torch.bfloat16)
     with torch.no_grad():
         mega.gate_up_weight.copy_(weights[0][rank*6:(rank+1)*6])
@@ -508,7 +509,7 @@ def _check_private_guest_gradients(device):
 
 
 def test_mxfp8_bounded_training():
-    """Compare exact and bounded routing with changing counts and fresh weight axes."""
+    """Compare exact Pull and HotReplica Push with changing counts and fresh weight axes."""
     torch.npu.set_device(int(os.environ['LOCAL_RANK']))
     if not mxfp8_test_device_supported():
         return
@@ -533,11 +534,14 @@ def test_mxfp8_bounded_training():
             # after subsequent forwards have replaced the Python attributes.
             root.row_data, root.row_scale = [t.clone() for t in data[:2]] if backward else (None, None)
             root.col_data, root.col_scale = [t.clone() for t in data[2:]]
-    modules = []
-    for mode in ('exact', 'bounded_device'):
-        modules.append(MegaMoeExperts(hidden_size=h, intermediate_size=intermediate,
-            num_experts=experts, top_k=topk, precision='mxfp8', ep_group=dist.group.WORLD,
-            tuning_options=MegaMoeTuningOptions(dispatch_mode='pull', route_mode=mode)))
+    tuning = (MegaMoeTuningOptions(dispatch_mode="pull"),
+              MegaMoeTuningOptions(dispatch_mode="push", device_route_token_bound=257,
+                                   expert_placement=HotReplicaPlanner(receive_capacity_percent=160)))
+    modules = [MegaMoeExperts(hidden_size=h, intermediate_size=intermediate,
+                              num_experts=experts, top_k=topk, precision="mxfp8", ep_group=dist.group.WORLD,
+                              numerics_options=MegaMoeNumericsOptions(partial_weight_grad_dtype="float32"),
+                              tuning_options=options) for options in tuning]
+
     def _invoke(module, fixture):
         x, probabilities, ids, dy = fixture
         x, probabilities = x.detach().clone().requires_grad_(), probabilities.detach().clone().requires_grad_()
@@ -727,8 +731,8 @@ def _check_mxfp8_replay(*, fuse_permutations):
                          else {"dispatch_mode": mode})
             indexed_push = fuse_permutations and mode == 'push'
             if indexed_push:
+                reference_transport = dict(transport)
                 transport["forward_dispatch_dtype"] = "mxfp8"
-                reference_transport = {**transport, "route_mode": "bounded_device", "device_route_token_bound": 512}
             else:
                 reference_transport = transport
             reference = patch.object(MegaMoeExperts, "_resolve_specification", side_effect=_unfused)

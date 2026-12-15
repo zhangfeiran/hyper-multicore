@@ -29,7 +29,7 @@ def _activations(runtime):
 
 @pytest.mark.parametrize("forward", [True, False])
 def test_auxiliary_ports_do_not_replace_replica_records(forward):
-    spec = replace(_spec(), device_replica_planner=True, max_receive_rows=2048)
+    spec = replace(_spec(), hot_replica=True, max_receive_rows=2048)
     options = dict(forward=forward, home_experts=5, guest_bands=False, stripe=False,
                    row_only_input=forward, packed_input=forward)
     plain = build_mxfp8_runtime(replace(spec, apply_probs_before_fc2=False), **options)

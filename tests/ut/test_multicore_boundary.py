@@ -41,17 +41,17 @@ import sys
 import hyper_multicore
 assert 'hyper_multicore.modules.mega_moe.module' not in sys.modules
 from hyper_multicore.experimental import (
-    BasePlanner, ExpertPlacement, HotReplicaPlanner, MegaMoeTuningOptions, PlacementRequest,
+    HotReplicaPlanner, MegaMoeTuningOptions,
 )
 import hyper_multicore.experimental as experimental
-assert isinstance(HotReplicaPlanner(), BasePlanner)
-assert ExpertPlacement and PlacementRequest
+assert HotReplicaPlanner(replica_slots_per_rank=1).receive_capacity_percent == "auto"
+assert not any(hasattr(experimental, name) for name in ("BasePlanner", "ExpertPlacement", "PlacementRequest"))
 assert not hasattr(experimental, 'ReplayCheckpoint')
 assert not hasattr(experimental, 'wrap_checkpoint')
 assert not hasattr(hyper_multicore, 'BasePlanner')
 assert not hasattr(hyper_multicore, 'MegaMoePlacementOptions')
 assert MegaMoeTuningOptions().dispatch_mode is None
-assert MegaMoeTuningOptions().route_mode == 'exact'
+assert not hasattr(MegaMoeTuningOptions(), "route_mode")
 assert 'hyper_multicore.modules.mega_moe.module' not in sys.modules
 assert 'MegaMoeTuningOptions' not in hyper_multicore.__all__
 assert not hasattr(experimental, 'MegaMoeExecutionOptions')

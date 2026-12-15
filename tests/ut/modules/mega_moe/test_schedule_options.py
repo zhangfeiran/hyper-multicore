@@ -221,21 +221,20 @@ def test_input_replay_quant_must_agree_across_ep_ranks():
             resources._validate_distributed_configuration(({'input_replay_quant': 'deferred'},))
 
 
-@pytest.mark.parametrize("route_mode", ["exact", "bounded_device"])
 @pytest.mark.parametrize("before_fc2, transport, expected", [
     (True, "mte_udma", True), (False, "mte_udma", False), (True, "mte", False),
 ])
-def test_permutation_fusion_follows_effective_capability(monkeypatch, route_mode, before_fc2, transport, expected):
+def test_permutation_fusion_follows_effective_capability(monkeypatch, before_fc2, transport, expected):
     """Select indexed routing only when the configured math and transport support it."""
     monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", transport)
     with closing(MegaMoeExperts(
         hidden_size=7168, intermediate_size=2560, num_experts=64, top_k=8, precision="mxfp8",
-        tuning_options=MegaMoeTuningOptions(dispatch_mode="pull", route_mode=route_mode),
+        tuning_options=MegaMoeTuningOptions(dispatch_mode="pull"),
         numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=before_fc2),
     )) as layer:
         spec = layer._resource_group.specification
         assert (spec["fuse_token_permute"], spec["fuse_token_unpermute"]) == (expected, expected)
-        assert spec["route_mode"] == route_mode
+        assert not spec["hot_replica"] and spec["max_receive_rows"] is None
 
 
 @pytest.mark.parametrize("name", ["fuse_token_permute", "fuse_token_unpermute"])
@@ -261,7 +260,7 @@ def test_forward_dispatch_dtype_configuration(monkeypatch, mode, dtype, before_f
         "numerics_options": MegaMoeNumericsOptions(apply_probs_before_fc2=before_fc2),
         "recompute_options": MegaMoeRecomputeOptions(permute=replay),
         "tuning_options": MegaMoeTuningOptions(
-            dispatch_mode=mode, route_mode='bounded_device',
+            dispatch_mode=mode,
             forward_dispatch_dtype=dtype, scheduler=MegaMoeSchedulerOptions(queue_ready_lookahead=8),
         ),
     }
@@ -291,7 +290,7 @@ def test_backward_dispatch_dtype_configuration(monkeypatch, mode, forward, backw
     options = {"hidden_size": 512, "intermediate_size": 128, "num_experts": 4, "top_k": 2, "precision": 'mxfp8',
                    "recompute_options": MegaMoeRecomputeOptions(permute=True),
                    "numerics_options": MegaMoeNumericsOptions(apply_probs_before_fc2=True),
-                   "tuning_options": MegaMoeTuningOptions(dispatch_mode=mode, route_mode='bounded_device',
+                   "tuning_options": MegaMoeTuningOptions(dispatch_mode=mode,
                                                        forward_dispatch_dtype=forward,
                                      backward_dispatch_dtype=backward)}
     if error:

@@ -361,7 +361,7 @@ class TestMegaMoeExperts(unittest.TestCase):
             (None, True, {}, False),
             (256 * 1024, False, {}, False),
             (256 * 1024, True, {}, True),
-            (256 * 1024, False, {"route_mode": "bounded_device"}, None),
+            (256 * 1024, False, {"hot_replica": True}, None),
             (None, True, {"forward_dispatch_dtype": "mxfp8"}, None),
             (None, True, {"shared_single_axis": True}, None),
         )
@@ -902,7 +902,7 @@ class TestMegaMoeExperts(unittest.TestCase):
         )
         workspace = Mock()
         resources = SimpleNamespace(
-            spec=SimpleNamespace(auto_tokens=True, route_mode="exact", apply_probs_before_fc2=False,
+            spec=SimpleNamespace(auto_tokens=True, fuse_token_permute=False, apply_probs_before_fc2=False,
                                  dispatch_mode=experts._resource_group.specification["dispatch_mode"]),
             workspace=workspace, prepare_auto_workspace=Mock(), plan_for_tokens=Mock(return_value=object()),
             placement=None,

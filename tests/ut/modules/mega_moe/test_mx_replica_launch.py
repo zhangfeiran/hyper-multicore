@@ -46,25 +46,21 @@ def test_mx_host_placement_is_rejected_before_resource_binding():
     with closing(_experts(MegaMoeTuningOptions(dispatch_mode="push"))) as layer:
         spec, replica = _resolved(layer)
         assert not replica and spec["max_receive_rows"] is None
-    with pytest.raises(ValueError, match="bounded_device"):
-        _experts(MegaMoeTuningOptions(dispatch_mode="push", expert_placement=HotReplicaPlanner()))
+    with pytest.raises(ValueError, match="device_route_token_bound"):
+        _experts(MegaMoeTuningOptions(dispatch_mode="push", expert_placement=HotReplicaPlanner(replica_slots_per_rank=1)))
 
 
 @pytest.mark.parametrize("bound, planner, error", [
-    (4096, None, "indexed MXFP8 Push"),
+    (4096, None, "expert_placement"),
     (None, HotReplicaPlanner(receive_capacity_percent=200), "device_route_token_bound"),
     (True, HotReplicaPlanner(receive_capacity_percent=200), "positive integer"),
     (0, HotReplicaPlanner(receive_capacity_percent=200), "positive integer"),
     (2**22, HotReplicaPlanner(receive_capacity_percent=200), "INT32 route limit"),
-    (4096, HotReplicaPlanner(), "receive_capacity_percent"),
-    (4096, HotReplicaPlanner(receive_capacity_percent=None), "receive_capacity_percent"),
-    (4096, HotReplicaPlanner(receive_capacity_percent=2**31), "receive_capacity_percent"),
     (4096, HotReplicaPlanner(receive_capacity_percent=2**30), "receive capacity"),
-    (4096, HotReplicaPlanner(cross_node_cost=2, receive_capacity_percent=200), "cross_node_cost"),
 ])
 def test_bounded_mx_rejects_unsupported_configuration_before_allocation(bound, planner, error):
     """Reject impossible bounds and unsupported planner policies at construction."""
-    tuning = MegaMoeTuningOptions(dispatch_mode="push", route_mode="bounded_device",
+    tuning = MegaMoeTuningOptions(dispatch_mode="push",
                                   device_route_token_bound=bound, expert_placement=planner)
     with pytest.raises(ValueError, match=error):
         _experts(tuning)
@@ -79,12 +75,12 @@ def test_bounded_mx_rejects_unsupported_configuration_before_allocation(bound, p
 def test_bounded_replica_slot_budget(precision, requested, percent, slots, resolved):
     """Resolve the missing limit without changing explicit budgets."""
     tuning = MegaMoeTuningOptions(
-        route_mode="bounded_device", device_route_token_bound=4096,
+        device_route_token_bound=4096,
         expert_placement=HotReplicaPlanner(replica_slots_per_rank=requested, receive_capacity_percent=percent),
     )
     with closing(_experts(tuning, precision)) as layer:
         spec, _ = _resolved(layer)
-        assert spec["device_replica_planner"] and spec["dispatch_mode"] == "push"
+        assert spec["hot_replica"] and spec["dispatch_mode"] == "push"
         assert spec["replica_slots_per_rank"] == slots
         assert spec["receive_capacity_percent"] == resolved
         assert spec["max_receive_rows"] == (32768 * resolved + 99) // 100
@@ -93,23 +89,23 @@ def test_bounded_replica_slot_budget(precision, requested, percent, slots, resol
 def test_device_bf16_cannot_fall_back_to_host_planning():
     """An unsupported combination fails before an EP group or bank is bound."""
     class CustomPlanner(HotReplicaPlanner):
-        """Overriding the built-in search is legal only in the Host path."""
+        """A subclass cannot inject a Host decision."""
 
     planner = HotReplicaPlanner(receive_capacity_percent=160)
     for mode, policy in (("pull", planner), ("push", CustomPlanner(receive_capacity_percent=160))):
-        with pytest.raises(ValueError, match="Push and the built-in planner"):
+        with pytest.raises(ValueError if mode == "pull" else TypeError, match="Push|HotReplicaPlanner"):
             _experts(MegaMoeTuningOptions(
-                route_mode="bounded_device", device_route_token_bound=4096,
+                device_route_token_bound=4096,
                 dispatch_mode=mode, expert_placement=policy,
             ), "bf16")
     with pytest.raises(ValueError, match="device_route_token_bound"):
-        _experts(MegaMoeTuningOptions(route_mode="bounded_device", expert_placement=planner), "bf16")
+        _experts(MegaMoeTuningOptions(expert_placement=planner), "bf16")
 
 
 def test_bounded_mx_does_not_plan_against_padded_storage():
     """Only the allocation rounds up to the tile size."""
     tuning = MegaMoeTuningOptions(
-        route_mode="bounded_device", device_route_token_bound=127,
+        device_route_token_bound=127,
         expert_placement=HotReplicaPlanner(receive_capacity_percent=133),
     )
     with closing(_experts(tuning)) as layer:
@@ -128,7 +124,7 @@ def test_bounded_replica_push_keeps_fifo():
             numerics_options=MegaMoeNumericsOptions(
                 apply_probs_before_fc2=True, partial_weight_grad_dtype="float32"),
             tuning_options=MegaMoeTuningOptions(
-                route_mode="bounded_device", device_route_token_bound=4096,
+                device_route_token_bound=4096,
                 expert_placement=HotReplicaPlanner(replica_slots_per_rank=1, receive_capacity_percent=200)),
         )
     try:
@@ -136,7 +132,7 @@ def test_bounded_replica_push_keeps_fifo():
         assert spec["hot_replica"] and spec["dispatch_mode"] == "push"
         assert spec["replica_slots_per_rank"] == 1 and spec["ready_depth"] == 0
         assert spec["max_local_num_tokens"] == spec["device_route_token_bound"] == 4096
-        assert spec["max_receive_rows"] == 65536 and spec["device_replica_planner"]
+        assert spec["max_receive_rows"] == 65536 and spec["hot_replica"]
         assert not spec["udma_dual_qp"] and not spec["pair_peer_puts"]
         assert replica
     finally:
@@ -232,12 +228,12 @@ def test_device_placement_invocation_and_lifecycle():
     from hyper_multicore.modules.mega_moe.resources import _MegaMoeExecutionResources
     from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 
-    options = MegaMoeTuningOptions(route_mode="bounded_device", device_route_token_bound=256,
+    options = MegaMoeTuningOptions(device_route_token_bound=256,
                                    expert_placement=HotReplicaPlanner(receive_capacity_percent=200))
     with closing(_experts(options)) as layer:
         spec = MegaMoeSpec(local_num_tokens=256, hidden_size=512, intermediate_size=256, num_experts=24,
                            top_k=8, initial_capacity_factor=4.0, receive_capacity=4096, ep_size=4, ep_group=None,
-                           rank_id=0, num_cube_cores=32, precision="mxfp8", device_replica_planner=True)
+                           rank_id=0, num_cube_cores=32, precision="mxfp8", hot_replica=True)
         parent = SimpleNamespace(spec=spec)
         parent.placement = MXPlacementResources(parent, replica_slots_per_rank=2, dedicated_bank=False,
                                                  receive_capacity_percent=200, rank_nodes=(0,) * 4, mte_edges=())
@@ -249,5 +245,5 @@ def test_device_placement_invocation_and_lifecycle():
             with layer._prepare_invocation(x, None, x, None, (x, x)) as (_, resources, route):
                 assert resources is parent and route is prepare.return_value
             prepare.assert_called_once()
-        assert _MegaMoeExecutionResources.lifecycle_signature(parent)[1] == (False, 2, 200, None)
+        assert _MegaMoeExecutionResources.lifecycle_signature(parent)[1] == (False, 2, 200)
         parent.placement.close()
