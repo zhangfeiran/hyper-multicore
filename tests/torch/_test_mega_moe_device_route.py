@@ -103,19 +103,20 @@ def _check_replica_receive_percent(device):
     ub = device_ub_bytes(device.index)
     nodes = torch.zeros(2, device=device, dtype=torch.int32)
     edges = torch.ones((2, 2), device=device, dtype=torch.int32)
-    for extra in (38, 0, 38):
-        # The reservation is 341. The live limit changes from 154 to 129 and back.
+    # Fixed 341-row reservation. Cover an empty plan, optional peak reduction,
+    # mandatory K64 repair, and a return to the empty plan at the same reservation.
+    for extra, limit, moved in ((110, 202, 0), (38, 154, 67), (0, 129, 67), (110, 202, 0)):
         payload = torch.tensor([[0, 82 + extra, 0, 53, 9, 20 + extra, 0],
                                 [0, 111, 0, 78, 13, 0, 20]], dtype=torch.int32, device=device)
         wire, copies, offsets, sizes = ops.capacity_replica_route(
             payload, nodes, edges, 0, ub, 341, 256, 1, 512, 133, 1, False)
-        assert copies.cpu().flatten().tolist() == [-1, -1 if extra else 0]
-        loads = wire[:, 3:].cpu().reshape(2, 2, 3).sum((0, 2))
-        assert loads.sum() == 193 + extra and loads.max() <= (154 if extra else 129)
+        assert copies.cpu().flatten().tolist() == [-1, 0 if moved else -1]
+        counts = wire[:, 3:].cpu()
+        loads = counts.reshape(2, 2, 3).sum((0, 2))
+        assert loads.tolist() == [153 - moved, 40 + extra + moved] and loads.max() <= limit
         spec = MegaMoeSpec(local_num_tokens=82 + extra, hidden_size=512, intermediate_size=256,
                            num_experts=6, top_k=1, initial_capacity_factor=None, receive_capacity=384,
                            ep_size=2, ep_group=None, rank_id=0, num_cube_cores=32, auto_tokens=True)
-        counts = wire[:, 3:].cpu()
         expected = _compute_route_metadata(counts[0], counts, None, spec, 384)
         actual = _unpack_route_offsets(offsets, sizes, spec, 384)
         _assert_metadata_equal(actual, expected, 512)
