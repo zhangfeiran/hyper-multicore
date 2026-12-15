@@ -28,8 +28,6 @@ def _device_weight_descriptor(epoch, ready, projection_bytes, home, slots, copie
                          home, slots, copies, ready + 2 * projection_bytes)
     if (backward and policy != "batch_both") or policy == "mte":
         return record
-    if slots != 1:
-        raise ValueError("MX UDMA prefetch requires one guest slot per peer")
     return record + struct.pack("<Q", modes[policy])
 
 

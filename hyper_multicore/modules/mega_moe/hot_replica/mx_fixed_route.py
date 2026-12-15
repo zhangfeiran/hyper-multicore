@@ -74,6 +74,13 @@ def _replica_volume_units(spec):
 def replica_share_mask(spec=None):
     """Include the quota policy in the all-rank agreement on the count wire."""
     policy = os.environ.get("HYPER_MULTICORE_A5_MX_REPLICA_SHARE")
+    builtin = policy is None and getattr(spec, "device_replica_planner", False)
+    if builtin:
+        # Source-local exchange needs full Dispatch messages and a paired
+        # FIFO. Other shapes retain the same multi-owner K64 search.
+        prefixed = (spec.transport_engine == "udma" and spec.dispatch_split >= spec.local_num_tokens
+                    and not spec.ready_depth and spec.local_experts > 1)
+        policy = "multi_owner_exchange" if prefixed else "multi_owner_recenter"
     pairs = _BALANCED | _OPTIONAL_EDGE | _SECOND_EDGE
     if policy == "multi_owner":
         return pairs | _MULTI_OWNER
@@ -83,7 +90,7 @@ def replica_share_mask(spec=None):
         return pairs | _MULTI_OWNER | _PREFER_WHOLE | _MAPPED_PEERS
     if policy in _SPLIT_POLICIES:
         mask = pairs | _MULTI_OWNER | _MAPPED_PEERS | _SECOND_GUEST | _SPLIT_POLICIES[policy]
-        if os.environ.get("HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE") == "1":
+        if builtin or os.environ.get("HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE") == "1":
             mask |= _LOGICAL_SOURCE
         elif mask & (_PARALLEL_SEARCH | _LOCAL_EMPTY | _VOLUME_MASK):
             raise ValueError(f"{policy} requires logical source order")
@@ -564,11 +571,12 @@ def _cpu_split_slots(counts, flat_ids, inverse, rank, copies, keep, home):
 
 
 class MXDeviceReplicaRoute:
-    """Choose one-slot capacity relief on the negotiated bidirectional MTE graph."""
+    """Try ordinary single-guest placement before planning K64 capacity repair."""
 
-    def __init__(self, spec, rank_nodes, device, *, mte_edges=(), receive_percent=0):
+    def __init__(self, spec, rank_nodes, device, *, mte_edges=(), receive_percent=0, slots=1):
         self.home = spec.local_experts
-        self.width = self.home + 1
+        self.slots = slots
+        self.width = self.home + slots
         self.peers = spec.ep_size
         self.num_experts = spec.num_experts
         self.cap = spec.max_receive_rows
@@ -584,6 +592,8 @@ class MXDeviceReplicaRoute:
             allowed = mte_edges or ((1,) * spec.ep_size,) * spec.ep_size
             edges = _upload_route_tensor(torch.tensor(allowed, dtype=torch.int32), device)
             self.native_inputs = nodes, edges, ub, spec.max_local_num_tokens, spec.top_k
+        if slots > 1:
+            return
         home_slots = [expert // self.home * self.width + expert % self.home for expert in range(spec.num_experts)]
         guest_slots = [rank * self.width + self.home for rank in range(self.peers)]
         unused = list(range(spec.num_experts, spec.num_experts + self.peers))
@@ -594,6 +604,10 @@ class MXDeviceReplicaRoute:
         """Preserve logical source order through both phases of the exchange."""
         nodes, edges, ub, source_cap, top_k = self.native_inputs
         args = gathered, nodes, edges, rank, ub, self.cap, source_cap, top_k, hidden_size, self.receive_percent
+        if self.slots > 1 or os.environ.get("HYPER_MULTICORE_A5_MX_REPLICA_SHARE") is None:
+            if bands != prefix or spread != prefix:
+                raise ValueError("Capacity repair requires contiguous logical rows or prefixed guest bands")
+            return multicore_ops.capacity_replica_route(*args, self.slots, prefix)
         if prefix:
             return multicore_ops.logical_replica_route(*args, bands=bands, spread=spread, prefix=True)
         if spread:

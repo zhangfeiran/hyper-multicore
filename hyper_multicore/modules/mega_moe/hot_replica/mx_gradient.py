@@ -49,8 +49,8 @@ def pack_mx_gradient_return(placement, rank, home, events, elements, storage, ep
     teams = _GRADIENT_TEAMS.get(read_mode, 1)
     if teams > 1 and (not skip_empty or storage.chunk_elements % (8 * teams)):
         raise ValueError("Parallel MX return requires the bounded empty-owner path and aligned team banks")
-    if skip_empty and (not device_edges or slots != 1):
-        raise ValueError("Skipping empty owners requires a prezeroed single-slot device route")
+    if skip_empty and not device_edges:
+        raise ValueError("Skipping empty owners requires a prezeroed device route")
     ranks = placement.copies.shape[0] if device_edges else len(placement.copies_by_rank)
     if not 0 <= rank < ranks or home <= 0 or slots <= 0 or len(events) != home + slots:
         raise ValueError("MX gradient return geometry does not match its TN producers")

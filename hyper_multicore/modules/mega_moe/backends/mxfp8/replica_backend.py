@@ -167,7 +167,7 @@ class Resources(_MegaMoeExecutionResources):
                 raise ValueError(f"Pull receive capacity must be in [1, {limit}]")
             capacity = limit
         priority = route_experts is None and self.spec.prioritize_routed_backward
-        waves = os.getenv('HYPER_MULTICORE_A5_MX_ROW_WAVES', 'off')
+        waves = os.getenv('HYPER_MULTICORE_A5_MX_ROW_WAVES', 'stream_bands_dx' if guest_bands else 'off')
         if waves not in ('off', 'stream_train', 'stream_workers', 'stream_bands_dx', 'interleave_guest'):
             raise ValueError("Unsupported HYPER_MULTICORE_A5_MX_ROW_WAVES policy")
         streamed = waves != 'off'

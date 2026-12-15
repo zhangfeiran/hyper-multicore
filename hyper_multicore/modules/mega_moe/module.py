@@ -257,14 +257,14 @@ def _resolve_bounded_placement(tuning, precision, options):
         options.update(max_receive_rows=tuning.max_receive_rows,
                        fixed_replica_experts=tuning.fixed_replica_experts)
         return
-    if options["replica_slots_per_rank"] not in (None, 1):
-        raise ValueError("Bounded HotReplica supports only replica_slots_per_rank=1")
     if options["cross_node_cost"] is not None:
         raise ValueError("Bounded HotReplica does not support cross_node_cost")
     percent = options["receive_capacity_percent"]
-    if percent is None or percent > 2**31 - 1:
-        raise ValueError("Bounded HotReplica requires an explicit INT32 receive_capacity_percent")
-    options.update(replica_slots_per_rank=1, device_replica_planner=True)
+    if percent is None and options["replica_slots_per_rank"] is None:
+        raise ValueError("Bounded HotReplica requires receive_capacity_percent or replica_slots_per_rank")
+    if percent is not None and percent > 2**31 - 1:
+        raise ValueError("Bounded HotReplica requires an INT32 receive_capacity_percent")
+    options["device_replica_planner"] = True
 
 
 def _validate_replay_copies(copies, experts, peers):
@@ -279,6 +279,14 @@ def _validate_replay_copies(copies, experts, peers):
         raise ValueError("Fixed replicas require distinct owners and guests with at most one edge each")
 
 
+def _minimum_replica_percent(home, slots):
+    """Sufficient load envelope before K64 rounding, with slack for the final partial block."""
+    # For a = slots * percent / 100, require a > slots + 1 and
+    # 2 * sqrt(home * a) >= home + slots + 1. See the device placement design.
+    area = home * slots
+    return max(100 * (slots + 1) // slots + 1, (25 * (home + slots + 1)**2 + area - 1) // area)
+
+
 def _resolve_mx_receive_bound(specification):
     """Reserve the full input ceiling. The device enforces the unpadded limit on live counts."""
     tokens = specification["device_route_token_bound"]
@@ -287,7 +295,16 @@ def _resolve_mx_receive_bound(specification):
             or tokens * top_k * specification["ep_size"] > 2**31 - 1):
         raise ValueError("device_route_token_bound exceeds the native INT32 route limit")
     if specification["device_replica_planner"]:
+        home = specification["num_experts"] // specification["ep_size"]
+        slots = specification["replica_slots_per_rank"]
         percent = specification["receive_capacity_percent"]
+        if slots is None:
+            # Preserve the full available budget for tighter, best-effort requests.
+            slots = next((n for n in range(1, home + 1) if _minimum_replica_percent(home, n) <= percent), home)
+            specification["replica_slots_per_rank"] = slots
+        if percent is None:
+            percent = _minimum_replica_percent(home, slots)
+            specification["receive_capacity_percent"] = percent
         specification["max_receive_rows"] = receive_limit(percent, tokens * top_k, 1)
     copies = specification["fixed_replica_experts"]
     if copies is not None:

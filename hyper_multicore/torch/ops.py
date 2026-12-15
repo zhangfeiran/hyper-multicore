@@ -1145,6 +1145,19 @@ def bounded_route_offsets(
     )
 
 
+def capacity_replica_route(
+    payload: torch.Tensor, nodes: torch.Tensor, edges: torch.Tensor, rank: int, ub_bytes: int,
+    max_receive_rows: int, max_source_tokens: int, top_k: int, hidden_size: int,
+    receive_percent: int, slots: int, prefix: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Render a logical-order placement with bounded, multi-slot K64 repair."""
+    _load_native()
+    return torch.ops.hyper_multicore.capacity_replica_route_k64(
+        payload, nodes, edges, rank, ub_bytes, max_receive_rows, max_source_tokens, top_k, hidden_size,
+        receive_percent, slots, prefix,
+    )
+
+
 def logical_replica_route(
     payload: torch.Tensor, nodes: torch.Tensor, edges: torch.Tensor, rank: int, ub_bytes: int,
     max_receive_rows: int, max_source_tokens: int, top_k: int, hidden_size: int,

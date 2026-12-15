@@ -247,7 +247,7 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
         raise ValueError("MX row waves require the A5 Push pipeline and full dX priority in backward")
     if direct_workers and (
             not wave_lookahead or not spec.device_replica_planner or spec.max_receive_rows is None
-            or home_experts != spec.local_experts - 1 or spec.transport_engine != 'udma'
+            or home_experts is None or spec.transport_engine != 'udma'
             or not (forward or activation_first)):
         raise ValueError("MX direct workers require the bounded replica pipeline with paired vector waves")
     if guest_bands and (not direct_workers or spec.ready_depth or spec.dispatch_mode != 'push' or

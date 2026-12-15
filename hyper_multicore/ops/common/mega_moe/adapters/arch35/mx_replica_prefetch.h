@@ -54,7 +54,7 @@ __aicore__ inline void PrefetchMxReplicaWeights(GM_ADDR *inputs, const __gm__ Mx
   uint64_t mode = 0;
   if (launch->buffer_bytes[port] == sizeof(MxUdmaWeightReady)) {
     mode = reinterpret_cast<const __gm__ MxUdmaWeightReady *>(inputs[port])->mode;
-    if (slots != 1 || (backward ? mode != kMxBackwardWeightBatch : (mode != 1 && mode != 2))) AscendC::Trap();
+    if (backward ? mode != kMxBackwardWeightBatch : (mode != 1 && mode != 2)) AscendC::Trap();
   }
   const bool batch = mode == 2 || mode == kMxBackwardWeightBatch;
   const uint32_t rank = launch->rank, ep = launch->ep;
@@ -99,15 +99,17 @@ __aicore__ inline void PrefetchMxReplicaWeights(GM_ADDR *inputs, const __gm__ Mx
           if (udma) PutMxWeightUdma(destination, origin, end - start, peer, part);
           else MulticoreMoE::PutA5ReplicaWeightMte(destination, origin, end - start, peer);
         }
-        if (!udma || !batch) PublishMxWeight(launch_weights, projection, slot, part, peer, udma);
+        if (!udma || !batch || slot + 1 != slots) {
+          PublishMxWeight(launch_weights, projection, slot, part, peer, udma);
+        }
       }
     }
-    // A single slot per guest gives one outstanding data/scale pair per QP.
+    // Only the last slot may leave an outstanding data/scale pair per QP.
     if (batch) {
       for (uint32_t peer = 0; peer < ep; ++peer) {
-        const int32_t logical = copies[peer];
+        const int32_t logical = copies[(peer + 1) * slots - 1];
         if (logical >= 0 && logical / home == rank && MxUdmaPeer(peer)) {
-          PublishMxWeight(launch_weights, projection, 0, part, peer, true);
+          PublishMxWeight(launch_weights, projection, slots - 1, part, peer, true);
         }
       }
     }

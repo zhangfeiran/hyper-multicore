@@ -253,7 +253,7 @@ class MXPlacementResources:
             if self.fixed_replica_experts is None:
                 self._bounded_route = MXDeviceReplicaRoute(
                     spec, self.nodes, hidden.device, mte_edges=self.mte_edges,
-                    receive_percent=self.receive_capacity_percent,
+                    receive_percent=self.receive_capacity_percent, slots=self.config.replica_slots_per_rank,
                 )
             else:
                 self._bounded_route = MXFixedReplicaRoute(self.fixed_replica_experts, spec, hidden.device)
@@ -264,6 +264,8 @@ class MXPlacementResources:
         valid = tokens <= spec.max_local_num_tokens and not (mask & route._INVALID_ROUTE_INPUT_MASK)
         logical = logical_source(mask)
         bands = guest_bands(mask)
+        if self.config.replica_slots_per_rank > 1 and not logical:
+            raise ValueError("Multiple device guest slots require logical source order")
         if local_empty_dispatch(mask):
             capability = getattr(torch.ops.hyper_multicore, 'mega_moe_mxfp8_local_empty_dispatch', None)
             if capability is None or not capability():
@@ -340,7 +342,8 @@ class MXPlacementResources:
         placement = _LoweredPlacement(
             virtual_ids=None if logical else virtual_ids.view_as(ids),
             counts_by_source=virtual_wire[:, 3:], copies=copies,
-            borrowed_capacity=1, receive_capacity=cap, local_receive_capacity=cap, published_slots=1,
+            borrowed_capacity=copies.shape[1], receive_capacity=cap, local_receive_capacity=cap,
+            published_slots=copies.shape[1],
             copies_by_rank=None if self.device_replica_planner else planner.copies_by_rank,
             owner_rows=None, route_metadata=metadata,
         )
