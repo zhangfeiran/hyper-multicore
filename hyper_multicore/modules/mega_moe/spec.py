@@ -111,7 +111,6 @@ class MegaMoeSpec:
     schedule_tokens: int | None = None
     expert_weight_layout: str = "EIO"
     auto_tokens: bool = False
-    route_mode: Literal["exact", "bounded_device"] = "exact"
     device_route_token_bound: int | None = None
     batch_experts: bool = False
     nominal_schedule: bool = False
@@ -141,7 +140,7 @@ class MegaMoeSpec:
     forward_schedule: PhaseScheduleOptions | None = None
     backward_schedule: PhaseScheduleOptions | None = None
     max_receive_rows: int | None = None
-    device_replica_planner: bool = False
+    hot_replica: bool = False
 
     @property
     def dynamic_tokens(self) -> bool:
@@ -162,17 +161,6 @@ class MegaMoeSpec:
     def routed_slots(self) -> int:
         """Return routed rows produced by local Top-K expansion."""
         return self.local_num_tokens * self.top_k
-
-
-def _device_route_capacity(spec: MegaMoeSpec, tokens: int) -> int:
-    """Bound receive storage without reading this invocation's counts to Host."""
-    if spec.route_mode != "bounded_device":
-        raise ValueError("Device routing capacity requires bounded_device routing")
-    rows = _align_capacity(tokens * spec.top_k)
-    rows = max(128, rows)
-    if rows * spec.hidden_size > 2**31 - 1:
-        raise ValueError("Device routing receive capacity exceeds int32 element offsets")
-    return rows
 
 
 def _align_capacity(capacity: int) -> int:
@@ -341,7 +329,7 @@ def bind_mega_moe_spec(
     top_k = specification["top_k"]
     dispatch_mode = specification.get("dispatch_mode", "push")
     max_receive_rows = specification.get("max_receive_rows")
-    bf16_device = (specification.get("precision") == "bf16" and specification.get("device_replica_planner")
+    bf16_device = (specification.get("precision") == "bf16" and specification.get("hot_replica")
                    and architecture == 2201 and dispatch_mode == "push")
     if max_receive_rows is not None and architecture != 3510 and not bf16_device:
         raise ValueError("Bounded device routing requires Ascend950")
@@ -366,9 +354,8 @@ def bind_mega_moe_spec(
         combine_split=specification.get("combine_split", _COMMUNICATION_SPLIT),
         max_local_num_tokens=specification.get("max_local_num_tokens"),
         max_receive_rows=max_receive_rows,
-        device_replica_planner=specification.get("device_replica_planner", False),
+        hot_replica=specification.get("hot_replica", False),
         auto_tokens=specification.get("auto_tokens", False),
-        route_mode=specification.get("route_mode", "exact"),
         device_route_token_bound=specification.get("device_route_token_bound"),
         batch_experts=specification.get("batch_experts", False),
         nominal_schedule=specification.get("nominal_schedule", False),

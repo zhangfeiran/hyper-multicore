@@ -30,7 +30,7 @@ from ...resources import _MegaMoeExecutionResources
 from ...schedule import TWO_EXPERT_PIPELINE
 from ...transport import require_queue_backend
 from .diagnostics import prepare_mx_diagnostics
-from .execution import MXFP8Execution, _ForwardBuffers, _prepare_forward_buffers, prepare_shared_forward_buffers
+from .execution import MXFP8Execution, _ForwardBuffers, _prepare_forward_buffers
 from .autograd import execute_mxfp8_experts
 from .graph import MXFP8Runtime, build_mxfp8_runtime
 from .recompute import build_input_recompute_runtime
@@ -168,12 +168,6 @@ class Resources(_MegaMoeExecutionResources):
         """Size Wave scratch for initialization by the device metadata kernel."""
         capacity = min(self.spec.ep_size * tokens * self.spec.top_k, (1 << 32) - 1)
         return token_wave_route_scratch_bytes(self.spec, capacity)
-
-    def prepare_bounded_shared(self, hidden: torch.Tensor, shared_tilings: SharedMatmulTilings) -> Any:
-        """Allocate shared operands on the caller stream without reading route counts."""
-        scratch_bytes = max(tiling.scratch_bytes for tiling in shared_tilings.forward.values())
-        return prepare_shared_forward_buffers(
-            hidden, self.spec, scratch_bytes, retain_backward=shared_tilings.backward is not None, bounded=True)
 
     def _build_phase_runtime(self, spec, device, shared_tilings, is_forward, fuse_expert_replay):
         """Create a phase runtime or bind its shared tilings to a cached template."""

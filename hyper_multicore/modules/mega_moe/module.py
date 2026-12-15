@@ -39,9 +39,7 @@ from .backends.bf16.graph import forward_fx as _forward_fx
 from .backends.bf16.graph import register_executor as _register_fx_executor
 from .invocation import prepare_expert_invocation
 from .resources import _MegaMoeExecutionResources
-from .hot_replica.planner.api import BasePlanner
-from .hot_replica.planner.hot_replica import HotReplicaPlanner
-from .hot_replica.planner.receive import receive_limit
+from .hot_replica.planner.hot_replica import HotReplicaPlanner, replica_slot_budget
 from .spec import (
     _COMMUNICATION_SPLIT,
     _align_capacity,
@@ -116,38 +114,6 @@ def _resolve_expert_options(precision, activation, numerics_options, tuning_opti
     return numerics, tuning, scheduler, activation_parameters
 
 
-def _placement_options(
-    planner, replica_bank, precision, ep_size, num_experts, dispatch_mode, partial_weight_grad_dtype,
-):
-    """Resolve the placement contract used for resource compatibility and EP agreement."""
-    options = {
-        "hot_replica": planner is not None,
-        "planner_key": None,
-        "replica_bank": replica_bank,
-        "replica_slots_per_rank": None,
-        "cross_node_cost": None,
-        "receive_capacity_percent": None,
-    }
-    if planner is None:
-        return options
-    if precision == "mxfp8":
-        if dispatch_mode != "push" or type(planner) is not HotReplicaPlanner:
-            raise ValueError("MXFP8 HotReplica requires Push and the built-in planner")
-        if partial_weight_grad_dtype != "float32":
-            raise ValueError("MXFP8 HotReplica requires float32 partial weight gradients")
-    elif precision != "bf16":
-        raise ValueError("HotReplica requires BF16 or MXFP8 precision")
-    if ep_size <= 1:
-        raise ValueError("HotReplica requires an explicit EP group with more than one rank")
-    if isinstance(planner, HotReplicaPlanner):
-        options.update(planner._resource_options(num_experts, ep_size))  # pylint: disable=protected-access
-    settings = planner.configuration_key()
-    if not isinstance(settings, str):
-        raise TypeError("Planner configuration_key() must return a string")
-    options["planner_key"] = (type(planner).__module__, type(planner).__qualname__, settings)
-    return options
-
-
 def _resolve_shared_schedule(tuning, scheduler, precision, shared_intermediate_size):
     """Validate shared expert dimensions and resolve the effective Wave settings."""
     compute_split = resolve_compute_split(tuning, scheduler, precision)
@@ -172,22 +138,38 @@ def _resolve_shared_schedule(tuning, scheduler, precision, shared_intermediate_s
     return compute_split, shared_compute_split, shared_stage_endpoints
 
 
-def _resolve_replica_options(tuning, precision, ep_group, num_experts, numerics):
-    """Resolve the planner and verify its EP placement."""
+def _resolve_replica_options(tuning, precision, ep_group, numerics):
+    """Select the execution contract once, before any ranks exchange route data."""
     planner = tuning.expert_placement
-    if planner is not None and not isinstance(planner, BasePlanner):
-        raise TypeError("expert_placement must be a BasePlanner or None")
+    bound = tuning.device_route_token_bound
+    ep_size = _resolve_ep_size(ep_group)
     if tuning.replica_bank not in ("shared", "dedicated"):
         raise ValueError("replica_bank must be shared or dedicated")
-    if tuning.replica_bank == "dedicated" and planner is None:
-        raise ValueError("A dedicated replica bank requires expert_placement")
-    ep_size = _resolve_ep_size(ep_group)
-    placement_options = _placement_options(
-        planner, tuning.replica_bank, precision, ep_size, num_experts,
-        tuning.dispatch_mode, numerics.partial_weight_grad_dtype,
-    )
-    _resolve_route_options(tuning, precision, placement_options)
-    return planner, ep_size, placement_options
+    options = dict(hot_replica=planner is not None, replica_bank=tuning.replica_bank,
+                   replica_slots_per_rank=None, receive_capacity_percent=None,
+                   device_route_token_bound=bound, local_num_tokens=_COMMUNICATION_SPLIT,
+                   max_local_num_tokens=bound, max_receive_rows=None)
+    if planner is None:
+        if bound is not None or tuning.replica_bank == "dedicated":
+            raise ValueError("device_route_token_bound and a dedicated replica bank require expert_placement")
+        return ep_size, options
+    # Custom Host planners cannot participate in the device protocol.
+    # pylint: disable-next=unidiomatic-typecheck
+    if type(planner) is not HotReplicaPlanner:
+        raise TypeError("expert_placement must be HotReplicaPlanner or None")
+    if ep_size <= 1:
+        raise ValueError("HotReplica requires an explicit EP group with more than one rank")
+    if tuning.dispatch_mode != "push":
+        raise ValueError("HotReplica requires Push")
+    if precision == "mxfp8" and numerics.partial_weight_grad_dtype != "float32":
+        raise ValueError("MXFP8 HotReplica requires float32 partial weight gradients")
+    # pylint: disable-next=unidiomatic-typecheck
+    if type(bound) is not int or bound <= 0:
+        raise ValueError("HotReplica requires a positive integer device_route_token_bound")
+    percent = planner.receive_capacity_percent
+    options.update(local_num_tokens=_align_capacity(bound), replica_slots_per_rank=planner.replica_slots_per_rank,
+                   receive_capacity_percent=None if percent == "auto" else percent)
+    return ep_size, options
 
 
 def _resolve_recompute_options(recompute_options, precision, shared_intermediate_size):
@@ -200,53 +182,6 @@ def _resolve_recompute_options(recompute_options, precision, shared_intermediate
     if recompute.shared != "none" and shared_intermediate_size is None:
         raise ValueError('Shared activation recomputation requires a fused shared expert')
     return recompute
-
-
-def _resolve_route_options(tuning, precision, options):
-    """Resolve indexed routing or device placement once per executor."""
-    mode, bound = tuning.route_mode, tuning.device_route_token_bound
-    options.update(route_mode=mode, device_route_token_bound=bound, local_num_tokens=_COMMUNICATION_SPLIT,
-                   max_local_num_tokens=None, max_receive_rows=None,
-                   device_replica_planner=False)
-    if mode not in ("exact", "bounded_device"):
-        raise ValueError("route_mode must be exact or bounded_device")
-    if precision == "mxfp8" and options["hot_replica"] and mode != "bounded_device":
-        raise ValueError("MXFP8 HotReplica requires bounded_device route_mode")
-    if mode == "exact":
-        if bound is not None:
-            raise ValueError("device_route_token_bound requires bounded_device route_mode")
-        return
-    # pylint: disable-next=unidiomatic-typecheck
-    if bound is not None and (type(bound) is not int or bound <= 0):
-        raise ValueError("device_route_token_bound must be a positive integer")
-    if options["hot_replica"]:
-        _resolve_bounded_placement(tuning, precision, options)
-        return
-    indexed = tuning.dispatch_mode == "push" and tuning.forward_dispatch_dtype == "mxfp8"
-    if bound is not None and not indexed:
-        raise ValueError("device_route_token_bound requires indexed MXFP8 Push or MXFP8 HotReplica")
-    if tuning.dispatch_mode != "pull" and not indexed:
-        raise ValueError("Device routing requires Pull, indexed MXFP8 Push or MXFP8 HotReplica")
-
-
-def _resolve_bounded_placement(tuning, precision, options):
-    """Bind device placement to its source bound and live receive policy."""
-    bound = tuning.device_route_token_bound
-    # pylint: disable-next=unidiomatic-typecheck
-    if precision == "bf16" and (type(tuning.expert_placement) is not HotReplicaPlanner or
-                                tuning.dispatch_mode != "push"):
-        raise ValueError("Bounded BF16 HotReplica requires Push and the built-in planner")
-    if bound is None:
-        raise ValueError(f"Bounded {precision.upper()} HotReplica requires device_route_token_bound")
-    options.update(local_num_tokens=_align_capacity(bound), max_local_num_tokens=bound)
-    if options["cross_node_cost"] is not None:
-        raise ValueError("Bounded HotReplica does not support cross_node_cost")
-    percent = options["receive_capacity_percent"]
-    if percent is None and options["replica_slots_per_rank"] is None:
-        raise ValueError("Bounded HotReplica requires receive_capacity_percent or replica_slots_per_rank")
-    if percent is not None and percent > 2**31 - 1:
-        raise ValueError("Bounded HotReplica requires an INT32 receive_capacity_percent")
-    options["device_replica_planner"] = True
 
 
 def _minimum_replica_percent(home, slots):
@@ -264,18 +199,18 @@ def _resolve_receive_bound(specification):
     if (specification["local_num_tokens"] * max(specification["hidden_size"], top_k) > 2**31 - 1
             or tokens * top_k * specification["ep_size"] > 2**31 - 1):
         raise ValueError("device_route_token_bound exceeds the native INT32 route limit")
-    if specification["device_replica_planner"]:
-        home = specification["num_experts"] // specification["ep_size"]
-        slots = specification["replica_slots_per_rank"]
-        percent = specification["receive_capacity_percent"]
-        if slots is None:
-            # Preserve the full available budget for tighter, best-effort requests.
-            slots = next((n for n in range(1, home + 1) if _minimum_replica_percent(home, n) <= percent), home)
-            specification["replica_slots_per_rank"] = slots
-        if percent is None:
-            percent = _minimum_replica_percent(home, slots)
-            specification["receive_capacity_percent"] = percent
-        specification["max_receive_rows"] = receive_limit(percent, tokens * top_k, 1)
+    home = specification["num_experts"] // specification["ep_size"]
+    slots = specification["replica_slots_per_rank"]
+    replica_slot_budget(home, slots)
+    percent = specification["receive_capacity_percent"]
+    if slots is None:
+        # Preserve the full available budget for tighter, best-effort requests.
+        slots = next((n for n in range(1, home + 1) if _minimum_replica_percent(home, n) <= percent), home)
+        specification["replica_slots_per_rank"] = slots
+    if percent is None:
+        percent = _minimum_replica_percent(home, slots)
+        specification["receive_capacity_percent"] = percent
+    specification["max_receive_rows"] = (percent * tokens * top_k + 99) // 100
     rows = specification["max_receive_rows"]
     if not isinstance(rows, int) or isinstance(rows, bool) or not 0 < rows <= 2**31 - _COMMUNICATION_SPLIT:
         raise ValueError("Device receive capacity must fit INT32 after tile alignment")
@@ -424,9 +359,8 @@ class MegaMoeExperts(MulticoreModule):
             tuning_options: Public experimental tuning controls, imported from
                 ``hyper_multicore.experimental``. None selects the default policy.
                 Options are validated and copied into the instance configuration.
-                An expert_placement planner enables A3 BF16 or A5 bounded MXFP8 Push
-                expert replicas on a multi-rank EP group. A3 BF16 Pull requires
-                a wheel with runtime-row GET support.
+                HotReplica uses device routing on a multi-rank Push group.
+                Set device_route_token_bound to the maximum local input length.
 
         Numerical choices and tuning options are fixed for this instance.
         Construct another executor to change them.
@@ -438,8 +372,7 @@ class MegaMoeExperts(MulticoreModule):
             tuning, scheduler, precision, shared_intermediate_size,
         )
         indexed_push = tuning.dispatch_mode == "push" and tuning.forward_dispatch_dtype == "mxfp8"
-        planner, ep_size, placement_options = _resolve_replica_options(
-            tuning, precision, ep_group, num_experts, numerics)
+        ep_size, placement_options = _resolve_replica_options(tuning, precision, ep_group, numerics)
         recompute = _resolve_recompute_options(recompute_options, precision, shared_intermediate_size)
         transport, indexed, dispatch_dtype, backward_dtype = _resolve_dispatch_options(
             tuning, precision, numerics, recompute, indexed_push,
@@ -450,7 +383,7 @@ class MegaMoeExperts(MulticoreModule):
             shared_intermediate_size, shared_stage_endpoints, compute_split, shared_compute_split,
             transport, indexed, dispatch_dtype, backward_dtype, indexed_push,
         )
-        replica_runtime = planner is not None
+        replica_runtime = placement_options["hot_replica"]
         if precision == 'mxfp8' and replica_runtime:
             if (compute_split is not None or shared_intermediate_size is not None or indexed
                     or recompute.permute or recompute.activation
@@ -469,7 +402,6 @@ class MegaMoeExperts(MulticoreModule):
             resource_scope_key=("mega_moe", shmem.root_members(ep_group) if dist.is_initialized() else id(ep_group)),
         )
         self._base_compatibility_key = compatibility_key
-        self._planner = planner
         self._replica_runtime = replica_runtime
         self._pending_layout = None
         self._initialize_module_state(specification)
@@ -631,7 +563,7 @@ class MegaMoeExperts(MulticoreModule):
         if self.precision == "mxfp8":
             try:
                 self._backend.validate_weights(self, expert_weights, hidden_states)
-                if self._planner is not None and (weight1.dtype != torch.float32 or weight2.dtype != torch.float32):
+                if self._replica_runtime and (weight1.dtype != torch.float32 or weight2.dtype != torch.float32):
                     raise ValueError("MXFP8 HotReplica requires FP32 expert roots for FP32 parameter gradients")
             except (AttributeError, TypeError, ValueError, RuntimeError) as error:
                 raise _InvalidExpertWeights(str(error)) from error
@@ -814,22 +746,18 @@ class MegaMoeExperts(MulticoreModule):
                     raise
                 tiling_error = error
         prepare_execution = None
-        prepare_local = None
         if shared_tilings is not None:
-            bounded = resources.spec.route_mode == "bounded_device"
             indexed_pull = resources.spec.fuse_token_permute and resources.spec.dispatch_mode == "pull"
-            if bounded or indexed_pull:
+            if indexed_pull:
                 prepare_execution = partial(resources.prepare_forward, shared_tilings=shared_tilings)
-            if bounded:
-                prepare_local = partial(resources.prepare_bounded_shared, hidden_flat, shared_tilings)
         if framework_callbacks:
-            if self._planner is not None and self.precision == "mxfp8":
+            if self._replica_runtime and self.precision == "mxfp8":
                 raise ValueError("MXFP8 replica execution owns its gradient and saved activation storage")
             shared["framework_callbacks"] = framework_callbacks
         with prepare_expert_invocation(
             hidden_flat, topk_ids, topk_weights, tokens_per_expert, weights, resources,
-            weight_error=weight_error, tiling_error=tiling_error, planner=self._planner,
-            prepare_execution=prepare_execution, prepare_local=prepare_local, **shared,
+            weight_error=weight_error, tiling_error=tiling_error,
+            prepare_execution=prepare_execution, **shared,
         ) as route:
             if shared_weights is not None:
                 route = replace(route, shared_tilings=shared_tilings, shared_weights=shared_weights)

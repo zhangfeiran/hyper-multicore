@@ -11,11 +11,6 @@
 
 extern "C" ASCEND_HOT_REPLICA_EXPORT int hmc_hot_replica_mte_peers(void* stream, uint8_t* peers);
 
-extern "C" ASCEND_HOT_REPLICA_EXPORT int hmc_hot_replica_prefetch_weight_kernel_do(
-    void* stream, uint8_t* home, uint8_t* slots, uint8_t* copies,
-    int64_t experts, int64_t hidden, int64_t projection, int64_t local_slots,
-    int64_t blocks, bool publish, bool finish);
-
 // BF16 uses the same device placement for weight publication and both
 // projection records. The suffix is four words per edge and one per slot.
 namespace ReplicaRole {

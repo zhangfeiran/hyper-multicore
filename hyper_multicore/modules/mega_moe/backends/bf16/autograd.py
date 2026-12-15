@@ -429,7 +429,7 @@ def _diagnostic_runtime(runtime, ordinary, extended):
 
 
 def _replica_trace_tags(plan, binding):
-    if binding is None or not binding.fused:
+    if binding is None:
         return None
     ep_rank = plan.spec.rank_id
     return {
@@ -437,8 +437,7 @@ def _replica_trace_tags(plan, binding):
         "replica_ep_rank": str(ep_rank),
         "replica_home_slots": str(binding.pool.local_experts),
         "replica_physical_slots": str(plan.spec.local_experts),
-        "replica_guest_experts": (",".join(map(str, binding.placement.copies_by_rank[ep_rank]))
-                                  if binding.placement.copies_by_rank else "device"),
+        "replica_guest_experts": "device",
     }
 
 
@@ -720,7 +719,7 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
             )
         finally:
             if acquired:
-                if not launched and weight_binding.fused:
+                if not launched:
                     weight_binding.pool.pipeline.invalidate()
                 weight_binding.release()
             if not workspace_claimed:
@@ -768,7 +767,7 @@ def _backward_with_state(ctx, grad_output, saved, permutation_inputs):
         source, grad_topk_weights = _stage_backward_source(ctx, grad_output, permutation_inputs)
         saved_probabilities = permutation_inputs[-1] if plan.spec.apply_probs_before_fc2 else None
         permutation_inputs = permutation_inputs[:1]
-        fused_owner_weights = owner_weights if acquired and binding.fused else None
+        fused_owner_weights = owner_weights if acquired else None
         execution = _prepare_backward_execution(
             workspace,
             plan,
@@ -786,7 +785,7 @@ def _backward_with_state(ctx, grad_output, saved, permutation_inputs):
             weight_binding=binding,
             runtime_override=(
                 binding.runtime(plan.bwd_runtime_config_tensor, (grad_weight1, grad_weight2))
-                if acquired and binding.fused else None
+                if acquired else None
             ),
         )
         if plan.spec.apply_probs_before_fc2 and ctx.needs_input_grad[7]:
@@ -807,40 +806,6 @@ def _backward_with_state(ctx, grad_output, saved, permutation_inputs):
         if acquired:
             binding.release()
         workspace.release(stream=workspace.lease_stream)
-
-
-class _CheckpointedMegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-method,arguments-differ
-    """Bind a retained forward to the same BF16 backward used for ordinary calls."""
-
-    @staticmethod
-    # pylint: disable-next=arguments-differ
-    def forward(
-        ctx: Any, flat: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor, metadata: RouteMetadata,
-        plan: MegaMoePlan, workspace: MegaMoeWorkspace, activation: tuple[Any, ...], probs: torch.Tensor,
-        weight_binding: Any,
-    ) -> torch.Tensor:
-        """Restore the saved output and capture the current owner weights."""
-        output, dispatch, up, act, mapping, reservation = activation
-        ctx.source_rows = mapping.numel()
-        ctx.token_rows = flat.shape[0]
-        ctx.has_permutation = ctx.has_unpermute = True
-        ctx.topk_dtype = probs.dtype
-        ctx.activation_reservation = reservation
-        ctx.weight_binding = weight_binding
-        ctx.plan = plan
-        ctx.workspace = workspace
-        metadata = metadata.for_kernel(plan.spec.hidden_size)
-        w1 = _native_weight_operand(w1, plan)
-        w2 = _native_weight_operand(w2, plan)
-        ctx.save_for_backward(
-            dispatch, up, act, w1, w2, *_backward_route_tensors(metadata), mapping, probs.float().contiguous(),
-        )
-        workspace.track_graph(ctx)
-        if weight_binding is not None:
-            weight_binding.track_graph(ctx)
-        return output
-
-    backward = staticmethod(_MegaMoeFunction.backward)
 
 
 def execute_mega_moe(
@@ -927,21 +892,13 @@ def execute_mega_moe_with_permutation(
 
 def _finish_no_grad_output(
     execution: _ForwardExecution, route: PreparedTopKRoute, plan: MegaMoePlan,
-    topk_weights: torch.Tensor, save_activation: Any,
+    topk_weights: torch.Tensor,
 ) -> torch.Tensor:
-    """Unpermute no-grad output and optionally retain checkpoint activations."""
+    """Unpermute no-grad output."""
     rows = route.routed_tokens.shape[0]
     if plan.spec.apply_probs_before_fc2:
         output = (_restore_unweighted_output(execution.combine[:rows], route.unpermute_mapping, plan.spec.top_k)
                   if rows else route.routed_tokens.new_empty((0, plan.spec.hidden_size)))
-        if save_activation is not None:
-            parts = execution.intermediates
-            dispatch = execution.dispatch
-            if plan.spec.dispatch_mode == "push":
-                # Push's dispatch aliases the leased symmetric receive buffer.
-                parts.down_proj.copy_(dispatch[:route.metadata.expert_capacity])
-                dispatch = parts.down_proj
-            save_activation(output, dispatch, parts.up_proj, parts.activation, route.unpermute_mapping)
         return output
     if not rows:
         return route.routed_tokens.new_empty((0, plan.spec.hidden_size))
@@ -967,7 +924,7 @@ def _execute_mega_moe_without_autograd(
     route: PreparedTopKRoute,
     plan: MegaMoePlan,
     workspace: MegaMoeWorkspace,
-    *, workspace_claimed: bool = False, weight_binding: Any = None, save_activation=None,
+    *, workspace_claimed: bool = False, weight_binding: Any = None,
 ) -> torch.Tensor:
     """Restore owned token outputs before releasing inference-only scratch.
 
@@ -997,14 +954,10 @@ def _execute_mega_moe_without_autograd(
             weight2, execution, stream=workspace.lease_stream,
             weight_binding=weight_binding)
         launched = True
-        if acquired and route.checkpoint_record is not None and weight_binding.fused:
-            # This stream has consumed the guest operands, including both
-            # projection-ready events, so their prefix can now be captured.
-            weight_binding.save_snapshot((weight1, weight2))
-        return _finish_no_grad_output(execution, route, plan, topk_weights, save_activation)
+        return _finish_no_grad_output(execution, route, plan, topk_weights)
     finally:
         if acquired:
-            if not launched and weight_binding.fused:
+            if not launched:
                 weight_binding.pool.pipeline.invalidate()
             weight_binding.release()
         if not workspace_claimed:

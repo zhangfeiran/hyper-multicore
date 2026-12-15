@@ -19,9 +19,8 @@ from __future__ import annotations
 from array import array
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from threading import Lock
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
@@ -32,8 +31,7 @@ from hyper_multicore._device import device_ub_bytes
 from hyper_multicore._loader import load_torch_npu
 from hyper_multicore.torch import ops as multicore_ops
 
-from .heap_manager import _HeapCapacityError
-from .spec import MegaMoeSpec, _align_capacity, _device_route_capacity
+from .spec import MegaMoeSpec, _align_capacity
 from .workspace import indexed_route_words
 
 if TYPE_CHECKING:
@@ -124,12 +122,10 @@ class PreparedTopKRoute:
     metadata: RouteMetadata
     maximum_received_slots: int = 0
     weight_binding: Any = field(default=None, repr=False, compare=False)
-    checkpoint_record: Any = field(default=None, repr=False, compare=False)
     tensor_dump: bool = False
     forward_preparation: Any = field(default=None, repr=False, compare=False)
     shared_tilings: Any = field(default=None, repr=False, compare=False)
     shared_weights: Any = field(default=None, repr=False, compare=False)
-    local_preparation: Any = field(default=None, repr=False, compare=False)
     launch_scratch: torch.Tensor | None = field(default=None, repr=False, compare=False)
     indexed_dispatch: bool = False
     dispatch_records: torch.Tensor | None = None
@@ -327,12 +323,6 @@ def _permute_and_count(hidden: torch.Tensor, ids: torch.Tensor, spec: MegaMoeSpe
         active_expert_range=[0, spec.num_experts], row_idx_type=0,
     )
     return (rows, inverse.reshape(-1).int().contiguous()), counts.int().contiguous()
-
-
-def _count_and_inverse(hidden: torch.Tensor, ids: torch.Tensor, spec: MegaMoeSpec):
-    """Use a single column to obtain routing metadata before placement."""
-    (_, inverse), counts = _permute_and_count(hidden.new_empty((hidden.shape[0], 1)), ids, spec)
-    return inverse, counts
 
 
 def _can_fuse_count(hidden: torch.Tensor, spec: MegaMoeSpec, supplied_counts) -> bool:
@@ -557,81 +547,6 @@ def _pack_host_route(
     )
 
 
-@dataclass
-class PlacementWire:
-    """Validated count exchange and lazily packed ordinary metadata."""
-
-    wire: np.ndarray
-    summary: _RouteSummary
-    source_rows: list[int]
-    stream: Any
-    metadata: RouteMetadata | None = None
-
-    def ordinary_metadata(self, spec: MegaMoeSpec, hidden: torch.Tensor) -> RouteMetadata:
-        """Build the home descriptors when placement selects the original route."""
-        if self.metadata is None:
-            metadata = _host_count_metadata(self.wire[:, 3:], spec, self.summary.capacity, hidden.device)
-            self.metadata = replace(metadata, local_num_tokens=hidden.shape[0], plan_tokens=self.summary.plan_tokens)
-        return self.metadata
-
-
-class PlacementWireCache:
-    """Own the replica route readback and metadata for one placement resource."""
-
-    @classmethod
-    def for_spec(cls, spec: MegaMoeSpec) -> PlacementWireCache | None:
-        """Use the cached host path for bounded, unbatched count exchanges."""
-        if spec.batch_experts or spec.ep_size * spec.num_experts > 16384:
-            return None
-        return cls()
-
-    def __init__(self) -> None:
-        """Allocate staging lazily when the first bounded route arrives."""
-        self.snapshot: PlacementWire | None = None
-        self.readback: tuple[torch.Tensor, Any] | None = None
-        self.lock = Lock()
-
-    def read(self, payload: torch.Tensor, spec: MegaMoeSpec, stream: Any) -> PlacementWire:
-        """Reuse the snapshot for an identical count exchange on the same stream."""
-        with self.lock:
-            wire = self._read_host(payload, stream)
-            previous = self.snapshot
-            if previous is not None and previous.stream == stream and np.array_equal(previous.wire, wire):
-                return previous
-            counts = wire[:, 3:]
-            loads = counts.reshape(spec.ep_size, spec.ep_size, spec.local_experts).sum(axis=(0, 2), dtype=np.int64)
-            start = spec.rank_id * spec.local_experts
-            active = bool(counts[:, start:start + spec.local_experts].sum(axis=0, dtype=np.int64).min() > 0)
-            rows = np.column_stack((wire[:, :3], counts.sum(1, dtype=np.int64), counts.min(1),
-                                    counts.max(1), loads)).tolist()
-            summary = _summarize_dynamic_rows(rows, spec, all_experts_active=active)
-            self.snapshot = PlacementWire(wire.copy(), summary, [row[3] for row in rows], stream)
-            return self.snapshot
-
-    def _read_host(self, payload: torch.Tensor, stream: Any) -> np.ndarray:
-        """Wait for the count exchange on its metadata stream before reading the host."""
-        if (stream is None or payload.device.type != "npu"
-                or payload.numel() * payload.element_size() > _PLACEMENT_WIRE_MAX_BYTES):
-            return payload.cpu().numpy()
-        staged = self.readback
-        if staged is None or staged[0].shape != payload.shape or staged[0].dtype != payload.dtype:
-            staged = (torch.empty(payload.shape, dtype=payload.dtype, device="cpu", pin_memory=True),
-                      torch.npu.Event())
-            self.readback = staged
-        host, ready = staged
-        with torch.npu.stream(stream):
-            host.copy_(payload, non_blocking=True)
-        ready.record(stream)
-        ready.synchronize()
-        return host.numpy()
-
-    def clear(self) -> None:
-        """Release the route metadata and pinned staging with the placement owner."""
-        with self.lock:
-            self.snapshot = None
-            self.readback = None
-
-
 def prepare_topk_route(
     hidden_states: torch.Tensor,
     topk_ids: torch.Tensor,
@@ -642,10 +557,7 @@ def prepare_topk_route(
     *,
     autograd_mask: int = 0,
     prepare_workspace: Callable[..., None] | None = None,
-    select_placement: Callable | None = None,
-    placement_wire_cache: PlacementWireCache | None = None,
     prepare_execution: Callable | None = None,
-    prepare_local: Callable[[], Any] | None = None,
     size_launch_scratch: Callable[[int], int] | None = None,
 ) -> PreparedTopKRoute:
     """Overlap Top-K permutation with count exchange and build route metadata.
@@ -660,8 +572,6 @@ def prepare_topk_route(
             requires a lease acquired by the caller or the automatic-capacity callback.
         autograd_mask: Gradient participation and tensor dump flags in dynamic mode.
         prepare_workspace: Capacity and lease callback.
-        select_placement: Optional callback to select and materialize a replica layout.
-        placement_wire_cache: Optional count readback cache owned by placement.
 
     Returns:
         Permuted tokens and exact native route metadata.
@@ -674,18 +584,15 @@ def prepare_topk_route(
             if not spec.dynamic_tokens or spec.ep_size == 1:
                 raise
             autograd_mask |= _INVALID_COUNTS_MASK
-    if spec.route_mode == "bounded_device" or spec.fuse_token_permute:
+    if spec.fuse_token_permute:
         if not spec.auto_tokens or workspace is None or hidden_states.device.type != "npu":
             raise ValueError("MegaMoE device routing requires automatic NPU workspace management")
-        if select_placement is not None:
-            raise ValueError("MegaMoE device routing does not support expert placement")
         return _prepare_device_metadata_route(hidden_states, topk_ids, flat_ids, spec, tokens_per_expert,
                                       workspace, autograd_mask, prepare_workspace, prepare_execution,
-                                      prepare_local, size_launch_scratch, probabilities=topk_weights)
+                                      size_launch_scratch, probabilities=topk_weights)
     if spec.dynamic_tokens:
         return _prepare_dynamic_route(hidden_states, topk_ids, flat_ids, spec, tokens_per_expert,
-                                      workspace, autograd_mask, prepare_workspace, select_placement,
-                                      placement_wire_cache)
+                                      workspace, autograd_mask, prepare_workspace)
     permuted = None
     if _can_fuse_count(hidden_states, spec, tokens_per_expert):
         permuted, counts = _permute_and_count(hidden_states, topk_ids, spec)
@@ -738,7 +645,6 @@ def _validate_dynamic_sizes(rows: list[list[int]], spec: MegaMoeSpec) -> None:
 _INVALID_WEIGHT_MASK = 1 << 5
 _TENSOR_DUMP_MASK = 1 << 6
 _INVALID_COUNTS_MASK = 1 << 9
-_CHECKPOINT_MASK = 1 << 10
 _INVALID_TOPK_MASK = 1 << 11
 
 
@@ -777,8 +683,6 @@ def _validate_route_flags(rows: list[list[int]]) -> None:
         _reject_invalid_route_inputs([row[2] for row in rows])
         if any((row[2] ^ flags) & _TENSOR_DUMP_MASK for row in rows):
             raise RuntimeError("MegaMoe Tensor Dump mode differs across EP ranks")
-        if any((row[2] ^ flags) & _CHECKPOINT_MASK for row in rows):
-            raise RuntimeError("MegaMoe checkpoint context differs across EP ranks")
         if any((row[2] ^ flags) & _FRAMEWORK_CALLBACKS_MASK for row in rows):
             raise RuntimeError("MegaMoE framework callbacks differ across EP ranks")
         raise RuntimeError("MegaMoe autograd participation differs across EP ranks")
@@ -1083,7 +987,7 @@ def _dynamic_header(
     values: tuple[int, int, int], dtype: torch.dtype, device: Any, workspace: MegaMoeWorkspace | None,
     *, stream: Any = None,
 ) -> torch.Tensor:
-    """Retain exact control values across checkpoint modes without changing the wire."""
+    """Encode route validation flags and the local source size."""
     key = (values, dtype, torch.device(device))
     cache = getattr(workspace, "route_header_cache", None)
     cached = cache.get(key) if isinstance(cache, OrderedDict) else None
@@ -1196,12 +1100,10 @@ def _prepare_dynamic_route(
     hidden_states: torch.Tensor, topk_ids: torch.Tensor, flat_ids: torch.Tensor, spec: MegaMoeSpec,
     supplied_counts: torch.Tensor | None, workspace: MegaMoeWorkspace | None, autograd_mask: int,
     prepare_workspace: Callable[..., None] | None = None,
-    select_placement: Callable | None = None,
-    placement_wire_cache: PlacementWireCache | None = None,
 ) -> PreparedTopKRoute:
     """Exchange variable-length metadata without adding a token-count collective."""
     if (spec.auto_tokens and hidden_states.device.type == "npu"
-            and workspace is not None and select_placement is None):
+            and workspace is not None):
         return _prepare_parallel_route(hidden_states, topk_ids, flat_ids, spec, supplied_counts,
                                        workspace, autograd_mask, prepare_workspace)
     # Invalid dynamic ranks must still enter the original collective before failing.
@@ -1210,24 +1112,17 @@ def _prepare_dynamic_route(
                     else tokens <= spec.max_local_num_tokens)
     route_stream = (torch.npu.current_stream(hidden_states.device)
                     if workspace is not None and hidden_states.device.type == "npu" else None)
-    permuted, inverse = None, None
+    permuted = None
     if within_limit and _can_fuse_count(hidden_states, spec, supplied_counts):
-        if select_placement is None:
-            permuted, supplied_counts = _permute_and_count(hidden_states, topk_ids, spec)
-        else:
-            inverse, supplied_counts = _count_and_inverse(hidden_states, topk_ids, spec)
+        permuted, supplied_counts = _permute_and_count(hidden_states, topk_ids, spec)
     counts, payload, invalid = _dynamic_route_payload(
         hidden_states, flat_ids, spec, supplied_counts, autograd_mask, workspace, stream=route_stream)
     if workspace is not None and spec.dispatch_mode != "pull":
         workspace.wait_for_reuse(stream=route_stream)
     gathered, work = _start_dynamic_gather(payload, spec)
     # Ordinary storage remains valid if count agreement triggers a SHMEM restart.
-    if permuted is None and inverse is None:
+    if permuted is None:
         permuted = _stage_dynamic_permutation(hidden_states, topk_ids, spec, invalid, workspace)
-    if select_placement is not None:
-        return _prepare_placed_route(hidden_states, topk_ids, spec, workspace, permuted,
-                                     counts, gathered, work, route_stream, prepare_workspace,
-                                     select_placement, autograd_mask, placement_wire_cache, inverse=inverse)
     permuted, summary, host_rows, metadata, work = _resolve_dynamic_permutation(
         hidden_states, topk_ids, spec, workspace, permuted, invalid, route_stream,
         prepare_workspace, gathered, work)
@@ -1270,30 +1165,18 @@ def _prepare_indexed_route_records(
 
 
 def _build_device_metadata(spec, gathered, hidden, tokens, maximum, workspace, flat_ids, probabilities,
-                           mapping, plan_tokens, indexed_dispatch, exact, pull, needs_growth,
-                           single_stream, stream, scratch_bytes, push_wave_rows, token_bound):
-    """Submit the metadata kernel and retain optional indexed record storage."""
-    index_storage = index_bounds = None
-    # The device validates every destination against the same bound.
-    # Execution buffers and local metadata still use this rank's capacity.
-    args = (gathered, spec.rank_id, device_ub_bytes(hidden.device.index), spec.hidden_size,
-            maximum, tokens, spec.top_k)
-    if indexed_dispatch:
-        index_storage, index_bounds = _prepare_indexed_route_records(
-            workspace, spec, logical_rows=plan_tokens * spec.top_k if exact and pull else flat_ids.numel(),
-            pull=pull, needs_growth=needs_growth, caller_stream=single_stream,
-            stream=stream, device=hidden.device,
-        )
-        views = multicore_ops.bounded_indexed_route(
-            *args, flat_ids.contiguous(), probabilities.float().contiguous(),
-            mapping, index_storage, 2 * spec.num_cube_cores, scratch_bytes=scratch_bytes, pull=pull,
-            wave_compute_rows=push_wave_rows, source_token_bound=token_bound or 0)
-        launch_scratch = views.pop() if scratch_bytes else None
-    elif scratch_bytes:
-        views = multicore_ops.bounded_route(*args, scratch_bytes=scratch_bytes)
-        launch_scratch = views.pop()
-    else:
-        views, launch_scratch = multicore_ops.bounded_route(*args), None
+                           mapping, plan_tokens, pull, needs_growth, stream, scratch_bytes, push_wave_rows):
+    """Build indexed records against the exact EP-wide capacity."""
+    index_storage, index_bounds = _prepare_indexed_route_records(
+        workspace, spec, logical_rows=plan_tokens * spec.top_k if pull else flat_ids.numel(),
+        pull=pull, needs_growth=needs_growth, caller_stream=False, stream=stream, device=hidden.device,
+    )
+    views = multicore_ops.bounded_indexed_route(
+        gathered, spec.rank_id, device_ub_bytes(hidden.device.index), spec.hidden_size, maximum,
+        tokens, spec.top_k, flat_ids.contiguous(), probabilities.float().contiguous(),
+        mapping, index_storage, 2 * spec.num_cube_cores, scratch_bytes=scratch_bytes, pull=pull,
+        wave_compute_rows=push_wave_rows, source_token_bound=plan_tokens)
+    launch_scratch = views.pop() if scratch_bytes else None
     return views, launch_scratch, index_storage, index_bounds
 
 
@@ -1336,152 +1219,71 @@ def _read_exact_capacity(gathered, spec):
     return summary, plan_tokens, maximum, capacity
 
 
-def _gather_device_route(hidden, flat_ids, spec, supplied_counts, autograd_mask, workspace, stream,
-                         indexed_dispatch, quantize_source, size_scratch, prepare_source):
-    """Join counter exchange after optionally sizing scratch and publishing the local source."""
-    # The existing device validation also checks that every source uses the same row layout.
-    scratch_bytes, permuted = 0, None
-    layout_bit = _INDEXED_SOURCE_MASK if indexed_dispatch else 0
-    if quantize_source:
-        layout_bit |= _MXFP8_SOURCE_MASK
-    counts, payload, _ = _dynamic_route_payload(
-        hidden, flat_ids, spec, supplied_counts, autograd_mask | layout_bit, workspace, stream=stream)
-    gathered, work = _start_dynamic_gather(payload, spec)
-    try:
-        if size_scratch is not None:
-            scratch_bytes = size_scratch()
-        if prepare_source is not None:
-            # Let the count exchange run while the caller stream permutes into the source buffer.
-            permuted = prepare_source()
-    finally:
-        if work is not None:
-            work.wait()  # Metadata must see the completed count exchange.
-    return counts, gathered, scratch_bytes, permuted
-
-
-def _bounded_scratch_sizer(size_launch_scratch, plan_tokens, *, pull, exact):
-    """Defer the bounded Pull scratch-size query until after issuing AllGather."""
-    if size_launch_scratch is not None and pull and not exact:
-        return lambda: size_launch_scratch(plan_tokens)
-    return None
-
-
-def _prepare_metadata_consumers(stream, invalid_preparation, needs_growth, prepare_local):
-    """Wait for validation before local expert preparation when required."""
-    if invalid_preparation:
-        # Converge invalid participation on the device before preparing local expert operands.
-        stream.synchronize()
-        raise RuntimeError("MegaMoE device route rejected local expert preparation")
-    if needs_growth:
-        # Check the gathered route before entering collective heap growth.
-        stream.synchronize()
-    return prepare_local() if prepare_local is not None else None
-
-
-def _select_metadata_stream(hidden, ids, flat_ids, supplied_counts, probabilities, spec, workspace,
-                             exact, needs_growth, invalid_preparation):
-    """Choose the bounded caller-stream path or use the side stream before allocating."""
-    caller = torch.npu.current_stream(hidden.device)
-    single_stream = not exact and spec.ep_size > 1 and not needs_growth and not invalid_preparation
-    stream_scope = (nullcontext(caller) if single_stream else _bounded_route_side_stream(
-        workspace, caller, hidden.device, (hidden, ids, flat_ids, supplied_counts, probabilities),
-    ))
-    return caller, single_stream, stream_scope
-
-
 def _prepare_device_metadata_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: torch.Tensor,
                            spec: MegaMoeSpec, supplied_counts: torch.Tensor | None,
                            workspace: MegaMoeWorkspace, autograd_mask: int,
                            prepare_workspace: Callable[[int, int], None] | None,
                            prepare_execution: Callable | None = None,
-                           prepare_local: Callable[[], Any] | None = None,
                            size_launch_scratch: Callable[[int], int] | None = None, *,
                            probabilities: torch.Tensor | None = None) -> PreparedTopKRoute:
-    """Prepare indexed or bounded route operands from the current count exchange.
-
-    Exact routing reads its invocation summary before allocating, while bounded routing
-    validates its configured envelope on Device. Indexed Pull uses equal physical
-    record strides across the EP group even when actual input lengths differ.
-    """
-    pull = spec.dispatch_mode == "pull"
+    """Read exact dimensions before building indexed metadata and leasing the workspace."""
     if prepare_workspace is None:
         raise RuntimeError("MegaMoE device routing requires automatic workspace management")
-    tokens = hidden.shape[0]
-    exact = spec.route_mode == "exact"
-    token_bound = spec.device_route_token_bound
-    reserved_tokens = tokens if token_bound is None else token_bound
-    plan_tokens = max(128, _align_capacity(reserved_tokens))
-    capacity = 0 if exact else _device_route_capacity(spec, reserved_tokens)
-    maximum = capacity
-    indexed_dispatch = spec.fuse_token_permute
+    pull = spec.dispatch_mode == "pull"
     quantize_source = spec.forward_dispatch_dtype == "mxfp8"
+    tokens = hidden.shape[0]
     push_wave_rows = 0 if pull else spec.compute_split or 0
-    index_layout_mapping = mapping = None
-
-    def _workspace_needs_growth() -> bool:
-        return (workspace.routed_slots < plan_tokens * spec.top_k
-                or (workspace.source_buffer is None if pull else workspace.expert_capacity < maximum))
-
-    def _prepare_source():
-        prepare_workspace(plan_tokens, maximum)
-        if indexed_dispatch:
-            if not pull:
-                return None, mapping
-            source = workspace.source_buffer
-            if not quantize_source:
-                source[:tokens].copy_(hidden)
-            return source[:flat_ids.numel()], mapping
-        return _permute_dynamic_pull(hidden, ids, spec, workspace)
-    needs_growth = not exact and _workspace_needs_growth()
-    invalid_preparation = autograd_mask & (_INVALID_WEIGHT_MASK | _SHARED_TILING_ERROR_MASK)
-    caller, single_stream, stream_scope = _select_metadata_stream(
-        hidden, ids, flat_ids, supplied_counts, probabilities, spec, workspace,
-        exact, needs_growth, invalid_preparation,
-    )
-    scratch_sizer = _bounded_scratch_sizer(size_launch_scratch, plan_tokens, pull=pull, exact=exact)
-    summary = None
-    with stream_scope as stream:
+    index_layout_mapping = None
+    scratch_bytes = 0
+    caller = torch.npu.current_stream(hidden.device)
+    with _bounded_route_side_stream(
+        workspace, caller, hidden.device, (hidden, ids, flat_ids, supplied_counts, probabilities),
+    ) as stream:
         with torch.npu.stream(stream):
-            if indexed_dispatch and not (exact and pull):
+            if not pull:
                 mapping = torch.empty_like(flat_ids, dtype=torch.int32)
-            counts, gathered, scratch_bytes, permuted = _gather_device_route(
-                hidden, flat_ids, spec, supplied_counts, autograd_mask, workspace, stream,
-                indexed_dispatch, quantize_source, scratch_sizer, _prepare_source if single_stream else None,
-            )
-            if exact:
-                summary, plan_tokens, maximum, capacity = _read_exact_capacity(gathered, spec)
-                token_bound, needs_growth = plan_tokens, _workspace_needs_growth()
-                if pull:
-                    index_layout_mapping = torch.empty(
-                        plan_tokens * spec.top_k, dtype=torch.int32, device=hidden.device)
-                    mapping = index_layout_mapping[:flat_ids.numel()]
-                    if size_launch_scratch is not None:
-                        scratch_bytes = size_launch_scratch(plan_tokens)
+            flags = autograd_mask | _INDEXED_SOURCE_MASK | (_MXFP8_SOURCE_MASK if quantize_source else 0)
+            counts, payload, _ = _dynamic_route_payload(
+                hidden, flat_ids, spec, supplied_counts, flags, workspace, stream=stream)
+            gathered, work = _start_dynamic_gather(payload, spec)
+            if work is not None:
+                work.wait()
+            summary, plan_tokens, maximum, capacity = _read_exact_capacity(gathered, spec)
+            needs_growth = (workspace.routed_slots < plan_tokens * spec.top_k or
+                            (workspace.source_buffer is None if pull else workspace.expert_capacity < maximum))
+            if pull:
+                index_layout_mapping = torch.empty(plan_tokens * spec.top_k, dtype=torch.int32, device=hidden.device)
+                mapping = index_layout_mapping[:flat_ids.numel()]
+                if size_launch_scratch is not None:
+                    scratch_bytes = size_launch_scratch(plan_tokens)
             views, launch_scratch, index_storage, index_bounds = _build_device_metadata(
                 spec, gathered, hidden, tokens, maximum, workspace, flat_ids, probabilities, mapping,
-                plan_tokens, indexed_dispatch, exact, pull, needs_growth, single_stream, stream,
-                scratch_bytes, push_wave_rows, token_bound,
+                plan_tokens, pull, needs_growth, stream, scratch_bytes, push_wave_rows,
             )
-        local = _prepare_metadata_consumers(stream, invalid_preparation, needs_growth, prepare_local)
-        if not single_stream:
-            permuted = _prepare_source()
-            if indexed_dispatch:
-                mapping.record_stream(caller)
+        if needs_growth:
+            stream.synchronize()
+        prepare_workspace(plan_tokens, maximum)
+        source = None
+        if pull:
+            source = workspace.source_buffer[:flat_ids.numel()]
+            if not quantize_source:
+                workspace.source_buffer[:tokens].copy_(hidden)
+        mapping.record_stream(caller)
         records = _publish_indexed_records(
             workspace, pull, index_storage, index_bounds, push_wave_rows, flat_ids.numel(), caller,
         )
         prepared = (None if prepare_execution is None or not pull else
-                    prepare_execution(plan_tokens, capacity, permuted[0]))
+                    prepare_execution(plan_tokens, capacity, source))
     metadata = _bind_metadata_views(
         views, capacity, tokens, plan_tokens, spec.hidden_size, summary,
         (counts, launch_scratch), caller,
     )
     return PreparedTopKRoute(
-        routed_tokens=permuted[0], unpermute_mapping=permuted[1], tokens_per_expert=counts,
+        routed_tokens=source, unpermute_mapping=mapping, tokens_per_expert=counts,
         received_counts=metadata.combine_size.reshape(spec.ep_size, spec.local_experts),
         maximum_received_slots=maximum, metadata=metadata, forward_preparation=prepared,
-        local_preparation=local, launch_scratch=launch_scratch,
-        indexed_dispatch=indexed_dispatch, dispatch_records=records, indexed_layout_mapping=index_layout_mapping)
+        launch_scratch=launch_scratch,
+        indexed_dispatch=True, dispatch_records=records, indexed_layout_mapping=index_layout_mapping)
 
 
 def _prepare_parallel_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: torch.Tensor,
@@ -1583,59 +1385,6 @@ def _collect_parallel_metadata(hidden, counts, gathered, work, spec, workspace, 
                 for expert in range(spec.rank_id * spec.local_experts, (spec.rank_id + 1) * spec.local_experts))
             metadata = metadata.with_active_experts(active, hidden.shape[0], summary[1], capacity=summary[0])
     return summary, host_rows, metadata, pending
-
-
-def _prepare_placed_route(hidden, ids, spec, workspace, permuted, counts, gathered,
-                          work, stream, prepare_workspace, select_placement, autograd_mask=0,
-                          placement_wire_cache=None, *, inverse=None):
-    """Select a per-call route between count validation and capacity commitment."""
-    if work is not None:
-        work.wait()
-    if permuted is not None:
-        inverse = permuted[1]
-    if placement_wire_cache is not None:
-        snapshot = placement_wire_cache.read(gathered, spec, stream)
-        summary = snapshot.summary
-        host_rows = None
-        metadata = None
-        selected = select_placement(hidden, ids, gathered, summary, snapshot.source_rows,
-                                    inverse, autograd_mask, snapshot=snapshot)
-    else:
-        source_rows = []
-        summary, host_rows, metadata = _read_cached_route(
-            gathered, spec, workspace, hidden.device, source_rows, stream=stream)
-        selected = select_placement(
-            hidden, ids, gathered, summary, source_rows, inverse, autograd_mask, host_rows=host_rows,
-        )
-    if selected is not None:
-        try:
-            prepare_workspace(summary.plan_tokens, selected.placement.receive_capacity, placed=True)
-        except _HeapCapacityError:
-            if selected.mandatory:
-                raise
-            selected = None
-    if selected is None:
-        if placement_wire_cache is not None:
-            metadata = snapshot.ordinary_metadata(spec, hidden)
-        prepare_workspace(summary.plan_tokens, summary.maximum)
-        permuted = _materialize_route_permutation(hidden, ids, spec, workspace, permuted)
-        return _finalize_dynamic_route(
-            permuted, counts, summary, host_rows, metadata, None, gathered, spec,
-            workspace, hidden.device, hidden.shape[0])
-    binding = selected
-    placement = binding.placement
-    table = placement.counts_by_source
-    virtual_spec = replace(spec, num_experts=table.shape[1])
-    virtual_counts = table[virtual_spec.rank_id].contiguous()
-    metadata = placement.route_metadata
-    virtual_table = gathered if metadata is not None else torch.cat((gathered[:, :3], table.to(gathered.dtype)), dim=1)
-    local_load = placement.local_receive_capacity
-    virtual_summary = _RouteSummary(max(1, local_load), summary.plan_tokens, placement.receive_capacity)
-    virtual_tokens = _materialize_route_permutation(hidden, placement.virtual_ids, virtual_spec, workspace)
-    route = _finalize_dynamic_route(
-        virtual_tokens, virtual_counts, virtual_summary, None, metadata, None, virtual_table,
-        virtual_spec, workspace, hidden.device, hidden.shape[0])
-    return replace(route, weight_binding=binding, tensor_dump=bool(autograd_mask & _TENSOR_DUMP_MASK))
 
 
 class _EmptyTopKOutput(torch.autograd.Function):  # pylint: disable=abstract-method,arguments-differ

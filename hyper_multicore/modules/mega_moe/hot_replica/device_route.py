@@ -131,11 +131,8 @@ def prepare_device_route(
         raise RuntimeError("Input exceeds device_route_token_bound or has invalid MegaMoe route participation")
     cap = spec.max_receive_rows
     placement = _LoweredPlacement(
-        virtual_ids=None, copies_by_rank=None,
         counts_by_source=virtual_wire[:, 3:], copies=copies,
-        borrowed_capacity=copies.shape[1], receive_capacity=cap, local_receive_capacity=cap,
-        published_slots=copies.shape[1],
-        owner_rows=None, route_metadata=metadata,
+        borrowed_capacity=copies.shape[1], receive_capacity=cap, route_metadata=metadata,
     )
     binding = backend.bind_device(hidden, placement, bands)
     parent.prepare_auto_workspace(spec.local_num_tokens, cap, hidden)

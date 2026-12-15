@@ -280,10 +280,8 @@ class MXFP8Execution:
         """Bind current shared weight views and preserve any preallocated local preparation."""
         shared = None
         if shared_weights is not None:
-            shared = route.local_preparation
-            if shared is None:
-                shared = prepare_shared_forward_buffers(
-                    hidden, spec, plan.forward.host.shared_scratch_bytes, retain_backward=retain_backward)
+            shared = prepare_shared_forward_buffers(
+                hidden, spec, plan.forward.host.shared_scratch_bytes, retain_backward=retain_backward)
             w1, w2 = shared_weights
             shared.update(group=plan.forward.shared_group, bmm=plan.forward.bmm,
                           w1=w1.row_data, w1_scale=w1.row_scale, w2=w2.row_data, w2_scale=w2.row_scale)

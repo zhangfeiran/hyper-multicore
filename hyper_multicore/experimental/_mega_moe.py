@@ -18,7 +18,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Literal
 
-from hyper_multicore.modules.mega_moe.hot_replica.planner.api import BasePlanner
+from hyper_multicore.modules.mega_moe.hot_replica.planner.hot_replica import HotReplicaPlanner
 
 
 @dataclass(frozen=True)
@@ -144,7 +144,7 @@ class MegaMoeTuningOptions:
     Args:
         dispatch_mode: ``"push"`` uses PUT dispatch; ``"pull"`` uses GET dispatch.
             Omitted selects Pull, or Push when expert placement is configured.
-            An explicit Pull remains valid with supported expert placement. Both modes use PUT for Combine.
+            Expert placement requires Push. Both modes use PUT for Combine.
         initial_capacity_factor: Initial reservation multiplier for Push receive
             rows or Pull source tokens. ``None`` selects 1.25 for Push and 1.0 for Pull.
         capacity_growth_factor: Growth multiplier for source tokens and the Push
@@ -165,19 +165,15 @@ class MegaMoeTuningOptions:
         backward_dispatch_dtype: Experimental routed dY transport format. Defaults to "bf16".
             "mxfp8" requires MXFP8 forward Dispatch and FC2 pre-weighting. It uses the received row
             values for dA and requantizes them along the column axis for dW2, changing dW2 numerics.
-        route_mode: Exact routing uses the actual receive counts. Experimental
-            bounded_device routing uses a receive bound and validates counts on Device.
-        device_route_token_bound: Positive per-rank source token ceiling for bounded_device
-            indexed MXFP8 Push or BF16/MXFP8 HotReplica Push. Indexed Push reserves the
-            ceiling times Top-K, aligned to 128 rows. HotReplica also applies its receive
-            percentage to the reservation. It targets the current group load first and
-            can raise the target for K64 cuts without exceeding the reservation.
-        expert_placement: None keeps experts on their home ranks. Ascend910_93 BF16 uses
-            a host planner. Ascend950 MXFP8 Push requires the built-in HotReplicaPlanner,
-            FP32 weight gradients, bounded_device and an explicit token ceiling.
-            Set receive_capacity_percent to infer the
-            guest slots per rank, or replica_slots_per_rank to infer the percentage.
-            Setting both fixes both budgets. Device placement uses FIFO replica queues.
+        device_route_token_bound: Required positive per-rank input token ceiling for
+            HotReplica. The receive reservation also accounts for Top-K and the
+            planner's percentage. A K64 split may exceed its live target within
+            this reservation. Leave unset for ordinary routing.
+        expert_placement: None keeps experts on their home ranks and reads back
+            exact receive capacity. HotReplicaPlanner enables device planning and
+            routing on a multi-rank Push group, even for empty plans. Configure
+            receive_capacity_percent to infer slots, replica_slots_per_rank to
+            infer the percentage, or both to fix both budgets.
         replica_bank: "shared" leases one compatible bank across serial layers.
             "dedicated" reserves a separate bank for this executor's resource group.
     """
@@ -188,11 +184,10 @@ class MegaMoeTuningOptions:
     dispatch_split: int = 4096
     combine_split: int = 4096
     scheduler: MegaMoeSchedulerOptions | None = None
-    expert_placement: BasePlanner | None = None
+    expert_placement: HotReplicaPlanner | None = None
     replica_bank: Literal["shared", "dedicated"] = "shared"
     compute_split: int | None = None
     forward_dispatch_dtype: Literal["bf16", "mxfp8"] = "bf16"
     backward_dispatch_dtype: Literal["bf16", "mxfp8"] = "bf16"
     shared_compute_split: int | None = None
-    route_mode: Literal["exact", "bounded_device"] = "exact"
     device_route_token_bound: int | None = None

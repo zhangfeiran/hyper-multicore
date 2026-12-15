@@ -152,7 +152,7 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool, home_experts: int, 
                        stripe: bool, row_only_input: bool = False, packed_input: bool = False) -> MXFP8Runtime:
     """Lower the bounded Push schedule. Segmented Dispatch uses whole experts."""
     if (spec.architecture != 3510 or spec.transport_engine != 'udma' or spec.dispatch_mode != 'push'
-            or not spec.device_replica_planner or spec.max_receive_rows is None
+            or not spec.hot_replica or spec.max_receive_rows is None
             or spec.partial_weight_grad_dtype != 'float32'):
         raise ValueError("MX replicas require bounded Ascend950 UDMA Push with FP32 TN outputs")
     if guest_bands and (spec.ready_depth or spec.dispatch_split < spec.local_num_tokens or
