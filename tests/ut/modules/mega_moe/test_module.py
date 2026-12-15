@@ -297,6 +297,24 @@ class TestMegaMoeExperts(unittest.TestCase):
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
+    def test_ascend950_local_route_requires_rank_consensus(self) -> None:
+        """Reject a mixed Mesh and SDK-default group before symmetric allocation."""
+        resources = common_resources._MegaMoeExecutionResources.__new__(common_resources._MegaMoeExecutionResources)
+        resources.spec = SimpleNamespace(ep_size=2, ep_group=object(), expert_weight_layout="EOI", architecture=3510)
+
+        def gather(output: list, value: Any, **_kwargs: Any) -> None:
+            manifest, has_ub, failure = value
+            self.assertEqual(manifest[-2], "mesh")
+            peer = (*manifest[:-2], "auto", manifest[-1])
+            output[:] = [value, (peer, has_ub, failure)]
+
+        with (patch.dict("os.environ", HYPER_MULTICORE_SHMEM_UDMA_LOCAL_ROUTE="mesh"),
+              patch.object(common_resources.dist, "all_gather_object", side_effect=gather),
+              self.assertRaisesRegex(ValueError, "configurations differ")):
+            resources._validate_distributed_configuration(({"local_num_tokens": 128},))
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
     def test_expert_options_participate_in_rank_consensus(self) -> None:
         """Reject a rank using different numerical options or scheduling settings."""
         resources = mega_moe_module._MegaMoeExecutionResources.__new__(mega_moe_module._MegaMoeExecutionResources)

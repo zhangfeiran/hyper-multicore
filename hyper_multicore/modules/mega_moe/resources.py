@@ -375,7 +375,8 @@ class _MegaMoeExecutionResources:
         manifest = ("dynamic_tokens_v4", "bfloat16", self.spec.expert_weight_layout, self.spec.architecture,
                     tuple(tuple(spec.get(key) for key in fields) for spec in specifications))
         if self.spec.architecture == 3510:
-            manifest = (*manifest[:-1], os.environ.get("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", "2"), manifest[-1])
+            manifest = (*manifest[:-1], os.environ.get("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", "2"),
+                        os.environ.get("HYPER_MULTICORE_SHMEM_UDMA_LOCAL_ROUTE", "auto"), manifest[-1])
         failure = None if local_error is None else _collective.failure_report(local_error)
         reports = [None] * self.spec.ep_size
         dist.all_gather_object(reports, (manifest, has_ub, failure), group=self.spec.ep_group)
