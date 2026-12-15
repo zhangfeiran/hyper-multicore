@@ -11,24 +11,25 @@
 namespace MulticoreRuntime {
 
 #if !defined(__DAV_CUBE__) && !defined(__DAV_C220_CUBE__)
+template <bool CopyOnly>
 __aicore__ inline void LoadReplicaGradientBlock(AscendC::LocalTensor<float> local,
-                                                AscendC::LocalTensor<float> remote,
-                                                AscendC::GlobalTensor<float> &home,
-                                                AscendC::GlobalTensor<float> &guest,
-                                                int64_t offset, uint32_t count, int32_t event) {
+                                               AscendC::LocalTensor<float> remote,
+                                               AscendC::GlobalTensor<float> &home,
+                                               AscendC::GlobalTensor<float> &guest,
+                                               int64_t offset, uint32_t count, int32_t event) {
   AscendC::DataCopyExtParams params{1, count * static_cast<uint32_t>(sizeof(float)), 0, 0, 0};
   AscendC::DataCopyPadExtParams<float> padding{false, 0, 0, 0};
   AscendC::DataCopyPad(local, home[offset], params, padding);
-  AscendC::DataCopyPad(remote, guest[offset], params, padding);
+  if constexpr (!CopyOnly) AscendC::DataCopyPad(remote, guest[offset], params, padding);
   AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(event);
 }
 #endif
 
 // Every worker owns disjoint blocks; peers visit each block in the same FP32 order.
-template <bool FinalBf16 = false>
+template <bool FinalBf16 = false, bool CopyOnly = false>
 __aicore__ inline void AddReplicaGradient(GM_ADDR output, GM_ADDR source, int64_t elements,
-                                          int32_t peer, int32_t worker, int32_t workers,
-                                          GM_ADDR final_output = nullptr) {
+                                         int32_t peer, int32_t worker, int32_t workers,
+                                         GM_ADDR final_output = nullptr) {
 #if !defined(__DAV_CUBE__) && !defined(__DAV_C220_CUBE__)
   constexpr int32_t block_elements = 4096;
   constexpr int32_t buffers = 2;
@@ -42,30 +43,32 @@ __aicore__ inline void AddReplicaGradient(GM_ADDR output, GM_ADDR source, int64_
     final_home.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(final_output), elements);
   }
   home.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(output), elements);
-  auto mapped = hyper_multicore::shmem::data_plane::remote_ptr(
-      reinterpret_cast<__gm__ void *>(source), peer);
-  if (mapped == nullptr) AscendC::Trap();
-  guest.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(mapped), elements);
+  if constexpr (!CopyOnly) {
+    auto mapped = hyper_multicore::shmem::data_plane::remote_ptr(
+        reinterpret_cast<__gm__ void *>(source), peer);
+    if (mapped == nullptr) AscendC::Trap();
+    guest.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(mapped), elements);
+  }
   const int64_t stride = static_cast<int64_t>(workers) * block_elements;
   const int64_t first = static_cast<int64_t>(worker) * block_elements;
   for (int32_t slot = 0; slot < buffers; ++slot) {
     const int64_t offset = first + slot * stride;
     if (offset < elements) {
       const uint32_t count = static_cast<uint32_t>(elements - offset < block_elements ? elements - offset
-                                                                                      : block_elements);
-      LoadReplicaGradientBlock(storage[slot * 2 * block_elements], storage[(slot * 2 + 1) * block_elements],
-                               home, guest, offset, count, slot);
+                                                                                     : block_elements);
+      LoadReplicaGradientBlock<CopyOnly>(storage[slot * 2 * block_elements], storage[(slot * 2 + 1) * block_elements],
+                                         home, guest, offset, count, slot);
     }
   }
   int32_t slot = 0;
-  for (int64_t offset = first; offset < elements; offset += stride) {
+  for (int64_t offset = static_cast<int64_t>(worker) * block_elements; offset < elements;
+       offset += stride) {
     auto local = storage[slot * 2 * block_elements];
     auto remote = storage[(slot * 2 + 1) * block_elements];
-    const uint32_t count = static_cast<uint32_t>(elements - offset < block_elements ? elements - offset
-                                                                                    : block_elements);
+    uint32_t count = static_cast<uint32_t>(elements - offset < block_elements ? elements - offset : block_elements);
     AscendC::DataCopyExtParams params{1, count * static_cast<uint32_t>(sizeof(float)), 0, 0, 0};
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(slot);
-    AscendC::Add(local, local, remote, count);
+    if constexpr (!CopyOnly) AscendC::Add(local, local, remote, count);
     if constexpr (FinalBf16) {
       // The guest tile is dead after Add, so its UB slot can hold the final BF16 tile.
       AscendC::PipeBarrier<PIPE_V>();
@@ -86,8 +89,8 @@ __aicore__ inline void AddReplicaGradient(GM_ADDR output, GM_ADDR source, int64_
     const int64_t next = offset + buffers * stride;
     if (next < elements) {
       const uint32_t next_count = static_cast<uint32_t>(elements - next < block_elements ? elements - next
-                                                                                         : block_elements);
-      LoadReplicaGradientBlock(local, remote, home, guest, next, next_count, slot);
+                                                                                       : block_elements);
+      LoadReplicaGradientBlock<CopyOnly>(local, remote, home, guest, next, next_count, slot);
     }
     slot = (slot + 1) % buffers;
   }
@@ -98,7 +101,7 @@ __aicore__ inline void AddReplicaGradient(GM_ADDR output, GM_ADDR source, int64_
 
 }  // namespace MulticoreRuntime
 
-#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201 || __NPU_ARCH__ == 3510)
 #define HMC_REPLICA_BANDS_ENABLED 1
 #else
 #define HMC_REPLICA_BANDS_ENABLED 0
@@ -109,11 +112,18 @@ struct ReplicaGradientBandRecord {
   uint64_t home, slots, epoch, rows, columns, band_rows, bands;
   uint64_t owner, guest, owner_flags, guest_flags, owned;
   uint64_t scratch, rank, ack, done;
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+  uint64_t guest_ready;
+#endif
 };
 struct ReplicaGradientBandEdge {
   uint64_t peer, slot, owner, last;
 };
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+static_assert(sizeof(ReplicaGradientBandRecord) == 136);
+#else
 static_assert(sizeof(ReplicaGradientBandRecord) == 128);
+#endif
 static_assert(sizeof(ReplicaGradientBandEdge) == 32);
 constexpr uint64_t kFp32ReplicaGradientTable = 2;
 constexpr uint64_t kBf16ReplicaGradientTable = 3;
@@ -241,6 +251,68 @@ __aicore__ inline void ReduceFp32ReplicaEdge(const __gm__ ReplicaGradientBandRec
 }
 #endif
 
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510 && !defined(__DAV_CUBE__)
+__aicore__ inline void PublishA5ReplicaGradientReady(const __gm__ ReplicaGradientBandRecord *record,
+                                                    uint32_t worker, uint32_t cubes, uint32_t ep) {
+  if (record == nullptr || record->guest_ready == 0 || record->rank >= ep || record->slots > record->home ||
+      record->owned > ep * record->slots || record->bands != 1) AscendC::Trap();
+  const auto owners = GradientBandGuestOwners(record);
+  for (uint32_t slot = worker; slot < record->slots; slot += kA5ReplicaHelpers) {
+    const uint64_t peer = owners[slot];
+    if (peer == UINT64_MAX) continue;
+    if (peer >= ep) AscendC::Trap();
+    const auto flags = GradientBandExpertFlags(record, record->home + slot, cubes);
+    for (uint32_t cube = 0; cube < cubes; ++cube) {
+      WaitReplicaEpoch(flags + cube * kReplicaFlagLineBytes, record->epoch);
+    }
+    const uint64_t line = record->rank * record->home + slot;
+    hyper_multicore::shmem::data_plane::signal_set(
+        reinterpret_cast<__gm__ int32_t *>(record->guest_ready + line * kReplicaFlagLineBytes),
+        static_cast<int32_t>(record->epoch), static_cast<int32_t>(peer));
+  }
+}
+
+__aicore__ inline void ReturnA5ReplicaGradientBands(const __gm__ ReplicaGradientBandRecord *record,
+                                                   uint32_t worker, uint32_t cubes, uint32_t ep) {
+  using MulticoreRuntime::AddReplicaGradient;
+  if (record == nullptr || record->rows == 0 || record->columns == 0 || record->bands != 1 ||
+      record->band_rows != record->rows || record->scratch == 0 || record->owned > ep * record->slots) AscendC::Trap();
+  const auto edges = reinterpret_cast<const __gm__ ReplicaGradientBandEdge *>(record + 1);
+  const uint64_t elements = record->rows * record->columns;
+  constexpr uint32_t workers = kA5ReplicaHelpers;
+  for (uint32_t i = 0; i < record->owned; ++i) {
+    const auto peer = edges[i].peer, slot = edges[i].slot, owner = edges[i].owner;
+    if (peer >= ep || slot >= record->slots || owner >= record->home) AscendC::Trap();
+    const uint64_t line = peer * record->home + slot;
+    WaitReplicaEpoch(record->guest_ready + line * kReplicaFlagLineBytes, record->epoch);
+    const auto flags = GradientBandExpertFlags(record, owner, cubes);
+    for (uint32_t cube = 0; cube < cubes; ++cube) {
+      WaitReplicaEpoch(flags + cube * kReplicaFlagLineBytes, record->epoch);
+    }
+    auto dst = reinterpret_cast<GM_ADDR>(record->scratch + owner * elements * sizeof(float));
+    auto src = reinterpret_cast<GM_ADDR>(record->guest + slot * elements * sizeof(float));
+    if (edges[i].last != 0) {
+      auto final = reinterpret_cast<GM_ADDR>(record->owner + owner * elements * sizeof(bfloat16_t));
+      AddReplicaGradient<true>(dst, src, elements, peer, worker, workers, final);
+    } else {
+      AddReplicaGradient(dst, src, elements, peer, worker, workers);
+    }
+  }
+  for (uint32_t owner = 0; owner < record->home; ++owner) {
+    bool has_guest = false;
+    for (uint32_t i = 0; i < record->owned; ++i) has_guest |= edges[i].owner == owner;
+    if (has_guest) continue;
+    const auto flags = GradientBandExpertFlags(record, owner, cubes);
+    for (uint32_t cube = 0; cube < cubes; ++cube) {
+      WaitReplicaEpoch(flags + cube * kReplicaFlagLineBytes, record->epoch);
+    }
+    auto src = reinterpret_cast<GM_ADDR>(record->scratch + owner * elements * sizeof(float));
+    auto dst = reinterpret_cast<GM_ADDR>(record->owner + owner * elements * sizeof(bfloat16_t));
+    AddReplicaGradient<true, true>(src, nullptr, elements, 0, worker, workers, dst);
+  }
+  FinishReplicaBandReads(record, edges, worker, workers, ReplicaGradientTrace{nullptr, 0, 0});
+}
+#endif
 __aicore__ inline void ReturnReplicaGradientBands(const __gm__ ReplicaGradientBandRecord *record,
                                                  GM_ADDR groups_address, uint32_t worker, uint32_t cubes, uint32_t ep,
                                                  ReplicaGradientTrace &trace) {

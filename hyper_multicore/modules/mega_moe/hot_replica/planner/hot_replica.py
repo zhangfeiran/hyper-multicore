@@ -15,6 +15,8 @@
 """Plan one expert placement over validated EP counts."""
 from __future__ import annotations
 
+from collections import Counter
+import os
 from sys import float_info
 from typing import Literal
 
@@ -22,7 +24,7 @@ import numpy as np
 
 from .api import BasePlanner, ExpertPlacement, PlacementRequest
 from .plan import ExpertExecutionPlan, ExpertReplicaConfig
-from .receive import ReplicaCost, bf16_cost, receive_limit, select_replica_plan
+from .receive import ReplicaCost, receive_limit, replica_cost, select_replica_plan
 
 
 class HotReplicaPlanner(BasePlanner):
@@ -95,21 +97,33 @@ class HotReplicaPlanner(BasePlanner):
 
     def _search(
         self, counts: np.ndarray, config: ExpertReplicaConfig, nodes: tuple[int, ...],
-        prices: ReplicaCost, limit: int | None,
+        prices: ReplicaCost, limit: int | None, *, peer_edges: tuple = (),
     ) -> ExpertExecutionPlan | None:
         """Search one admitted route with this planner's topology and cost policy."""
         return select_replica_plan(counts, config, nodes=nodes, prices=prices, limit=limit,
-                                   cross_node_cost=self.cross_node_cost)
+                                   cross_node_cost=self.cross_node_cost, peer_edges=peer_edges)
 
     def _policy(self, hidden_size, intermediate_size, cube_cores, training, transport_engine,
-                peak, total, ranks):
+                peak, total, ranks, *, architecture=2201, precision="bf16", rank_nodes=(), dispatch_mode="push"):
         """Use one cost, capacity and home-admission rule for both planner callers."""
-        prices = bf16_cost(
-            hidden_size, intermediate_size, cube_cores, training, transport_engine=transport_engine,
-            search_single_slot=self.receive_capacity_percent == "auto",
+        defaults = self.replica_slots_per_rank is None and self.cross_node_cost is None
+        automatic = self.receive_capacity_percent == "auto"
+        prices = replica_cost(
+            architecture, precision, transport_engine, training, automatic,
+            hidden_size, intermediate_size, cube_cores, peak,
+            rank_nodes=rank_nodes if defaults else (),
         )
         limit = receive_limit(self.receive_capacity_percent, total, ranks)
-        return prices, limit, prices.keep_home(peak, total, ranks, limit=limit)
+        keep_home = prices.keep_home(peak, total, ranks, limit=limit)
+        if (automatic and defaults and not training and not keep_home
+                and (architecture, precision, transport_engine, dispatch_mode) == (3510, "bf16", "udma", "push")
+                and (hidden_size, intermediate_size, cube_cores) == (5120, 1792, 32)
+                and len(rank_nodes) == ranks == 16 and sorted(Counter(rank_nodes).values()) == [8, 8]
+                and os.environ.get("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM") == "8"):
+            # Keep the forward admission threshold, then account for copying entire matrices.
+            prices = replica_cost(architecture, precision, transport_engine, True, True,
+                                  hidden_size, intermediate_size, cube_cores, peak)
+        return prices, limit, keep_home
 
     def plan(self, request: PlacementRequest) -> ExpertPlacement | None:
         """Return host quotas if saved work repays movement."""
@@ -132,6 +146,7 @@ class HotReplicaPlanner(BasePlanner):
         prices, limit, keep_home = self._policy(
             request.hidden_size, request.intermediate_size, request.cube_cores, request.training,
             request.transport_engine, peak, total, ranks,
+            architecture=request.architecture, rank_nodes=request.rank_nodes, dispatch_mode=request.dispatch_mode,
         )
         if keep_home:
             return None

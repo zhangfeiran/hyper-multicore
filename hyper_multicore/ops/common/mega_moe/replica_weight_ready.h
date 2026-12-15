@@ -74,8 +74,15 @@ constexpr uint64_t kReplicaLaunch = 0x4d4f4f4e45505752ULL;
 constexpr uint32_t kReplicaLaunchVersion = 1;
 static_assert(sizeof(ReplicaLaunch) == 80);
 
+constexpr uint32_t kA5ReplicaHelpers = 4;
+struct A5ReplicaLaunch {
+  ReplicaLaunch base;
+  uint64_t prefetch;
+};
+static_assert(sizeof(A5ReplicaLaunch) == 88);
+
 __aicore__ inline const __gm__ ReplicaLaunch *GetReplicaLaunch(GM_ADDR runtime, GM_ADDR tiling) {
-#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201 || __NPU_ARCH__ == 3510)
   using MulticoreRuntime::ATOMIC_ADD_VALUE_LEN;
   using MulticoreRuntime::RuntimeHeader;
   using MulticoreRuntime::WorkerQueue;
@@ -88,11 +95,16 @@ __aicore__ inline const __gm__ ReplicaLaunch *GetReplicaLaunch(GM_ADDR runtime, 
     offset += (header->num_workers / 2 + header->num_workers) * sizeof(WorkerQueue);
   }
   offset = (offset + 7) & ~7ULL;
+#if __NPU_ARCH__ == 3510
+  constexpr uint64_t replica_bytes = sizeof(A5ReplicaLaunch);
+#else
+  constexpr uint64_t replica_bytes = sizeof(ReplicaLaunch);
+#endif
   constexpr uint32_t kRuntimeBytesTilingIndex = 6;
   const uint64_t bytes = getExtraValueFromTiling(tiling, kRuntimeBytesTilingIndex);
   if (header->extension_offset == 0 && header->extension_version == 0 && bytes <= offset) return nullptr;
   if (header->extension_version != kReplicaLaunchVersion || header->extension_offset != offset ||
-      bytes < offset + sizeof(ReplicaLaunch)) AscendC::Trap();
+      bytes < offset + replica_bytes) AscendC::Trap();
   const auto record = reinterpret_cast<const __gm__ ReplicaLaunch *>(runtime + offset);
   if (record->magic != kReplicaLaunch) AscendC::Trap();
   return record;
@@ -103,8 +115,9 @@ __aicore__ inline const __gm__ ReplicaLaunch *GetReplicaLaunch(GM_ADDR runtime, 
 
 __aicore__ inline GM_ADDR ReplicaWeight(GM_ADDR ordinary, uint64_t matrix_bytes, uint32_t expert,
                                        uint32_t projection, const __gm__ ReplicaLaunch *launch,
-                                       bool single_group, MulticoreRuntime::CycleTraceRecorder *trace,
-                                       uint32_t profile_owner) {
+                                       bool single_group,
+                                       MulticoreRuntime::CycleTraceRecorder *trace = nullptr,
+                                       uint32_t profile_owner = UINT32_MAX) {
   if (launch == nullptr) return ordinary;
   if (!single_group || launch->epoch == 0 || launch->epoch > 0x7fffffff ||
       launch->local[projection] == 0 || launch->guest[projection] == 0 ||
@@ -113,8 +126,15 @@ __aicore__ inline GM_ADDR ReplicaWeight(GM_ADDR ordinary, uint64_t matrix_bytes,
     return reinterpret_cast<GM_ADDR>(launch->local[projection] + expert * matrix_bytes);
   }
   const uint32_t slot = expert - launch->home;
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+  const uint32_t parts = kA5ReplicaHelpers;
+#else
+  const uint32_t parts = 1;
+#endif
   const auto start = ReplicaTraceCycle(trace);
-  WaitReplicaEpoch(launch->ready[projection] + slot * kReplicaFlagLineBytes, launch->epoch);
+  for (uint32_t part = 0; part < parts; ++part) {
+    WaitReplicaEpoch(launch->ready[projection] + (slot * parts + part) * kReplicaFlagLineBytes, launch->epoch);
+  }
   RecordReplicaStage(trace, ReplicaTraceStage::WEIGHT_WAIT, projection, start, ReplicaTraceCycle(trace),
                      slot, profile_owner);
   return reinterpret_cast<GM_ADDR>(launch->guest[projection] + slot * matrix_bytes);

@@ -20,6 +20,7 @@ from hyper_multicore.scheduler.worker_queues import (
 from .spec import SharedBackwardStage, SharedForwardStage
 from .transport import TRANSPORT_TASKS, transport_queues
 
+REPLICA_HELPERS = 4
 TWO_EXPERT_PIPELINE = 'two_expert_pipeline'
 BUILDER_ORDER = 'builder_order'
 TOKEN_WAVE = 'token_wave'
@@ -308,7 +309,7 @@ def _shared_cube_producers(cfg, shared_candidates, output_event):
 
 def configure_expert_queues(cfg, graph, spec, *, forward, cube_path=(), deferred_cubes=(), tail_tasks=(),
                           shared_candidates=(), weight_candidates=(), shared_output_event=EVENT_INVALID_ID,
-                          vector_epilogue=(), wave_transfers=(), shared_ready_depth=1):
+                          vector_epilogue=(), wave_transfers=(), shared_ready_depth=1, bf16_replica_helpers=False):
     """Compile a policy over fixed QP0 owners and serialize the existing queue ABI."""
     if spec.schedule_policy == 'auto':
         spec = replace(spec, schedule_policy=TWO_EXPERT_PIPELINE)
@@ -342,6 +343,14 @@ def configure_expert_queues(cfg, graph, spec, *, forward, cube_path=(), deferred
     communication = [tid for tid in cfg.vector_task_indices[:cfg.task_index_num[1]]
                      if tid not in wave_transfers
                      and cfg.all_tasks[tid].task_type in (*TRANSPORT_TASKS, TaskType.TASK_TERMINATE)]
+    if bf16_replica_helpers:
+        lanes = math[::2]
+        active = len(lanes) - REPLICA_HELPERS
+        if active <= 0:
+            raise ValueError("Replica helpers require additional math workers")
+        work = sorted(task for lane in lanes for task in lane)
+        for lane in range(len(lanes)):
+            math[2 * lane] = [] if lane < REPLICA_HELPERS else work[lane - REPLICA_HELPERS::active]
     vectors = transport_queues(cfg, spec, communication)
     for queue, compute in zip(vectors, math):
         queue.extend(compute)

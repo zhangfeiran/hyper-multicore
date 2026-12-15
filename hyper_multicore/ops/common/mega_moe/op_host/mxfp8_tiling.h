@@ -18,7 +18,15 @@ inline ge::graphStatus Tiling(gert::TilingContext* context) {
   tiling.SaveToBuffer(raw->GetData(), raw->GetCapacity());
   raw->SetDataSize(tiling.GetDataSize());
   context->SetBlockDim(cores);
-  context->SetTilingKey(GET_TPL_TILING_KEY(1));
+  auto bytes = context->GetAttrs()->GetAttrPointer<int64_t>(1);
+  if (bytes == nullptr) return ge::GRAPH_FAILED;
+  if (*bytes == sizeof(MulticoreMx::MxLaunchDescriptor)) {
+    context->SetTilingKey(GET_TPL_TILING_KEY(1));
+  } else if (*bytes == sizeof(MulticoreMx::MxReplicaLaunchDescriptor)) {
+    context->SetTilingKey(GET_TPL_TILING_KEY(2));
+  } else {
+    return ge::GRAPH_FAILED;
+  }
   context->GetWorkspaceSizes(1)[0] = 0;
   return ge::GRAPH_SUCCESS;
 }

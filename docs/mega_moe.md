@@ -95,7 +95,7 @@ FSDP 等参数管理机制应在专家模块的 forward 中传入本次已 unsha
 
 ### 自适应专家放置
 
-在 Atlas A3系列产品的 BF16 路径上，可通过 `MegaMoeTuningOptions(expert_placement=planner)` 配置 HotReplica。
+在支持专家放置的 BF16 和 MXFP8 路径上，可通过 `MegaMoeTuningOptions(expert_placement=planner)` 配置 HotReplica。
 普通调用默认 Pull。配置专家放置后默认 Push，显式 `dispatch_mode="pull"` 需要与支持副本 Pull 的制品配合。
 模型仍提供逻辑专家参数和原始路由，放置策略负责本轮的副本分配。见 [HotReplica 指南](hot_replica.md)。
 
@@ -114,6 +114,36 @@ Ascend 950PR&950DT系列产品的 MXFP8 路径提供两个实验性框架扩展�
   搬运流须等待前向消费完成。无须保存反向状态时，MegaMoE 不调用此回调。
 - 对每个回调，同一 EP 组的成员须在本次调用中一致选择启用或省略。回调异常在发生错误的进程抛出，由训练框架负责终止或恢复分布式作业。
 
+### Ascend950 MXFP8 分段传输示例
+
+以下配置面向每卡最多 4096 个源 token、每卡最多接收 65536 行的显式 EP 组。每个 token 由多个专家处理，接收行数按 Top-K 展开后计数。先在每个进程启动前配置环境。
+
+```bash
+export HYPER_MULTICORE_SHMEM_DATA_ENGINE=mte_udma
+export HYPER_MULTICORE_SHMEM_UDMA_QP_NUM=8
+export HCCL_OP_EXPANSION_MODE=AICPU_CacheDisable
+```
+
+```python
+from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions
+from hyper_multicore.experimental import MegaMoeTuningOptions
+
+experts = MegaMoeExperts(
+    hidden_size=5120, intermediate_size=1792, num_experts=288, top_k=8,
+    ep_group=ep_group, precision="mxfp8",
+    numerics_options=MegaMoeNumericsOptions(
+        apply_probs_before_fc2=True, partial_weight_grad_dtype="float32"),
+    tuning_options=MegaMoeTuningOptions(
+        dispatch_mode="push", max_source_tokens=4096, max_receive_rows=65536,
+        device_replica_planner=True),
+)
+```
+
+每个 rank 保留一个借入槽。设备规划器依据本次路由计数选择原属专家、接收方和分段位置，内部切点按 64 行对齐。
+权重在使用前按投影传送，反向把借入专家的 FP32 梯度归并到原属参数。模型继续传入原始专家参数和逻辑路由。
+容量不足时拒绝该调用，不丢弃 token。该路径使用独立的 FIFO 调度，不与普通路径的
+`route_mode="bounded_device"`、共享专家融合、选择性重算或 token wave 配置组合。更多限制见 [HotReplica 指南](hot_replica.md)。
+
 ## 平台与功能支持
 
 表中的 BF16 和 MXFP8 指专家计算精度。Dispatch 载荷精度由独立的[调优选项](#公开实验性调优配置)控制。
@@ -126,7 +156,7 @@ Ascend 950PR&950DT系列产品的 MXFP8 路径提供两个实验性框架扩展�
 | FC2 前后加权、FP32 partial dW | 支持 | 支持 | 支持 | 支持 |
 | PyTorch FX 前反向，使用 FC2 前加权 | 支持 | 支持 | 支持 | — |
 | [有界设备路由](#设备路由) | Pull | Pull | Pull | Pull，或启用 MXFP8 前向 Dispatch 的 Push |
-| HotReplica 专家放置 | — | MTE，默认 Push，可选 Pull¹ | — | — |
+| HotReplica 专家放置 | — | MTE，默认 Push，可选 Pull¹ | 双向 MTE 可达 | Push，FP32 partial dW |
 | [共享专家融合](#mxfp8-共享专家) | — | — | — | 支持 |
 | [选择性重算](#选择性重算) | — | — | — | 支持路由输入重放、路由激活重算和共享专家重算 |
 | [外部权重梯度缓冲](#训练框架回调) | — | — | — | 支持 |

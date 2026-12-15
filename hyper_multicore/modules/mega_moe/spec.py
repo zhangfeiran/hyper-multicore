@@ -140,6 +140,9 @@ class MegaMoeSpec:
     input_replay_quant: str = "deferred"
     forward_schedule: PhaseScheduleOptions | None = None
     backward_schedule: PhaseScheduleOptions | None = None
+    prioritize_routed_backward: bool = False
+    max_receive_rows: int | None = None
+    device_replica_planner: bool = False
 
     @property
     def dynamic_tokens(self) -> bool:
@@ -197,6 +200,18 @@ def _resolve_receive_capacity(
     factor = 1.0 if initial_capacity_factor is None else initial_capacity_factor
     requested = math.ceil(min(factor, ep_size) * routed_slots)
     return _align_capacity(requested)
+
+
+def _initial_receive_capacity(specification: Mapping[str, Any]) -> int:
+    """Share the fixed-bound or adaptive initial layout with the heap manifest."""
+    maximum = specification.get("max_receive_rows")
+    if maximum is not None:
+        return _align_capacity(maximum)
+    return _resolve_receive_capacity(
+        specification["initial_capacity_factor"] if specification.get("dispatch_mode", "push") == "push" else None,
+        specification["local_num_tokens"] * specification["top_k"],
+        specification["ep_size"],
+    )
 
 
 def _grow_receive_capacity(spec: MegaMoeSpec, current: int, required: int) -> int:
@@ -325,21 +340,18 @@ def bind_mega_moe_spec(
     backward_schedule = specification.get("backward_schedule")
     local_num_tokens = specification["local_num_tokens"]
     top_k = specification["top_k"]
-    initial_capacity_factor = specification["initial_capacity_factor"]
     dispatch_mode = specification.get("dispatch_mode", "push")
-    receive_capacity = _resolve_receive_capacity(
-        initial_capacity_factor if dispatch_mode == "push" else None,
-        local_num_tokens * top_k,
-        ep_size,
-    )
+    max_receive_rows = specification.get("max_receive_rows")
+    if max_receive_rows is not None and architecture != 3510:
+        raise ValueError("Bounded device routing requires Ascend950")
     return MegaMoeSpec(
         local_num_tokens=local_num_tokens,
         hidden_size=specification["hidden_size"],
         intermediate_size=specification["intermediate_size"],
         num_experts=specification["num_experts"],
         top_k=top_k,
-        initial_capacity_factor=initial_capacity_factor,
-        receive_capacity=receive_capacity,
+        initial_capacity_factor=specification["initial_capacity_factor"],
+        receive_capacity=_initial_receive_capacity(specification),
         ep_size=ep_size,
         ep_group=ep_group,
         rank_id=rank_id,
@@ -352,6 +364,8 @@ def bind_mega_moe_spec(
         dispatch_split=specification.get("dispatch_split", _COMMUNICATION_SPLIT),
         combine_split=specification.get("combine_split", _COMMUNICATION_SPLIT),
         max_local_num_tokens=specification.get("max_local_num_tokens"),
+        max_receive_rows=max_receive_rows,
+        device_replica_planner=specification.get("device_replica_planner", False),
         auto_tokens=specification.get("auto_tokens", False),
         route_mode=specification.get("route_mode", "exact"),
         device_route_token_bound=specification.get("device_route_token_bound"),
@@ -382,4 +396,5 @@ def bind_mega_moe_spec(
         input_replay_quant=specification.get("input_replay_quant", "deferred"),
         forward_schedule=forward_schedule,
         backward_schedule=backward_schedule,
+        prioritize_routed_backward=specification.get("prioritize_routed_backward", False),
     )

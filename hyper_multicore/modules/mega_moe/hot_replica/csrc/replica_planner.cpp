@@ -14,6 +14,8 @@
 #include "csrc/prefix_search.h"
 
 namespace ReplicaHost {
+PyObject *AlignedDispatch(PyObject *, PyObject *args);
+
 namespace {
 using Rows = std::vector<int64_t>;
 // The CPython L format requires the type returned by PyLong_AsLongLong.
@@ -76,6 +78,24 @@ bool ReadCountMatrix(PyObject *matrix, int ranks, int experts, std::vector<Rows>
   return true;
 }
 
+bool ReadPeerEdges(PyObject *matrix, int ranks, std::vector<std::vector<bool>> *peers) {
+  if (matrix == Py_None) return true;
+  if (!PyTuple_CheckExact(matrix) || PyTuple_GET_SIZE(matrix) != ranks) return false;
+  peers->resize(ranks);
+  for (int owner = 0; owner < ranks; ++owner) {
+    PyObject *row = PyTuple_GET_ITEM(matrix, owner);
+    if (!PyTuple_CheckExact(row) || PyTuple_GET_SIZE(row) != ranks) return false;
+    auto &allowed = (*peers)[owner];
+    allowed.reserve(ranks);
+    for (int guest = 0; guest < ranks; ++guest) {
+      PyObject *edge = PyTuple_GET_ITEM(row, guest);
+      if (!PyBool_Check(edge)) return false;
+      allowed.push_back(edge == Py_True);
+    }
+  }
+  return true;
+}
+
 using PrefixKey = std::tuple<double, int, double, size_t, int64_t>;
 
 struct PrefixSelection {
@@ -88,7 +108,7 @@ struct PrefixSelection {
 
 struct PrefixScore {
   PyLongValue capacity;
-  double compute, setup;
+  double compute, setup, matrix_copy;
 };
 
 bool ConsiderPrefixes(std::vector<PrefixMove> moves, int ranks, int slots, const PrefixScore &score,
@@ -103,7 +123,7 @@ bool ConsiderPrefixes(std::vector<PrefixMove> moves, int ranks, int slots, const
     if (!occupied.empty() && ++occupied[move.guest] > *width) *width = std::min(slots, std::max(1, *width * 2));
     if (score.capacity >= 0 && move.peak > score.capacity) continue;
     const double delta = (move.peak - selection->peak) * score.compute + score.setup +
-        TransferCost(move.sent, move.received, phases);
+        TransferCost(move.sent, move.received, phases) + score.matrix_copy * weighted_edges;
     if (!std::isfinite(delta) || !std::isfinite(weighted_edges)) return false;
     const auto key = std::make_tuple(delta, *width, weighted_edges, i + 1, move.peak);
     if (!selection->has_best || key < selection->best) {
@@ -138,35 +158,38 @@ PyObject *BuildPrefixResult(const PrefixSelection &selection) {
 struct SelectInputs {
   Rows weights, nodes, targets;
   std::vector<Rows> counts;
+  std::vector<std::vector<bool>> peers;
   PhasePrices phases;
 };
 
 bool ParseSelectInputs(PyObject *totals, PyObject *matrix, PyObject *levels, PyObject *topology,
-                       PyObject *phase_tuple, int ranks, int slots, int quantum, double multiplier,
-                       const PrefixScore &score, SelectInputs *out) {
-  if (quantum != 1 || !std::isfinite(multiplier) || !std::isfinite(score.compute) ||
-      !std::isfinite(score.setup)) return false;
+                       PyObject *phase_tuple, PyObject *peer_matrix, int ranks, int slots, int quantum,
+                       int minimum_rows, double multiplier, const PrefixScore &score, SelectInputs *out) {
+  if (quantum < 1 || minimum_rows < 1 || !std::isfinite(multiplier) || !std::isfinite(score.compute) ||
+      !std::isfinite(score.setup) || !std::isfinite(score.matrix_copy) || score.matrix_copy < 0.) return false;
   constexpr Py_ssize_t max_targets = 5;
   if (!ReadBoundedTuple(levels, max_targets, int64_t{max_targets} << 30, &out->targets) ||
       !ReadSearch(totals, topology, ranks, slots, &out->weights, &out->nodes) ||
-      !ReadCountMatrix(matrix, ranks, out->weights.size(), &out->counts)) return false;
+      !ReadCountMatrix(matrix, ranks, out->weights.size(), &out->counts) ||
+      !ReadPeerEdges(peer_matrix, ranks, &out->peers)) return false;
   return ReadPhases(phase_tuple, &out->phases);
 }
 
 }  // namespace
 
 PyObject *SelectPrefix(PyObject *, PyObject *args) {
-  PyObject *totals, *matrix, *levels, *topology, *phase_tuple;
-  int ranks, slots, quantum, search_single_slot;
-  PrefixScore score;
+  PyObject *totals, *matrix, *levels, *topology, *phase_tuple, *peer_matrix = Py_None;
+  int ranks, slots, quantum, search_single_slot, minimum_rows = 1;
+  PrefixScore score{0, 0., 0., 0.};
   double multiplier;
-  if (!PyArg_ParseTuple(args, "OOiiiOOOdddLp", &totals, &matrix, &ranks, &slots, &quantum,
+  if (!PyArg_ParseTuple(args, "OOiiiOOOdddLp|idO", &totals, &matrix, &ranks, &slots, &quantum,
                         &levels, &topology, &phase_tuple, &multiplier, &score.compute, &score.setup,
-                        &score.capacity, &search_single_slot)) return nullptr;
+                        &score.capacity, &search_single_slot, &minimum_rows, &score.matrix_copy,
+                        &peer_matrix)) return nullptr;
   try {
     SelectInputs inputs;
-    if (!ParseSelectInputs(totals, matrix, levels, topology, phase_tuple, ranks, slots, quantum,
-                           multiplier, score, &inputs)) {
+    if (!ParseSelectInputs(totals, matrix, levels, topology, phase_tuple, peer_matrix, ranks, slots, quantum,
+                           minimum_rows, multiplier, score, &inputs)) {
       if (PyErr_Occurred()) return nullptr;
       Py_RETURN_NONE;
     }
@@ -177,7 +200,8 @@ PyObject *SelectPrefix(PyObject *, PyObject *args) {
     for (const auto target : inputs.targets) {
       for (const int budget : {slots, 1}) {
         auto moves = SearchPrefixes(inputs.weights, loads, inputs.nodes, inputs.counts,
-                                    budget, target, multiplier, inputs.phases);
+                                    budget, quantum, target, multiplier, inputs.phases,
+                                    minimum_rows, score.matrix_copy, inputs.peers);
         int width = 0;
         if (!ConsiderPrefixes(std::move(moves), compare_ranks, slots, score, inputs.phases, &selection, &width)) {
           Py_RETURN_NONE;
@@ -196,6 +220,7 @@ PyObject *SelectPrefix(PyObject *, PyObject *args) {
 namespace {
 PyMethodDef methods[] = {
   {"select_prefix", ReplicaHost::SelectPrefix, METH_VARARGS, "Choose a capacity-legal prefix across target loads."},
+  {"aligned_dispatch", ReplicaHost::AlignedDispatch, METH_VARARGS, "Materialize checked aligned quotas."},
   {nullptr, nullptr, 0, nullptr},
 };
 PyModuleDef module = {PyModuleDef_HEAD_INIT, "_replica_host", nullptr, -1, methods, nullptr, nullptr, nullptr};
@@ -203,7 +228,7 @@ PyModuleDef module = {PyModuleDef_HEAD_INIT, "_replica_host", nullptr, -1, metho
 
 PyMODINIT_FUNC PyInit__replica_host() {
   PyObject *result = PyModule_Create(&module);
-  if (result != nullptr && PyModule_AddIntConstant(result, "PLANNER_ABI", 3) < 0) {
+  if (result != nullptr && PyModule_AddIntConstant(result, "PLANNER_ABI", 4) < 0) {
     Py_DECREF(result);
     return nullptr;
   }

@@ -5,6 +5,7 @@ from collections.abc import Sequence
 MAX_GRAPH_BUFFERS = 72
 RUNTIME_INPUT_COUNT = MAX_GRAPH_BUFFERS + 4
 # The indexed forward tail now also carries received probabilities for backward.
+REPLICA_VERSION = 17
 INDEXED_DISPATCH_VERSION = 9
 INDEXED_BACKWARD_VERSION = 11
 INDEXED_MXFP8_DISPATCH_VERSION = 12
@@ -55,7 +56,7 @@ def serialize_mx_launch_metadata(
     direction: str = 'forward', indexed_dispatch: bool = False,
     unpermute_event: int = 0, unpermute_top_k: int = 0, unpermute_ub_bytes: int = 0,
     source_quant_ub_bytes: int = 0, source_quant_event: int = 0, indexed_push: bool = False,
-    shared_quant_ub_bytes: int = 0,
+    shared_quant_ub_bytes: int = 0, replica: bool = False,
 ) -> bytes:
     """Build the byte-list launch descriptor without reading any device data."""
     if not 0 < len(buffer_sizes) <= MAX_GRAPH_BUFFERS or any(size < 0 for size in buffer_sizes):
@@ -87,4 +88,9 @@ def serialize_mx_launch_metadata(
     record.buffer_count = len(buffer_sizes)
     for index, size in enumerate(buffer_sizes):
         record.buffer_bytes[index] = size
+    if replica:
+        if wave_buffer or indexed_dispatch or indexed_push or shared_quant_ub_bytes:
+            raise ValueError("Replica launches require the explicit replica worker queues")
+        record.version = REPLICA_VERSION
+        return bytes(record) + RUNTIME_INPUT_COUNT.to_bytes(8, "little")
     return bytes(record)

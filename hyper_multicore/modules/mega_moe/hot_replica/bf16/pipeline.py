@@ -25,6 +25,7 @@ import torch
 
 from hyper_multicore import shmem
 from hyper_multicore.modules.mega_moe.route import _upload_route_tensor
+from hyper_multicore.modules.mega_moe.schedule import REPLICA_HELPERS
 from hyper_multicore.scheduler.config import RuntimeConfigC
 from hyper_multicore.shmem._api import _put_sdma
 
@@ -80,6 +81,12 @@ def _band_layout(shape):
 def _pipeline_capacity(spec, bank_experts=None, *, bf16_partials=False):
     """Limit guest weights and dW to disjoint bank spans."""
     h, i = spec.hidden_size, spec.intermediate_size
+    if spec.architecture == 3510:
+        if (h * i % 16 or bf16_partials or (spec.dispatch_mode == "pull" and spec.transport_engine != "udma")
+                or spec.batch_experts or spec.num_cube_cores <= REPLICA_HELPERS):
+            return 0
+        extent = 3 * spec.local_experts if bank_experts is None else bank_experts
+        return min(spec.local_experts, extent // 3)
     if supports_bounded_placement(spec):
         # A3 EIO copies exact GM byte spans, including matrix tails.
         needs_tail = h * i % 16 or bf16_partials and (h % 16 or i % 16)
@@ -116,10 +123,12 @@ def _words_tensor(words, device, padding=0):
 class ReplicaPipeline:
     """Own persistent peer epochs and stream-ordered projections for one pool."""
 
-    def __init__(self, pool: Any, *, shared_layouts: bool = False) -> None:
+    def __init__(self, pool: Any, *, shared_layouts: bool = False, device_prefetch: bool = False) -> None:
         """Initialize protocol state for one bank lease owner."""
         self.pool = pool
         self.shared_layouts = shared_layouts
+        self.device_prefetch = device_prefetch
+        self.ready_parts = REPLICA_HELPERS if device_prefetch else 1
         self.storage = None
         self.epoch = 0
         self.resident = None
@@ -130,10 +139,11 @@ class ReplicaPipeline:
         """Return the same reserved extent on every member of a bank."""
         pool = self.pool
         layouts = ("EIO", "EOI") if self.shared_layouts else (pool.expert_weight_layout,)
-        band_count = max(
+        band_count = 2 if self.device_prefetch else max(
             sum(_band_layout(shape)[1] for shape in projection_shapes(pool.hidden, pool.intermediate, layout))
             for layout in layouts)
-        words = 3 * pool.ranks + 2 + band_count * pool.blocks
+        peer_planes = 5 if self.device_prefetch else 3
+        words = peer_planes * pool.ranks + 2 * self.ready_parts + band_count * pool.blocks
         return words * pool.local_experts * _LINE_WORDS
 
     def invalidate(self) -> None:
@@ -184,10 +194,20 @@ class ReplicaPipeline:
         # Projection weights and dW alias the generic bank.
         pool.generation += 1
         rank_lines = pool.ranks * pool.local_experts * _LINE_WORDS
-        ready = self.storage[3 * rank_lines:3 * rank_lines + 2 * pool.local_experts * _LINE_WORDS]
-        ready = ready.view(2, pool.local_experts, _LINE_WORDS)
+        ready = self.storage[3 * rank_lines:3 * rank_lines + 2 * pool.local_experts * self.ready_parts * _LINE_WORDS]
+        ready = ready.view(2, pool.local_experts, self.ready_parts * _LINE_WORDS)
         bank = pool.leased_banks
-        if not backward or self.resident is not binding.token:
+        binding.prefetch_table = None
+        if self.device_prefetch:
+            slots, received, owned = binding.edges
+            elements = tuple(weight.numel() // pool.local_experts for weight in weights)
+            edges = (value for edge in owned for value in edge)
+            binding.prefetch_table = _words_tensor(
+                (slots, int(backward), pool.rank, pool.ranks, self.storage.data_ptr(),
+                 *elements, len(owned), *received, *edges), pool.device)
+            binding.weight_epoch = self.epoch
+            self.resident = binding.token
+        elif not backward or self.resident is not binding.token:
             self.resident = None
             snapshot = binding.snapshot
             if snapshot is None:
@@ -280,6 +300,8 @@ class ReplicaPipeline:
             stream.wait_event(done)
         binding.transfers = ()
         binding.gradient_storage = ()
+        binding.gradient_outputs = ()
+        binding.prefetch_table = None
 
     def runtime(
         self, base: torch.Tensor, binding: Any, gradients: tuple[torch.Tensor, ...] | None = None,
@@ -290,6 +312,10 @@ class ReplicaPipeline:
         if gradients is not None:
             gradients_address = self._gradient_table(binding, gradients, bf16_partials=bf16_partials).data_ptr()
         words = (*binding.launch, gradients_address)
+        if self.device_prefetch:
+            table = binding.prefetch_table
+            table.record_stream(torch.npu.current_stream(self.pool.device))
+            words = (*words, table.data_ptr())
         base = base.view(torch.uint8)
         padding = -base.numel() % 8
         offset = base.numel() + padding
@@ -301,10 +327,10 @@ class ReplicaPipeline:
 
     def _projection_gradient_record(
         self, matrix: int, grad: torch.Tensor, binding: Any, layout: tuple[int, int],
-        offsets: tuple[int, int], flags: tuple[int, int], rank_lines: int,
+        offsets: tuple[int, int], flags: tuple[int, int], rank_lines: int, guest_ready_start: int,
         local_flags: torch.Tensor | None, touched: dict[int, int],
         edges: list[int], mapping: tuple[int, ...], received: tuple[int, ...],
-        *, bf16_partials: bool, retained: list[torch.Tensor],
+        *, bf16_partials: bool, retained: list[torch.Tensor], output: torch.Tensor | None = None,
     ) -> tuple[int, ...]:
         """Build one projection's gradient-band descriptor record."""
         pool = self.pool
@@ -320,15 +346,21 @@ class ReplicaPipeline:
             done_words = pool.blocks * _LINE_WORDS
             local_address = local_flags[matrix * flags[0]:].data_ptr()
             done_address = local_flags[sum(flags) + matrix * done_words:].data_ptr()
-            if not bf16_partials:
+            if self.device_prefetch:
+                scratch_address = grad.data_ptr()
+                retained.append(grad)
+            elif not bf16_partials:
                 scratch = _gradient_owner_scratch(grad, touched, binding.placement.owner_rows)
                 scratch_address = scratch.data_ptr()
                 retained.append(scratch)
         ack = self.storage[(1 + matrix) * rank_lines:]
+        destination = output if output is not None else grad
         header = (pool.local_experts, slots, binding.gradient_epoch, rows, columns, per_band, bands,
-                  grad.data_ptr(), guest_address, local_address,
+                  destination.data_ptr(), guest_address, local_address,
                   self.storage[offsets[matrix]:].data_ptr(), len(owned), scratch_address,
                   pool.rank, ack.data_ptr(), done_address)
+        if self.device_prefetch:
+            header = (*header, self.storage[guest_ready_start + matrix * rank_lines:].data_ptr())
         return (*header, *edges, *mapping, *received)
 
     def _gradient_table(self, binding, gradients, *, bf16_partials=False):
@@ -339,26 +371,32 @@ class ReplicaPipeline:
         if bf16_partials:
             # Group owners while keeping their contributions in peer/slot order.
             owned = sorted(owned, key=lambda edge: edge[2])
-        owners = sorted({edge[2] for edge in owned})
+        owners = range(home) if self.device_prefetch else sorted({edge[2] for edge in owned})
         touched = {expert: slot + 1 for slot, expert in enumerate(owners)}
         last = {edge[2]: index for index, edge in enumerate(owned)}
         edges = [value for i, edge in enumerate(owned) for value in (*edge, int(i == last[edge[2]]))]
         mapping = tuple(touched.get(expert, 0) for expert in range(home))
         rank_lines = pool.ranks * home * _LINE_WORDS
-        bands_start = 3 * rank_lines + 2 * home * _LINE_WORDS
-        band_layouts = tuple(_band_layout(grad.shape[1:]) for grad in gradients)
+        bands_start = 3 * rank_lines + 2 * home * self.ready_parts * _LINE_WORDS
+        band_layouts = tuple((grad.shape[1], 1) if self.device_prefetch else _band_layout(grad.shape[1:])
+                             for grad in gradients)
         flags = tuple(home * bands * cubes * _LINE_WORDS for _, bands in band_layouts)
         offsets = (bands_start, bands_start + flags[0])
+        guest_ready_start = bands_start + sum(flags)
         done_words = cubes * _LINE_WORDS
         retained: list[torch.Tensor] = []
+        outputs = (tuple(torch.empty_like(grad, dtype=torch.bfloat16) for grad in gradients)
+                   if self.device_prefetch else ())
         local_flags = (torch.zeros(sum(flags) + 2 * done_words, dtype=torch.int32, device=pool.device)
-                       if owned else None)
+                       if (owned or self.device_prefetch) else None)
         if local_flags is not None:
             retained.append(local_flags)
         records = [
             self._projection_gradient_record(
                 matrix, gradients[matrix], binding, band_layouts[matrix], offsets, flags, rank_lines,
-                local_flags, touched, edges, mapping, received, bf16_partials=bf16_partials, retained=retained,
+                guest_ready_start, local_flags, touched, edges, mapping, received,
+                bf16_partials=bf16_partials, retained=retained,
+                output=outputs[matrix] if outputs else None,
             )
             for matrix in (1, 0)
         ]
@@ -368,4 +406,5 @@ class ReplicaPipeline:
         for tensor in (*retained, metadata):
             tensor.record_stream(stream)
         binding.gradient_storage = (*retained, metadata)
+        binding.gradient_outputs = outputs
         return metadata

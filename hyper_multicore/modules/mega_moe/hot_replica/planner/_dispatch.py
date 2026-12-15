@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import numpy as np
+
 from .plan import ExpertExecutionPlan, ExpertReplicaConfig, physical_replica_slots
 
 
@@ -75,13 +77,16 @@ def _pad_owner_rows(counts: tuple[tuple[int, ...], ...], config: ExpertReplicaCo
     return output
 
 
-def _slot_quotas(copies: list[dict[int, int]], config: ExpertReplicaConfig) -> tuple:
+def _slot_quotas(copies: list[dict[int, int]], config: ExpertReplicaConfig, source_locality: bool = True) -> tuple:
     """Freeze the physical slot order and collect positive guest quotas."""
     slot_map, by_expert = [], {}
     home, width = config.home_experts, config.slots_per_rank
     for rank, row in enumerate(copies):
         guests = [expert for expert, count in row.items() if expert // home != rank and count]
-        guests.sort()
+        if source_locality:
+            guests.sort()
+        else:
+            guests.sort(key=lambda expert: (row[expert], expert), reverse=True)
         slot_map.append(physical_replica_slots(config, rank, guests))
         for slot, expert in enumerate(guests, start=home):
             by_expert.setdefault(expert, []).append([rank * width + slot, row[expert]])
@@ -129,15 +134,47 @@ def _assign_expert(
     _fill_remaining(quotas, pending, dispatch)
 
 
+def intersect_source_intervals(counts, logical_slots, destination_starts, destination_ends):
+    """Intersect each physical slot's quota with the original source order."""
+    logical = np.maximum(logical_slots, 0)
+    source_ends = counts.cumsum(axis=0, dtype=np.int32)
+    ends = np.minimum(source_ends[:, logical], destination_ends)
+    starts = np.maximum((source_ends - counts)[:, logical], destination_starts)
+    table = np.maximum(ends - starts, 0).astype(np.int32, copy=False)
+    table[:, logical_slots < 0] = 0
+    return table
+
+
+def _ordered_dispatch(counts, slots, copies):
+    """Build ordered destination intervals before intersecting source quotas."""
+    ranks, experts = counts.shape
+    owners = np.asarray(slots, dtype=np.int32).reshape(-1)
+    destination = np.repeat(np.arange(ranks), len(slots[0]))
+    logical = np.maximum(owners, 0)
+    allocation = np.zeros((ranks, experts), dtype=np.int32)
+    for rank, quotas in enumerate(copies):
+        allocation[rank, list(quotas)] = list(quotas.values())
+    destination_ends = allocation.cumsum(axis=0, dtype=np.int32)[destination, logical]
+    destination_starts = destination_ends - allocation[destination, logical]
+    return intersect_source_intervals(counts, owners, destination_starts, destination_ends)
+
+
 def _materialize(
-    counts: tuple[tuple[int, ...], ...],
+    counts: tuple[tuple[int, ...], ...] | np.ndarray,
     copies: list[dict[int, int]],
     config: ExpertReplicaConfig,
     capacity_limit: int | None = None,
     *,
     rank_nodes: tuple[int, ...] = (),
+    source_locality: bool = True,
 ) -> ExpertExecutionPlan:
     """Materialize only the selected layout, preserving exact source locality."""
+    if not source_locality:
+        slots, _ = _slot_quotas(copies, config, source_locality)
+        table = _ordered_dispatch(counts, slots, copies)
+        plan = ExpertExecutionPlan(config, counts.tolist(), slots, table.tolist())
+        object.__setattr__(plan, "dispatch_counts_bytes", table.tobytes())
+        return _capacity_checked_plan(plan, capacity_limit)
     home, width = config.home_experts, config.slots_per_rank
     has_guests = any(
         expert // home != rank and count for rank, row in enumerate(copies) for expert, count in row.items()

@@ -34,7 +34,7 @@ from hyper_multicore.scheduler.config import (
 from hyper_multicore.shmem import _lifecycle
 
 from .probability import PROBABILITY_PLANES, ProbabilityPlane
-from .spec import MegaMoeSpec, _resolve_receive_capacity, expert_event_layout, token_wave_tile_capacity
+from .spec import MegaMoeSpec, _initial_receive_capacity, expert_event_layout, token_wave_tile_capacity
 
 
 def agree_symmetric_teardown(group: Any, remaining: tuple[bool, ...], *, owner: str) -> None:
@@ -53,7 +53,13 @@ _WORKSPACE_ALIGNMENT = 512
 
 def _workspace_event_experts(specification: Mapping[str, Any]) -> int:
     """Reserve counter space for the widest route that can use this workspace."""
-    return specification["num_experts"] * (2 if specification.get("hot_replica") else 1)
+    experts = specification["num_experts"]
+    if not specification.get("hot_replica"):
+        return experts
+    slots = specification.get("replica_slots_per_rank")
+    if specification.get("precision") == "mxfp8" and slots is not None:
+        return experts + specification["ep_size"] * slots
+    return 2 * experts
 
 
 def indexed_route_words(routes: int, ep_size: int, *, wave_experts: int = 0) -> tuple[int, int]:
@@ -122,13 +128,7 @@ def _spec_workspace_bytes(
     """Return planned symmetric bytes for one execution-resource group."""
     local_tokens = specification["local_num_tokens"]
     routed_slots = local_tokens * specification["top_k"]
-    capacity = _resolve_receive_capacity(
-        specification["initial_capacity_factor"],
-        routed_slots,
-        specification["ep_size"],
-    )
-    if receive_capacity is not None:
-        capacity = receive_capacity
+    capacity = _initial_receive_capacity(specification) if receive_capacity is None else receive_capacity
     if specification.get("dispatch_mode", "push") == "pull":
         capacity = routed_slots
     allocations = _workspace_allocation_specs(
@@ -277,6 +277,9 @@ class MegaMoeWorkspace:
                                 and getattr(spec, "forward_dispatch_dtype", "bf16") == "mxfp8"),
             apply_probs_before_fc2=spec.apply_probs_before_fc2,
         )
+        if precision == "mxfp8" and spec.dispatch_mode == "push" and not spec.apply_probs_before_fc2:
+            # Keep the long-lived routed and event buffers away from the growing receive allocation.
+            return (*allocations[1:], allocations[0])
         return allocations
 
     def probabilities(self, spec: MegaMoeSpec) -> ProbabilityWorkspace:

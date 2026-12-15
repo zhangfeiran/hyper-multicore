@@ -29,6 +29,9 @@
 #include "common/mega_moe/task_options.h"
 #include "common/mega_moe/routing_probabilities.h"
 #include "common/mega_moe/replica_weight_ready.h"
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510 && !defined(__DAV_CUBE__)
+#include "common/mega_moe/adapters/arch35/bf16_replica_prefetch.h"
+#endif
 
 using namespace AscendC;
 
@@ -67,6 +70,14 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
       }
     }
     this->Process(recorder);
+#elif defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+    if constexpr (AscendC::IsSameType<DTYPE_DISPATCH_TARGET, bfloat16_t>::value) {
+      replica_launch_ = MulticoreMoE::GetReplicaLaunch(this->runtimeConfigPtr, input_list[TILING_IDX]);
+    }
+#if !defined(__DAV_CUBE__)
+    MulticoreMoE::PrefetchA5ReplicaWeights(replica_launch_, worker_id_);
+#endif
+    this->Process();
 #else
     this->Process();
 #endif
@@ -193,7 +204,8 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510 && defined(__DAV_CUBE__)
     if constexpr (AscendC::IsSameType<DTYPE_DISPATCH_TARGET, bfloat16_t>::value) {
       GET_TILING_DATA_MEMBER(GMMTilingData, mmTilingData, task_tiling, input_list[task_desc.tiling_data_position]);
-      MulticoreBf16::ExecuteGmmTask<>(task_desc, input_list, this->core_num, task_tiling);
+      MulticoreBf16::ExecuteGmmTask<>(task_desc, input_list, this->core_num, task_tiling, replica_launch_,
+                                    task_desc.inputs[1].input_position == 5 ? 0 : 1);
       return;
     }
 #endif

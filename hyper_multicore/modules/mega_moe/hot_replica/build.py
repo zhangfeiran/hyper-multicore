@@ -25,7 +25,8 @@ import sysconfig
 
 def cann_includes(cann: Path, source: Path, sdk: Path) -> list[str]:
     """Use the same CANN and private SHMEM SDK as the enclosing native build."""
-    paths = [source.parent, sdk / "include", sdk / "include/device", sdk / "src", sdk / "src/device"]
+    paths = [source.parent, source.parents[3] / "shmem/ccsrc", sdk / "include", sdk / "include/device",
+             sdk / "src", sdk / "src/device"]
     paths += [
         cann / path
         for path in (
@@ -139,14 +140,15 @@ def build_adapters(output: Path, sdk: Path, device_root: Path, standard: int) ->
 
 def build_host_planner(output: Path) -> None:
     """Build the portable CPU selector with the target interpreter's headers."""
-    source = Path(__file__).parent / "csrc" / "replica_planner.cpp"
+    source = Path(__file__).parent / "csrc"
     output.mkdir(parents=True, exist_ok=True)
     subprocess.run(
         [
             *shlex.split(os.environ.get("CXX", "g++")),
             "-shared", "-fPIC", "-O3", "-std=c++17", "-Wl,-z,relro,-z,now,-z,noexecstack",
-            f"-I{sysconfig.get_path('include')}", f"-I{source.parents[1]}",
-            str(source), "-o", str(output / "_replica_host.so"),
+            f"-I{sysconfig.get_path('include')}", f"-I{source.parent}",
+            str(source / "replica_planner.cpp"), str(source / "aligned_dispatch.cpp"),
+            "-o", str(output / "_replica_host.so"),
         ],
         check=True,
     )
@@ -160,7 +162,7 @@ def main() -> None:
     parser.add_argument("--sdk-root", type=Path)
     parser.add_argument("--device-root", type=Path)
     parser.add_argument("--cxx-standard", type=int, default=17)
-    parser.add_argument("--npu-arch", type=int, choices=(2201,), default=2201)
+    parser.add_argument("--npu-arch", type=int, choices=(2201, 3510), default=2201)
     args = parser.parse_args()
     if args.phase == "planner":
         build_host_planner(args.output_dir)

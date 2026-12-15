@@ -150,6 +150,15 @@ def is_checkpointing() -> bool:
     return _ACTIVE.get() is not None
 
 
+def reentrant_record(owner: Any) -> tuple[ReplayRecord | None, bool, bool] | None:
+    """Return the invocation record, phase and parameter agreement for reentrant execution."""
+    scope = _ACTIVE.get()
+    if scope is None or scope.non_reentrant:
+        return None
+    record, replay = route_record(owner)
+    return record, replay, scope.same_parameters
+
+
 def route_record(owner: Any) -> tuple[ReplayRecord | None, bool]:
     """Get the record corresponding to the current invocation in this checkpoint."""
     scope = _ACTIVE.get()

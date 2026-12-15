@@ -30,6 +30,7 @@ struct ConfigInput {
   std::optional<std::string> heap_size;
   std::optional<std::string> timeout;
   std::optional<std::string> data_engine;
+  std::optional<std::string> udma_qp_count;
   std::optional<std::string> bootstrap_endpoint_base;
 };
 
@@ -121,6 +122,18 @@ Result<Config> ParseConfig(const ConfigInput &input) {
 
   const bool multi_qp = kBackendNpuArch == kArch35NpuArch && config.data_engine == DataEngine::MteUdma;
   config.udma_qp_count = multi_qp ? 2U : 1U;
+  if (input.udma_qp_count.has_value()) {
+    auto qp_count = ParsePositiveUnsigned<uint32_t>(*input.udma_qp_count, kUdmaQpNumEnv);
+    if (!qp_count.ok()) {
+      return Result<Config>::Failure(qp_count.error());
+    }
+    config.udma_qp_count = qp_count.value();
+    if (!IsValidUdmaQpCount(config.udma_qp_count) || (!multi_qp && config.udma_qp_count != 1)) {
+      return Result<Config>::Failure(InvalidConfig(std::string(kUdmaQpNumEnv) +
+                                    " must be 1, 2, 4, 5, 8, 16 or 32. Multiple QPs require arch35 mte_udma"));
+    }
+  }
+
   const std::string_view endpoint = input.bootstrap_endpoint_base.has_value()
                                       ? std::string_view(*input.bootstrap_endpoint_base)
                                       : kDefaultBootstrapEndpoint;
@@ -139,6 +152,7 @@ Result<Config> LoadConfigFromEnvironment() {
   ConfigInput input;
   input.heap_size = ReadEnvironment(kHeapSizeEnv);
   input.timeout = ReadEnvironment(kTimeoutEnv);
+  input.udma_qp_count = ReadEnvironment(kUdmaQpNumEnv);
   input.data_engine = ReadEnvironment(kDataEngineEnv);
   input.bootstrap_endpoint_base = ReadEnvironment(kBootstrapEndpointEnv);
   return ParseConfig(input);

@@ -23,14 +23,17 @@ experts = MegaMoeExperts(
 
 | 特性 | Atlas A2系列产品 | Atlas A3系列产品 | Ascend 950PR&950DT系列产品 |
 | --- | --- | --- | --- |
-| BF16 HotReplica · Push / MTE | 不支持 | 支持 | 不支持 |
-| BF16 HotReplica · Pull / MTE | 不支持 | 支持（需支持实际行数 GET 制品） | 不支持 |
-| EIO / EOI 权重布局 | — | 支持 | — |
-| BF16 / FP32 partial dW | — | 支持（需对应融合协议） | — |
-| MXFP8 / UDMA / `forward_fx` | 不支持 | 不支持 | 不支持 |
+| BF16 Push | — | MTE | UDMA 或 MTE，副本核内传输要求双向 MTE |
+| BF16 Pull | — | MTE，需支持实际行数 GET 的制品 | UDMA 融合，MTE 支持 staged 无梯度前向 |
+| BF16 EIO / EOI 权重布局 | — | EIO / EOI | EIO / EOI，融合执行还受布局与形状约束 |
+| BF16 训练 partial dW | — | BF16 或 FP32，需对应融合协议 | FP32，归并后转换为参数梯度 dtype |
+| MXFP8 | — | — | EIO Push，32 Cube，内置 Planner |
 
-要求显式 EP 组（至少 2 rank）、各 rank 有效配置一致、芯片标识 `ascend910_93`，且活跃训练副本必须具备所选精度的融合梯度回传协议（不允许仅 staged 权重预取）。
-HotReplica 使用精确路由，与 `route_mode="bounded_device"` 互斥。
+要求显式 EP 组（至少 2 rank）、各 rank 有效配置一致，以及芯片对应的融合梯度回传制品。A5 BF16 为 `ascend950`，执行器按当前 SHMEM heap 核验 owner 与 guest 之间的双向 MTE 可达性。A3 BF16 为 `ascend910_93`。活跃副本使用普通 `forward` 入口。
+
+A5 MXFP8 使用 `MegaMoeNumericsOptions(partial_weight_grad_dtype="float32")`，FP32 原属参数、TN 累加和公开 dW 使用 FP32。运行时设置 `HCCL_OP_EXPANSION_MODE=AICPU_CacheDisable`、`HYPER_MULTICORE_SHMEM_DATA_ENGINE=mte_udma`。全组将 `HYPER_MULTICORE_SHMEM_UDMA_QP_NUM` 设为 5、8、16 或 32，QP0 用于 token，QP1 到 QP4 用于副本。内部切点按 64 行对齐，显式接收硬限继续生效。重算拉取当前列轴权重，反向使用当前行轴权重。
+
+使用 Host 规划的 A5 MXFP8 路径在首次实际选出副本时，于权重预取流建立 EP 组内全部 peer 的双向 HCCL 通道。相同通信组和设备上的各层复用已建立的通道，首个活跃调用承担预热成本。使用有界设备规划时，权重在设备上预取。启用方式见 [Ascend950 MXFP8 分段传输示例](mega_moe.md#ascend950-mxfp8-分段传输示例)。
 
 ## 接口说明
 
@@ -48,6 +51,8 @@ HotReplica 使用精确路由，与 `route_mode="bounded_device"` 互斥。
 
 设置显式百分比后，若原属峰值超限，执行器必须找到并执行满足限制的布局（即使净收益非正），找不到可行布局则报错。
 
+A5 BF16 UDMA Push 在双机各 8 rank、32 Cube、H5120/I1792 和 `HYPER_MULTICORE_SHMEM_UDMA_QP_NUM=8` 的默认 Auto 配置下，前向通过原属准入后按整份专家权重复制计价。计价与重算阶段共用已有的权重端点和每边成本，接收硬限由原有策略处理。
+
 ### 与 MegaMoE 配置的关系
 
 | 配置 | 含义 |
@@ -55,7 +60,7 @@ HotReplica 使用精确路由，与 `route_mode="bounded_device"` 互斥。
 | `MegaMoeTuningOptions.expert_placement` | `None`（默认）关闭，或传入 `HotReplicaPlanner` / 自定义 `BasePlanner`。 |
 | `MegaMoeTuningOptions.replica_bank` | `"shared"`（默认）串行借用兼容副本缓冲区；`"dedicated"` 独占缓冲区（须同时设置 planner）。 |
 | `MegaMoeTuningOptions.dispatch_mode` | `"push"` 源端写入或 `"pull"` 目标端读取；结果合并均使用 PUT。 |
-| `MegaMoeNumericsOptions.partial_weight_grad_dtype` | `None` / `"native"` 使用 BF16 partial；`"float32"` 使用 FP32 partial，适用于所有被拆分专家。 |
+| `MegaMoeNumericsOptions.partial_weight_grad_dtype` | A3 的 `None` / `"native"` 使用 BF16 partial，`"float32"` 使用 FP32 partial。A5 活跃训练副本使用 FP32 partial。 |
 
 其他数值与调度选项见 [MegaMoE 接口](mega_moe.md#接口说明)。融合副本步使用逐专家任务，不使用同阶段专家批处理以保留独立投影就绪依赖。
 
@@ -90,6 +95,16 @@ output = checkpoint(wrap_checkpoint(block, parameter_version), x, use_reentrant=
 ```
 
 `parameter_version` 返回原属参数逻辑版本（相同版本表示参数未更新，不可简单用 FSDP 临时地址代替）。原前向与重算须保持有序 Top-K IDs、执行流、诊断模式及 `tokens_per_expert` 传参方式一致。非重入重算无法在 EP 组确认原布局时报错；重入模式未命中时可重新规划。权重/激活复用需满足各自版本与预算条件。
+
+A5 MXFP8 的前乘 Push 在前向和重算使用同一落位规则时，重入式 `wrap_checkpoint` 可在全组显式设置 `HYPER_MULTICORE_A5_MX_CHECKPOINT_OUTPUT`。只在同一参数代际、相同输入及路由、同一执行流且全组投票一致时移交首次快照。下表列出三种一次性移交方式。各模式还保留用于校验的输入和原输出。
+
+| 设置 | 随快照保留 | 首次重算命中后仍需的专家工作 |
+| --- | --- | --- |
+| `up_once` | 第一投影 Up | 分发输入、量化 X、执行 SwiGLU 并量化激活 |
+| `input_once` | Up、X 的列数据及尺度、接收的 FP32 概率 | 用保存的概率执行原 SwiGLU 和激活量化任务 |
+| `state_once` | Up、X 和激活的列数据及尺度、前乘前激活 | 在设备完成原调用的握手，直接复用结果 |
+
+后两种模式的首次前向发送 BF16 输入。预留的行上限与普通重算相同。某一 rank 否决时全组执行完整重算，后续再次进入也执行完整重算。切换到不保存快照的方式时，全组在新的调用前取消该环境变量。
 
 ## 诊断、验证与旧接口迁移
 

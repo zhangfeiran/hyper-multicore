@@ -44,6 +44,7 @@ from hyper_multicore.modules.mega_moe.route import (
     _publish_staged_pull,
     _read_cached_route,
     _read_dynamic_route,
+    _read_packed_dynamic_route,
     _resolve_counts,
     _upload_route_tensor,
     _validate_dynamic_rows,
@@ -55,6 +56,55 @@ from tests.common.mark_utils import arg_mark
 
 class TestMegaMoeRoute(unittest.TestCase):
     """Validate trusted Router counts and bounded capacity without hardware."""
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_fixed_receive_bound_keeps_the_count_wire_on_device(self) -> None:
+        spec = replace(self._spec(ep_size=2), local_num_tokens=128, auto_tokens=True,
+                       max_local_num_tokens=100, max_receive_rows=91, architecture=3510, precision="mxfp8")
+        hidden = torch.ones((2, 4), dtype=torch.bfloat16)
+        ids = torch.tensor([[0, 2], [0, 3]], dtype=torch.int32)
+        probs, counts = torch.ones((2, 2)), torch.tensor([2, 0, 1, 1], dtype=torch.int32)
+        mapping = torch.arange(4, dtype=torch.int32)
+        staged = hidden.repeat_interleave(2, dim=0), mapping
+        wire = torch.tensor([[0, 2, 15, 2, 0, 1, 1], [0, 1, 15, 0, 1, 1, 0]], dtype=torch.int32)
+        stream, workspace, reserve = Mock(), Mock(), Mock()
+        work = Mock()
+        descriptors = torch.zeros(260, dtype=torch.int64), torch.zeros(128, dtype=torch.int32)
+        with (
+            patch.object(torch, "npu", SimpleNamespace(current_stream=lambda _: stream), create=True),
+            patch.object(route_module, "_start_dynamic_gather", return_value=(wire, work)) as gather,
+            patch.object(route_module, "_packed_route_ub", return_value=192 * 1024) as scratch,
+            patch.object(route_module, "_permute_topk_input", return_value=staged),
+            patch.object(torch.Tensor, "tolist", side_effect=AssertionError("route counts read back to Host")),
+            patch.object(route_module.multicore_ops, "bounded_route_offsets", return_value=descriptors) as native,
+        ):
+            route = prepare_topk_route(hidden, ids, probs, spec, counts, workspace=workspace,
+                                       autograd_mask=15, prepare_workspace=reserve)
+        torch.testing.assert_close(gather.call_args.args[0], wire[0])
+        workspace.wait_for_reuse.assert_called_once_with(stream=stream)
+        work.wait.assert_called_once()
+        stream.synchronize.assert_not_called()
+        scratch.assert_called_once_with(wire, spec, header=3)
+        native.assert_called_once_with(wire, 0, 192 * 1024, 4, 100, 91, 2)
+        reserve.assert_called_once_with(128, 91)
+        self.assertIs(route.unpermute_mapping, mapping)
+        self.assertEqual(route.metadata.expert_capacity, 128)
+        self.assertEqual(route.metadata.plan_tokens, 128)
+        self.assertEqual(route.metadata.local_num_tokens, 2)
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_parallel_offset_scratch_uses_one_stripe_and_padded_peer_rows(self) -> None:
+        """A bounded EP64 route fits an individual AIV even when the full wire exceeds its UB."""
+        spec = replace(self._spec(ep_size=64), num_experts=832)
+        wire = SimpleNamespace(device=SimpleNamespace(type="npu", index=0), dtype=torch.int32,
+                               stride=lambda axis: (848, 1)[axis])
+        with patch.object(route_module, "device_ub_bytes", return_value=192 * 1024):
+            self.assertIsNone(route_module._packed_route_ub(wire, spec, header=3))
+            self.assertEqual(route_module._packed_route_ub(wire, spec, header=3, parallel=True), 192 * 1024)
+        with patch.object(route_module, "device_ub_bytes", return_value=16 * 1024):
+            self.assertIsNone(route_module._packed_route_ub(wire, spec, header=3, parallel=True))
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
@@ -686,6 +736,18 @@ class TestMegaMoeDynamicMetadata(unittest.TestCase):
                         self.assertEqual(
                             _read_dynamic_route(payload, spec)[0], self._reference(payload, spec)
                         )
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_packed_summary_falls_back_when_the_launch_cannot_fit(self) -> None:
+        """Leave separate summary and offsets available when all AIV workers are in use."""
+        spec = replace(self._spec(768), architecture=3510, precision="mxfp8")
+        wire = self._payload(spec.num_experts, torch.int32)
+        with (patch.object(route_module, "_packed_route_ub", return_value=192 * 1024),
+              patch.object(route_module.multicore_ops, "route_offsets_and_summary", return_value=(None, None, None))
+              as prepare):
+            self.assertIsNone(_read_packed_dynamic_route(wire, spec, 0))
+        prepare.assert_called_once_with(wire, spec.rank_id, 192 * 1024, spec.hidden_size)
 
     @arg_mark(
         plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0", card_mark="allcards", essential_mark="essential"

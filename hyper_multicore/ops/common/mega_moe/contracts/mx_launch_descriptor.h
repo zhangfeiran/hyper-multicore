@@ -13,6 +13,7 @@ constexpr uint32_t MX_INDEXED_MXFP8_PUSH_VERSION = 13;
 constexpr uint32_t MX_INDEXED_BACKWARD_PUSH_VERSION = 14;
 constexpr uint32_t MX_INDEXED_MXFP8_BACKWARD_VERSION = 15;
 constexpr uint32_t MX_INDEXED_MXFP8_BACKWARD_PUSH_VERSION = 16;
+constexpr uint32_t MX_REPLICA_VERSION = 17;
 constexpr uint32_t MX_INDEXED_PUSH_OPERANDS = 4;
 constexpr uint32_t MX_INDEXED_BACKWARD_PUSH_OPERANDS = 2;
 constexpr uint32_t MX_INDEXED_DISPATCH_OPERANDS = 5;
@@ -37,6 +38,14 @@ struct MxLaunchDescriptor {
   uint32_t unpermute_event, unpermute_top_k, unpermute_ub_bytes, source_quant_ub_bytes;
   uint32_t source_quant_event;
 };
+// The ACLNN host selects a separately compiled worker from the descriptor
+// length. Its input table includes the fixed runtime, event, diagnostic and
+// descriptor slots. Validate the table size on device before binding a worker.
+struct MxReplicaLaunchDescriptor {
+  MxLaunchDescriptor launch;
+  uint64_t input_count;
+};
+static_assert(sizeof(MxReplicaLaunchDescriptor) == 688, "Replica launch descriptor size mismatch");
 static_assert(sizeof(MxLaunchDescriptor) == 680, "MX launch descriptor size mismatch");
 static_assert(offsetof(MxLaunchDescriptor, runtime_bytes) == 48, "Runtime bounds mismatch");
 

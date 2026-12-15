@@ -21,6 +21,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
+import os
 from threading import Lock
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -68,6 +69,11 @@ class RouteMetadata:
     plan_tokens: int | None = None
     all_experts_active: bool = False
     _elements: tuple[int, RouteMetadata] | None = field(default=None, repr=False, compare=False)
+    _dispatch_wire: torch.Tensor | None = field(default=None, repr=False, compare=False)
+
+    def dispatch_payload(self) -> torch.Tensor:
+        """Include optional device-only split records without changing public sizes."""
+        return self.dispatch_size if self._dispatch_wire is None else self._dispatch_wire
 
     def for_kernel(self, hidden_size: int) -> RouteMetadata:
         """Convert row descriptors once; keep the public row-unit contract unchanged."""
@@ -75,11 +81,14 @@ class RouteMetadata:
             return self
         if self._elements is not None and self._elements[0] == hidden_size:
             return self._elements[1]
+        size = self.dispatch_size * hidden_size
+        wire = self._dispatch_wire
         return replace(
             self,
             dispatch_src_off=self.dispatch_src_off * hidden_size,
             dispatch_target_off=self.dispatch_target_off * hidden_size,
-            dispatch_size=self.dispatch_size * hidden_size,
+            dispatch_size=size,
+            _dispatch_wire=None if wire is None else torch.cat((size, wire[size.numel():])),
             combine_src_off=self.combine_src_off * hidden_size,
             combine_target_off=self.combine_target_off * hidden_size,
             combine_size=self.combine_size * hidden_size,
@@ -361,7 +370,9 @@ def _permute_topk_input_out(
     return output, mapping
 
 
-def _packed_route_ub(wire: torch.Tensor, spec: MegaMoeSpec, *, header: int = 0) -> int | None:
+def _packed_route_ub(
+    wire: torch.Tensor, spec: MegaMoeSpec, *, header: int = 0, parallel: bool = False,
+) -> int | None:
     """Return the available UB when this count table fits the native descriptor kernel."""
     if wire.device.type != "npu" or wire.dtype != torch.int32 or wire.stride(1) != 1:
         return None
@@ -371,29 +382,44 @@ def _packed_route_ub(wire: torch.Tensor, spec: MegaMoeSpec, *, header: int = 0) 
     experts, peers, local = spec.num_experts, spec.ep_size, spec.local_experts
     stride = (experts + 31) // 32 * 32
     span = (peers - 1) * wire.stride(0) + experts + header
-    scratch = ((span + 7) // 8 * 8 + 3 * stride + 2 * ((local + 7) // 8 * 8)) * 4
+    pitch = (local + 7) // 8 * 8
+    if parallel:
+        stripe = max(8 + (experts + header + 7) // 8 * 8, peers * pitch)
+        scratch = max(stripe + 3 * stride + 4 * pitch, 2 * peers * pitch) * 4
+    else:
+        scratch = ((span + 7) // 8 * 8 + 3 * stride + 2 * pitch) * 4
     return ub if wire.stride(0) >= experts + header and scratch <= ub // 4 * 3 else None
 
 
 def _unpack_route_offsets(
     off: torch.Tensor, sz: torch.Tensor, spec: MegaMoeSpec, expert_capacity: int,
+    *, guest_bands: bool = False, home_prefix: bool = False,
 ) -> RouteMetadata:
     """Describe row and element offsets as views of this invocation's native output."""
-    experts, local = spec.num_experts, spec.local_experts
+    experts, local = spec.num_experts + (spec.ep_size if guest_bands else 0), spec.local_experts
     stride = (experts + 31) // 32 * 32
     units = 1 if off.numel() == 4 * stride + local else 2
     offsets = off.split(((experts, stride - experts) * 4 + (local,)) * units)
-    sizes = sz.split((experts, stride - experts) * (2 * units))
+    if home_prefix:
+        if not guest_bands or spec.dispatch_mode != "push":
+            raise ValueError("Home prefixes require Push guest bands")
+        records = 2 * spec.ep_size * ((local + 7) // 8 * 8)
+        sizes = sz.split((stride + records, 0, experts, stride - experts) * units)
+    else:
+        sizes = sz.split((experts, stride - experts) * (2 * units))
     pull = spec.dispatch_mode == "pull"
 
     def describe(unit: int) -> RouteMetadata:
         """Read one offset plane and its shared size fields."""
         offset_index, size_index = 9 * unit, 4 * unit
         src, target, length = offsets[offset_index + 4], offsets[offset_index + 6], sizes[size_index + 2]
+        wire = sizes[size_index] if home_prefix else None
+        dispatch = wire[:experts] if home_prefix else sizes[size_index]
         return RouteMetadata(
             target if pull else offsets[offset_index], src if pull else offsets[offset_index + 2],
-            length if pull else sizes[size_index], src, target, length,
+            length if pull else dispatch, src, target, length,
             offsets[offset_index + 8], expert_capacity,
+            _dispatch_wire=wire,
         )
 
     rows = describe(0)
@@ -657,6 +683,9 @@ def prepare_topk_route(
             if not spec.dynamic_tokens or spec.ep_size == 1:
                 raise
             autograd_mask |= _INVALID_COUNTS_MASK
+    if spec.max_receive_rows is not None:
+        return _prepare_bounded_route(hidden_states, topk_ids, flat_ids, spec, tokens_per_expert,
+                                      workspace, autograd_mask, prepare_workspace)
     if spec.route_mode == "bounded_device" or spec.fuse_token_permute:
         if not spec.auto_tokens or workspace is None or hidden_states.device.type != "npu":
             raise ValueError("MegaMoE device routing requires automatic NPU workspace management")
@@ -720,6 +749,7 @@ def _validate_dynamic_sizes(rows: list[list[int]], spec: MegaMoeSpec) -> None:
 
 _INVALID_WEIGHT_MASK = 1 << 5
 _TENSOR_DUMP_MASK = 1 << 6
+_SOURCE_FP8_PACKET_MASK = 1 << 8
 _INVALID_COUNTS_MASK = 1 << 9
 _CHECKPOINT_MASK = 1 << 10
 _INVALID_TOPK_MASK = 1 << 11
@@ -778,7 +808,7 @@ def _validate_dynamic_rows(rows: list[list[int]], spec: MegaMoeSpec) -> None:
 def _dynamic_summary(payload: torch.Tensor, spec: MegaMoeSpec, source_rows: list | None = None) -> _RouteSummary:
     """Use one Host summary for shape, participation, receive limits, and schedule."""
     counts = payload[:, 3:]
-    # Each column belongs to one expert. Reduce over every source before checking for empty experts.
+    # Each column belongs to one expert. Reduce every source before checking for empty experts.
     expert_loads = counts.sum(0).reshape(spec.ep_size, spec.local_experts)
     summary = torch.cat((payload[:, :3], counts.sum(1, keepdim=True),
                          counts.amin(1, keepdim=True), counts.amax(1, keepdim=True),
@@ -821,6 +851,28 @@ def _read_dynamic_route(
     if source_rows is not None:
         source_rows.extend(sum(row[3:]) for row in raw)
     return summary, raw
+
+
+def _read_packed_dynamic_route(
+    payload: torch.Tensor, spec: MegaMoeSpec, tokens: int, source_rows: list[int] | None = None,
+) -> tuple[_RouteSummary, RouteMetadata] | None:
+    """Submit invocation-owned offsets before reading the one collective summary."""
+    if (spec.architecture != 3510 or spec.precision != "mxfp8"
+            or spec.ep_size * spec.num_experts <= _HOST_ROUTE_MAX_COUNTS):
+        return None
+    ub = _packed_route_ub(payload, spec, header=3)
+    if ub is None:
+        return None
+    offsets, sizes, summary = multicore_ops.route_offsets_and_summary(
+        payload, spec.rank_id, ub, spec.hidden_size)
+    if summary is None:
+        return None
+    rows = summary.tolist()
+    result = _summarize_dynamic_rows(rows, spec, all_experts_active=rows[spec.rank_id][7] > 0)
+    if source_rows is not None:
+        source_rows.extend(row[3] for row in rows)
+    metadata = _unpack_route_offsets(offsets, sizes, spec, result.capacity)
+    return result, metadata.with_active_experts(result.all_experts_active, tokens, result.plan_tokens)
 
 
 def _summarize_host_route(raw: list[list[int]], spec: MegaMoeSpec) -> _RouteSummary:
@@ -1099,9 +1151,11 @@ def _dynamic_route_payload(
     """Pack one group-consistent wire format, including coordinated overflow flags."""
     tokens = hidden_states.shape[0]
     flexible = spec.auto_tokens
-    overflow = (tokens * max(spec.hidden_size, spec.top_k) > 2**31 - 1 if flexible
+    bounded = spec.max_receive_rows is not None
+    overflow = (tokens * max(spec.hidden_size, spec.top_k) > 2**31 - 1 if flexible and not bounded
                 else tokens > spec.max_local_num_tokens)
-    invalid = overflow or bool(autograd_mask & _INVALID_COUNTS_MASK)
+    invalid_mask = _INVALID_ROUTE_INPUT_MASK if bounded else _INVALID_COUNTS_MASK
+    invalid = overflow or bool(autograd_mask & invalid_mask)
     counts = (torch.zeros(spec.num_experts, dtype=torch.int32, device=hidden_states.device) if invalid
               else _resolve_counts(flat_ids, supplied_counts, spec))
     payload_dtype = torch.int32 if flexible else torch.int64
@@ -1123,6 +1177,129 @@ def _start_dynamic_gather(payload: torch.Tensor, spec: MegaMoeSpec) -> tuple[tor
     return gathered, work
 
 
+def _source_packet_mask(spec: MegaMoeSpec, mask: int) -> int:
+    """Agree on the physical dispatch format through the bounded count wire."""
+    if (spec.precision == "mxfp8" and spec.dispatch_mode == "push" and (mask & 1) == 0
+            and os.environ.get("HYPER_MULTICORE_A5_MX_SOURCE_FP8_PACKET") == "1"):
+        width = _source_packet_width(spec.hidden_size)
+        if width <= 128 * 1024 and width * spec.max_local_num_tokens <= 2**31 - 1:
+            return mask | _SOURCE_FP8_PACKET_MASK
+    return mask
+
+
+def _source_packet_width(hidden_size: int) -> int:
+    """Return the byte stride of an FP8 row, its E8M0 scales and padding."""
+    return (hidden_size + hidden_size // 32 + 31) // 32 * 32
+
+
+def _bounded_permutation_input(hidden: torch.Tensor, mask: int) -> torch.Tensor:
+    """Quantize each original token once and append its aligned E8M0 bytes."""
+    if not (mask & _SOURCE_FP8_PACKET_MASK):
+        return hidden
+    from .backends.mxfp8.replica_launch import require_mxfp8_source_packet
+
+    require_mxfp8_source_packet()
+    tokens, width = hidden.shape
+    scales_width = width // 32
+    packet_width = _source_packet_width(width)
+    padding = packet_width - width - scales_width
+    if tokens == 0:
+        return hidden.new_empty((0, packet_width), dtype=torch.int8)
+    data, scales = load_torch_npu().npu_dynamic_mx_quant(
+        hidden.contiguous(), axis=-1, round_mode="rint", dst_type=torch.float8_e4m3fn, scale_alg=1,
+    )
+    parts = (data.view(torch.int8), scales.view(torch.int8).reshape(tokens, scales_width))
+    if padding:
+        parts += (hidden.new_zeros((tokens, padding), dtype=torch.int8),)
+    return torch.cat(parts, dim=1)
+
+
+def _source_row_mode(hidden, ids, spec, mask):
+    """Select a logical source transformation without reading any device values."""
+    mode = os.getenv('HYPER_MULTICORE_A5_MX_SOURCE_ROWS', 'off')
+    if mode not in ('off', 'packet', 'bf16', 'both', 'words', 'words_bf16'):
+        raise ValueError('HYPER_MULTICORE_A5_MX_SOURCE_ROWS must be off, packet, bf16, both, words or words_bf16')
+    if (mode == 'off' or spec.architecture != 3510 or spec.top_k != 8
+            or hidden.dtype != torch.bfloat16 or not hidden.is_contiguous()
+            or not 0 < hidden.shape[1] <= 5120 or hidden.shape[1] % 64
+            or ids.numel() * hidden.shape[1] >= 1 << 32):
+        return 'off'
+    kind = 'packet' if mask & _SOURCE_FP8_PACKET_MASK else 'bf16'
+    if mode in ('words', 'words_bf16'):
+        if kind == 'packet':
+            return 'words'
+        return 'narrow' if mode == 'words_bf16' else 'off'
+    return 'narrow' if mode in ('both', kind) else 'off'
+
+
+def _permute_packet_words(packet, ids):
+    """Use the native 16-bit copy path for the whole aligned data-and-scale packet."""
+    rows, inverse = _permute_topk_input(packet.view(torch.bfloat16), ids)
+    return rows.view(torch.int8), inverse
+
+
+def _permute_bounded_input(hidden, ids, spec, mask):
+    """Keep B0's route and wire intact while moving packed rows as 16-bit words."""
+    source = _bounded_permutation_input(hidden, mask)
+    if mask & _SOURCE_FP8_PACKET_MASK and _source_row_mode(hidden, ids, spec, mask) == 'words':
+        return _permute_packet_words(source, ids)
+    return _permute_topk_input(source, ids)
+
+
+def _prepare_bounded_route(
+    hidden: torch.Tensor, ids: torch.Tensor, flat_ids: torch.Tensor, spec: MegaMoeSpec,
+    supplied_counts: torch.Tensor | None, workspace: MegaMoeWorkspace | None, autograd_mask: int,
+    prepare_workspace: Callable[..., None] | None,
+) -> PreparedTopKRoute:
+    """Prepare an exact route inside the precommitted limits without a host count summary."""
+    if prepare_workspace is None or workspace is None:
+        raise RuntimeError("Bounded device routing requires a managed workspace")
+    autograd_mask = _source_packet_mask(spec, autograd_mask)
+    tokens = hidden.shape[0]
+    valid_source = tokens <= spec.max_local_num_tokens and not (autograd_mask & _INVALID_ROUTE_INPUT_MASK)
+    stream = torch.npu.current_stream(hidden.device)
+    permuted = None
+    if valid_source and not (autograd_mask & _SOURCE_FP8_PACKET_MASK) and _can_fuse_count(hidden, spec, supplied_counts):
+        permuted, supplied_counts = _permute_and_count(hidden, ids, spec)
+    counts, payload, invalid = _dynamic_route_payload(
+        hidden, flat_ids, spec, supplied_counts, autograd_mask, workspace, stream=stream,
+    )
+    workspace.wait_for_reuse(stream=stream)
+    gathered, work = _start_dynamic_gather(payload, spec)
+    try:
+        if valid_source and permuted is None:
+            permuted = _permute_bounded_input(hidden, ids, spec, autograd_mask)
+    finally:
+        if work is not None:
+            work.wait()
+    metadata = _bounded_route_metadata(gathered, spec, tokens)
+    if invalid:
+        # The rank has already joined the exchange and the same device check also fails on its peers.
+        stream.synchronize()
+        raise RuntimeError("Input exceeds max_source_tokens or has invalid MegaMoe route participation")
+    prepare_workspace(spec.local_num_tokens, spec.max_receive_rows)
+    return PreparedTopKRoute(
+        routed_tokens=permuted[0], unpermute_mapping=permuted[1], tokens_per_expert=counts,
+        received_counts=metadata.combine_size.reshape(spec.ep_size, spec.local_experts),
+        maximum_received_slots=spec.max_receive_rows, metadata=metadata,
+    )
+
+
+def _bounded_route_metadata(gathered: torch.Tensor, spec: MegaMoeSpec, tokens: int) -> RouteMetadata:
+    """Compute exact descriptors while checking every source and destination on the device."""
+    parallel = spec.architecture == 3510 and os.getenv("HYPER_MULTICORE_A5_MX_PARALLEL_OFFSETS", "0") == "1"
+    options = {"parallel": True} if parallel else {}
+    ub = _packed_route_ub(gathered, spec, header=3, **options)
+    if ub is None:
+        raise RuntimeError("Bounded device route metadata does not fit this NPU's UB")
+    offsets, sizes = multicore_ops.bounded_route_offsets(
+        gathered, spec.rank_id, ub, spec.hidden_size, spec.max_local_num_tokens, spec.max_receive_rows, spec.top_k,
+        **options,
+    )
+    metadata = _unpack_route_offsets(offsets, sizes, spec, spec.receive_capacity)
+    return metadata.with_active_experts(False, tokens, spec.local_num_tokens)
+
+
 def _resolve_dynamic_permutation(
     hidden_states: torch.Tensor, topk_ids: torch.Tensor, spec: MegaMoeSpec,
     workspace: MegaMoeWorkspace | None, permuted: tuple | None, invalid: bool,
@@ -1135,8 +1312,12 @@ def _resolve_dynamic_permutation(
         if work is not None:
             work.wait()
             work = None
-        summary, host_rows, metadata = _read_cached_route(
-            gathered, spec, workspace, hidden_states.device, stream=route_stream)
+        packed = _read_packed_dynamic_route(gathered, spec, hidden_states.shape[0])
+        if packed is None:
+            summary, host_rows, metadata = _read_cached_route(
+                gathered, spec, workspace, hidden_states.device, stream=route_stream)
+        else:
+            summary, metadata = packed
         if prepare_workspace is None:
             raise RuntimeError("Automatic MegaMoe routes require workspace capacity preparation")
         prepare_workspace(summary.plan_tokens, summary.maximum)

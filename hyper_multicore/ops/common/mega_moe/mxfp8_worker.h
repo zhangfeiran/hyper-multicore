@@ -28,6 +28,8 @@
 #include "common/mega_moe/mx_token_wave_state.h"
 #include "common/mega_moe/mx_token_wave_trace.h"
 
+#include "common/mega_moe/mx_replica_worker.h"
+
 namespace MulticoreRuntime {
 class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::ALL,
                                            RuntimeStorageBoundsPolicy::NATIVE_TILING,
@@ -1258,6 +1260,15 @@ __aicore__ inline void ValidateMxMoeLaunch(const __gm__ MulticoreMx::MxLaunchDes
 #else
   const bool indexed = false;
 #endif
+  if (launch->version == MulticoreMx::MX_REPLICA_VERSION) {
+    const uint32_t port = Backward ? MulticoreMx::kMxBackwardReturnPort : MulticoreMx::kMxForwardWeightPort;
+    if (launch->magic != MulticoreMx::MX_LAUNCH_MAGIC || wave ||
+        (!MulticoreMx::HasMxReplicaTail(launch->buffer_count, port) &&
+         !MulticoreMx::HasMxReplicaTail(launch->buffer_count, Backward ? 32U : 26U)) ||
+        !MulticoreMx::IsMxLaunchTopologyValid(launch->ep, launch->experts) ||
+        !MulticoreRuntime::usesExplicitWorkerQueues(runtime)) AscendC::Trap();
+    return;
+  }
   if (launch->magic != MulticoreMx::MX_LAUNCH_MAGIC ||
       (!indexed && launch->version != (wave ? 2U : MulticoreMx::MX_LAUNCH_VERSION)) ||
       launch->buffer_count == 0 || launch->buffer_count > MulticoreMx::MX_BUFFER_LIMIT ||
@@ -1295,10 +1306,15 @@ __aicore__ inline void RunMxMoeTokenWave(MulticoreRuntime::MxTaskWorker &worker,
   worker.ProcessTokenWave<Backward>(plan, inputs[slot + 1], bytes + sizeof(TokenWavePlan) / sizeof(uint32_t));
 }
 
-template <bool Backward = false>
+template <bool Backward, bool Replica>
 __aicore__ inline void RunMegaMoeMxfp8(GM_ADDR buffers, GM_ADDR runtime, GM_ADDR events,
                                      GM_ADDR diagnostic, GM_ADDR launch_metadata) {
   auto launch = reinterpret_cast<__gm__ MulticoreMx::MxLaunchDescriptor*>(launch_metadata);
+  if ((launch->version == MulticoreMx::MX_REPLICA_VERSION) != Replica) AscendC::Trap();
+  if constexpr (Replica) {
+    auto descriptor = reinterpret_cast<__gm__ MulticoreMx::MxReplicaLaunchDescriptor*>(launch_metadata);
+    if (descriptor->input_count != MulticoreRuntime::MxReplicaWorker::TILING_IDX + 1) AscendC::Trap();
+  }
   const bool wave = launch->wave_buffer != 0;
   ValidateMxMoeLaunch<Backward>(launch, runtime);
   auto words = reinterpret_cast<__gm__ uint64_t*>(buffers);
@@ -1315,6 +1331,14 @@ __aicore__ inline void RunMegaMoeMxfp8(GM_ADDR buffers, GM_ADDR runtime, GM_ADDR
   inputs[MulticoreRuntime::MxTaskWorker::EVENT_IDX] = events;
   inputs[MulticoreRuntime::MxTaskWorker::DIAGNOSTIC_IDX] = diagnostic;
   inputs[MulticoreRuntime::MxTaskWorker::TILING_IDX] = launch_metadata;
+  if constexpr (Replica) {
+    MulticoreRuntime::MxReplicaWorker replica;
+    replica.Init(AscendC::GetBlockIdx(), runtime, inputs);
+    replica.PrefetchMxWeights();
+    replica.Process();
+    if constexpr (Backward) replica.ReturnMxGradients();
+    return;
+  }
   MulticoreRuntime::MxTaskWorker worker;
   worker.Init(AscendC::GetBlockIdx(), runtime, inputs);
   if (wave) {

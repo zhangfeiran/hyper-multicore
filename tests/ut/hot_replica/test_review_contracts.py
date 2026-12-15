@@ -233,3 +233,17 @@ def test_root_serializes_copy_lanes_before_another_bank_submits(monkeypatch):
         pass
     with bank._ordered_transfers(second):
         assert [call.args[0] for call in current.wait_event.call_args_list] == [root_done, copy_done]
+
+
+def test_successful_fused_weight_acquire_records_prefetch_and_returns_operands():
+    """Exercise the successful projection-ready path as well as failure cleanup."""
+    pool, placement = Mock(requires_mte_edges=False), Mock()
+    pool.statistics = {}
+    binding = ExpertWeightBinding(pool, placement, "EOI", execution_mode=ReplicaExecutionMode.FP32_BAND)
+    weights = (torch.empty(1), torch.empty(1))
+    with patch.object(bank, "_ordered_transfers", return_value=nullcontext()):
+        assert binding.acquire(weights) is pool.pipeline.begin.return_value
+        binding.release()
+    pool.pipeline.begin.assert_called_once_with(weights, binding, False)
+    assert pool.statistics["fused_prefetches"] == 1
+    pool.release.assert_called_once_with()

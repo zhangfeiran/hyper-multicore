@@ -36,6 +36,7 @@ from hyper_multicore.shmem import _lifecycle
 from hyper_multicore.modules.mega_moe.workspace import agree_symmetric_teardown
 
 from ..placement import _LoweredPlacement
+from .native import a5_mte_edges, unreachable_replica_edge
 from .pipeline import ReplicaPipeline, projection_shapes
 from .weight_prefetch import prefetch_banks
 
@@ -93,6 +94,7 @@ class SharedExpertPool:
         self.statistics = {"prefetches": 0, "remote_prefetches": 0}
         self.capacity_floor = local_experts
         self.expert_weight_layout = layout
+        self.requires_mte_edges = False
         self.pipeline = ReplicaPipeline(self) if pipeline else None
 
     @property
@@ -355,6 +357,8 @@ class ExpertWeightBinding:
     token: object = field(default_factory=object)
     transfers: tuple = ()
     gradient_storage: tuple = ()
+    gradient_outputs: tuple = ()
+    prefetch_table: torch.Tensor | None = None
     execution_mode: InitVar[ReplicaExecutionMode] = ReplicaExecutionMode.STAGED
     fused_slots: InitVar[int | None] = None
 
@@ -383,6 +387,11 @@ class ExpertWeightBinding:
         """Lease reusable banks and publish this graph's saved owner weights."""
         if backward and not self.fused:
             raise RuntimeError("HotReplica training requires a fused dW band protocol")
+        if self.pool.requires_mte_edges:
+            edges = a5_mte_edges(weights[0], self.pool.root)
+            edge = unreachable_replica_edge(self.placement, self.pool.local_experts, edges)
+            if edge is not None:
+                raise RuntimeError(f"A5 BF16 replica edge {edge} lacks bidirectional MTE in the current SHMEM heap")
         self.pool.claim(self.layout)
         try:
             if self.fused:
@@ -412,6 +421,8 @@ class ExpertWeightBinding:
 
     def save_snapshot(self, weights: tuple[torch.Tensor, ...]) -> None:
         """Retain borrowed weights for the reentrant checkpoint path."""
+        if self.fused and self.pool.pipeline.device_prefetch:
+            return
         used = self.placement.published_slots
         stop = self.placement.borrowed_capacity if used is None else used
         tails = tuple(weight[:stop].detach().clone() for weight in weights)

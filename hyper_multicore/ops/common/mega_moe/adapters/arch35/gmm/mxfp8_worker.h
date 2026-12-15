@@ -3,6 +3,7 @@
 #define HYPER_MULTICORE_MX_GMM_WORKER_H_
 
 #include "kernel_operator.h"
+#include "common/mega_moe/contracts/mx_replica_edges.h"
 #include "common/mega_moe/contracts/mx_gmm_descriptor.h"
 #include "common/mega_moe/contracts/mx_launch_descriptor.h"
 #include "common/mega_moe/contracts/mx_token_wave.h"
@@ -138,7 +139,7 @@ __aicore__ inline void ZeroMxWeightGradient(const MxGmmDescriptor& r, GM_ADDR y)
 __aicore__ inline void ExecuteMxGmm(const MxGmmDescriptor& r, GM_ADDR x, GM_ADDR w,
                                    GM_ADDR xs, GM_ADDR ws, GM_ADDR y) {
   if (r.m == 0 || r.k == 0) {
-    if (r.layout == static_cast<uint32_t>(MxLayout::TN)) {
+    if (r.layout == static_cast<uint32_t>(MxLayout::TN) && !(r.flags & MX_GMM_PREZEROED_OUTPUT)) {
       ZeroMxWeightGradient(r, y);
     }
     return;
@@ -198,8 +199,8 @@ __aicore__ inline MxGmmDescriptor LoadMxGmmTask(const Task& task, GM_ADDR* input
                sizeof(MxGmmDescriptor), launch->buffer_bytes[task.inputs[3].input_position]);
   auto table = reinterpret_cast<__gm__ MxGmmDescriptor*>(inputs[task.inputs[3].input_position]);
   MxGmmDescriptor r = LoadMxGmmDescriptor(table + task.extra_value_0);
-  if (!IsMxGmmDescriptorValid(r) || r.x_scale_position >= launch->buffer_count ||
-      r.w_scale_position >= launch->buffer_count || (r.flags & ~MX_GMM_DYNAMIC_GROUP) != 0) {
+  if (!IsMxGmmDescriptorValid(r, launch->version == MX_REPLICA_VERSION) ||
+      r.x_scale_position >= launch->buffer_count || r.w_scale_position >= launch->buffer_count) {
     AscendC::Trap();
   }
   return r;
@@ -282,9 +283,44 @@ __aicore__ inline MxGmmRowBinding BindMxGmmRows(const Task& task, GM_ADDR* input
 }
 
 template <class Task>
+__aicore__ inline void WaitMxProjectionWeight(const Task& task, const MxGmmDescriptor& r, GM_ADDR* inputs,
+                                              const __gm__ MxLaunchDescriptor* launch) {
+  if (task.extra_value_1 == 0 || r.m == 0 || r.k == 0) return;
+  const uint32_t port = task.extra_value_1 - 1;
+  if ((port != kMxForwardWeightPort && port != kMxBackwardWeightPort) || port >= launch->buffer_count ||
+      r.layout == static_cast<uint32_t>(MxLayout::TN)) {
+    AscendC::Trap();
+  }
+  const uint64_t bytes = launch->buffer_bytes[port];
+  if (bytes != sizeof(MxWeightReady) && !IsMxDeviceWeight(bytes, port)) AscendC::Trap();
+  const auto info = reinterpret_cast<const __gm__ MxWeightReady *>(inputs[port]);
+  const uint64_t epoch = info->epoch, home = info->home, slots = info->slots;
+  const uint64_t expert = r.group_list_offset / sizeof(int64_t);
+  const uint32_t first = port - 4, weight = task.inputs[1].input_position;
+  if (home == 0 || home + slots != launch->experts / launch->ep || expert < home ||
+      expert - home >= slots || (weight != first && weight != first + 2) || epoch == 0 || epoch > INT32_MAX) {
+    AscendC::Trap();
+  }
+  const uint64_t base = info->ready[(weight - first) / 2];
+  if (base == 0 || base % 64) AscendC::Trap();
+  const uint32_t parts = bytes == sizeof(MxWeightReady) ? 1 : kMxReplicaHelpers;
+  for (uint32_t part = 0; part < parts; ++part) {
+    const uint64_t address = base + ((expert - home) * parts + part) * 64;
+    auto value = reinterpret_cast<__gm__ volatile int32_t*>(address);
+    AscendC::GlobalTensor<int32_t> flag;
+    flag.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(address), 1);
+    do {
+      AscendC::DataCacheCleanAndInvalid<int32_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
+                                        AscendC::DcciDst::CACHELINE_OUT>(flag);
+    } while (*value < static_cast<int32_t>(epoch));
+  }
+}
+
+template <class Task>
 __aicore__ inline void ExecuteMxGmmTask(const Task& task, GM_ADDR* inputs,
                                        const __gm__ MxLaunchDescriptor* launch) {
   const auto r = ResolveMxGmmTask(task, inputs, launch);
+  if (launch->version == MX_REPLICA_VERSION) WaitMxProjectionWeight(task, r, inputs, launch);
   const auto buffers = GetMxGmmBuffers(task, r, inputs);
   ExecuteMxGmm(r, buffers.x, buffers.w, buffers.x_scale, buffers.w_scale, buffers.y);
 }
