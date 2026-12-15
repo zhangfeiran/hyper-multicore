@@ -95,11 +95,11 @@ class HotReplicaPlanner(BasePlanner):
 
     def _search(
         self, counts: np.ndarray, config: ExpertReplicaConfig, nodes: tuple[int, ...],
-        prices: ReplicaCost, limit: int | None,
+        prices: ReplicaCost, limit: int | None, *, totals: list[int] | None = None,
     ) -> ExpertExecutionPlan | None:
         """Search one admitted route with this planner's topology and cost policy."""
         return select_replica_plan(counts, config, nodes=nodes, prices=prices, limit=limit,
-                                   cross_node_cost=self.cross_node_cost)
+                                   cross_node_cost=self.cross_node_cost, totals=totals)
 
     def _policy(self, hidden_size, intermediate_size, cube_cores, training, transport_engine,
                 peak, total, ranks):

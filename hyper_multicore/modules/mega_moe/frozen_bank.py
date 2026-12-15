@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """A3 joint BF16 execution with separate trainable and frozen expert banks."""
 
+from contextlib import nullcontext
 from dataclasses import replace
 from functools import partial
+import os
 
 import numpy as np
 import torch
@@ -20,7 +22,10 @@ from .hot_replica.planner.hot_replica import HotReplicaPlanner
 from .invocation import prepare_expert_invocation
 from .module import MegaMoeExperts
 from .numerics import MegaMoeNumericsOptions
-from .route import _host_count_metadata, _upload_route_tensor
+from .route import _host_count_metadata, _packed_route_metadata, _upload_route_tensor
+
+
+_route_range = torch.profiler.record_function if os.getenv("HMC_PROFILE_JOINT_ROUTE") == "1" else nullcontext
 
 
 def _joint_host_route(wire, plan, rank):
@@ -41,7 +46,21 @@ def _joint_host_route(wire, plan, rank):
     slots = np.argsort(logical.reshape(-1), kind="stable").astype(np.int32, copy=False)
     sorted_joint = np.repeat(slots, counts[rank, slots])
     owners = tuple(row[home:width] for row in plan.slot_to_logical)
-    return sorted_joint, counts, trainable.reshape(ranks, -1), owners
+    return sorted_joint, counts, trainable.copy().reshape(ranks, -1), owners
+
+
+def _joint_route_metadata(counts, table, spec, tokens, plan_tokens):
+    """Build descriptors for the physical GEN, AR and compact guest columns."""
+    physical = replace(spec, num_experts=table.shape[1])
+    loads = counts.sum(axis=0, dtype=np.int64).reshape(spec.ep_size, physical.local_experts)
+    receive = loads.sum(axis=1)
+    local = int(receive[spec.rank_id])
+    capacity = max(1, local)
+    metadata = _packed_route_metadata(table, physical, capacity)
+    if metadata is None:
+        metadata = _host_count_metadata(counts, physical, capacity, table.device)
+    active = bool(loads[spec.rank_id].min() > 0)
+    return metadata.with_active_experts(active, tokens, plan_tokens), local, int(receive.max())
 
 
 class FrozenBankJoint(MegaMoeExperts):
@@ -50,6 +69,16 @@ class FrozenBankJoint(MegaMoeExperts):
     GEN home slots retain their physical index and are the only dW owners.
     AR is read-only. Its parameters remain owned by its caller's FSDP module.
     """
+
+    @classmethod
+    def _resolve_specification(cls, specification):
+        spec = super()._resolve_specification(specification)
+        # Reserve a second symmetric receive area only for single-backward joint execution.
+        spec["joint_replay_buffers"] = (
+            os.environ.get("HMC_A3_SKIP_FIRST_F_SAVE") == "1"
+            and os.environ.get("HMC_A3_JOINT_REPLAY_BUFFERS", "1") == "1"
+        )
+        return spec
 
     def __init__(self, gen_executor):
         from .module import MegaMoeTuningOptions
@@ -143,37 +172,44 @@ class FrozenBankJoint(MegaMoeExperts):
         spec = resources.spec
         rank, ranks, home = spec.rank_id, spec.ep_size, self.bank_home
         wire = snapshot.wire[:, 3:]
-        counts = wire.reshape(ranks, ranks, 2 * home)[:, :, :home].reshape(ranks, -1)
-        peak = int(counts.reshape(ranks, ranks, home).sum(axis=(0, 2)).max())
-        training = is_checkpointing() or (_mask & 13) == 13
-        prices, limit, keep_home = planner._policy(spec.hidden_size, spec.intermediate_size, spec.num_cube_cores,
-                                                  training, spec.transport_engine, peak, int(counts.sum()), ranks)
+        with _route_range("HMC::joint_policy"):
+            totals = snapshot.expert_loads[:, :home]
+            loads = totals.sum(axis=1)
+            training = is_checkpointing() or (_mask & 13) == 13
+            prices, limit, keep_home = planner._policy(
+                spec.hidden_size, spec.intermediate_size, spec.num_cube_cores,
+                training, spec.transport_engine, int(loads.max()), int(loads.sum()), ranks,
+            )
         if keep_home:
             return None
         placement = gen_resources.placement
         bounded = placement.bounded
-        plan = planner._search(counts, bounded.config, bounded.nodes, prices, limit)
+        with _route_range("HMC::joint_search"):
+            counts = wire.reshape(ranks, ranks, 2 * home)[:, :, :home].reshape(ranks, -1)
+            plan = planner._search(counts, bounded.config, bounded.nodes, prices, limit, totals=totals.ravel().tolist())
         if plan is None:
             return None
-        sorted_ids, joint_counts, gen_counts, owners = _joint_host_route(wire, plan, rank)
-        device = hidden.device
-        raw_ids = _upload_route_tensor(torch.from_numpy(sorted_ids), device)
-        virtual_ids = remap_expert_ids(hidden, ids, raw_ids, inverse)
-        slots = plan.compact_borrowed_width
-        distributed_load = joint_counts.reshape(ranks, ranks, 2 * home + slots).sum(axis=(0, 2))
-        local_load = int(distributed_load[rank])
-        metadata = _host_count_metadata(joint_counts, spec, max(1, local_load), device)
-        metadata = replace(metadata, plan_tokens=summary.plan_tokens, local_num_tokens=hidden.shape[0])
-        replicas = torch.tensor(owners, dtype=torch.int32, device="cpu")
-        published = max((index + 1 for index, owner in enumerate(owners[rank]) if owner >= 0), default=0)
-        gen_route = _LoweredPlacement(ids, torch.from_numpy(gen_counts), replicas, slots,
-                                      max(plan.destination_loads), plan.destination_loads[rank], published, owners,
-                                      plan.destination_counts[rank][:home], None)
-        binding = placement.bind(hidden, gen_route, tokens=summary.plan_tokens, training=training)
+        with _route_range("HMC::joint_quotas"):
+            sorted_ids, joint_counts, gen_counts, owners = _joint_host_route(wire, plan, rank)
+            slots = len(owners[rank])
+            replicas = torch.tensor(owners, dtype=torch.int32, device="cpu")
+            published = max((index + 1 for index, owner in enumerate(owners[rank]) if owner >= 0), default=0)
+            gen_route = _LoweredPlacement(ids, torch.from_numpy(gen_counts), replicas, slots,
+                                          max(plan.destination_loads), plan.destination_loads[rank], published, owners,
+                                          plan.destination_counts[rank][:home], None)
+        with _route_range("HMC::joint_bind"):
+            binding = placement.bind(hidden, gen_route, tokens=summary.plan_tokens, training=training)
         if binding is None or not binding.fused:
             return None
+        with _route_range("HMC::joint_remap"):
+            raw_ids = _upload_route_tensor(torch.from_numpy(sorted_ids), hidden.device)
+            virtual_ids = remap_expert_ids(hidden, ids, raw_ids, inverse)
+        with _route_range("HMC::joint_metadata"):
+            table = _upload_route_tensor(torch.from_numpy(joint_counts), hidden.device)
+            metadata, local_load, peak = _joint_route_metadata(
+                joint_counts, table, spec, hidden.shape[0], summary.plan_tokens,
+            )
         binding.joint_route = _LoweredPlacement(
-            virtual_ids, _upload_route_tensor(torch.from_numpy(joint_counts), device), replicas, slots,
-            int(distributed_load.max()), local_load, published, owners, gen_route.owner_rows, metadata,
+            virtual_ids, table, replicas, slots, peak, local_load, published, owners, gen_route.owner_rows, metadata,
         )
         return binding

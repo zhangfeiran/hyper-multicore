@@ -59,6 +59,16 @@ flowchart LR
 
 ## 资源、重算与诊断
 
+Virtual Joint 只用 GEN 列的负载选择副本，AR 保持原属。前向控制流把计数表异步拷到锁页内存。每次在途拷贝独占缓冲区和完成事件，Host 等待事件并取得独立快照后才归还它们。快照中的逐专家负载供准入和搜索共用。
+
+未启用副本时，`route_offsets` 直接读取 AllGather 结果中跳过控制字段的计数列。启用副本时，它读取已上传的联合物理计数表，按实际副本槽宽度生成行和元素两种单位的偏移及长度。设备容量未知或工作空间超出 UB 预算时，仍在 Host 构造描述符。每次调用的路由描述符随该次 checkpoint 保存。
+
+在 ascend910_93 的 BF16 MTE Push 路径上，设置 `HMC_A3_SKIP_FIRST_F_SAVE=1` 后，FrozenBankJoint 默认启用回放缓冲区复用。仅当该次专家反向读取保存的张量，直接触发同一条非重入 checkpoint 记录的回放时，才把两块工作空间交给反向。其他算子先触发回放、保留计算图或一个 checkpoint 有多条专家记录时仍保存独立副本。
+
+回放的 Combine 结果留在 `routed_buffer`，UnpermuteGrad 将梯度写入独立临时张量。回放的 Dispatch 输入留在 `expert_buffer`，供权重梯度计算读取。所有 rank 的反向 Dispatch 都写入另一块对称接收区，每个共享工作空间增加约 `receive_capacity × hidden_size × 2` 字节。交接期间禁止其他调用占用工作空间或重建对称堆，跨流沿用完成事件，解包失败会撤销交接。各 rank 在创建执行器前统一设置 `HMC_A3_JOINT_REPLAY_BUFFERS=0` 可取消额外接收区并恢复回放拷贝。
+
+采集框架 profiler 时，可在导入模块前设置 `HMC_PROFILE_JOINT_ROUTE=1`。在 Host 时间线上依次查看 `HMC::joint_policy`、`joint_search`、`joint_quotas`、`joint_bind`、`joint_remap` 和 `joint_metadata`（均有 `HMC::` 前缀）。这些区间包含异步任务的下发时间，设备执行耗时需查看对应的流。默认关闭打点。
+
 - **资源与生命周期**：提交前独立校验接收行数、物理堆预算与梯度协议；原属与副本共享 workspace，副本 bank 支持 shared/dedicated；执行租约维护 stream 顺序、代际计数与 SHMEM 堆重建重绑（通用机制见 [MegaMoE 设计](mega_moe_design.md#状态与资源生命周期)）。
 - **激活重算**：每次 checkpoint 持有独立记录，校验参数逻辑版本、有序路由与 EP 一致性；非重入须确认原布局，重入未命中可重规划。布局重放、权重复用与激活复用分层校验。
 - **诊断统计（`PlacementResources.statistics`，内部维护用）**：`invocations`（进入选择）、`placement_candidates`（进入绑定校验）、`heap_rejections` / `protocol_rejections`（堆/协议拒绝）、`placements` / `*_bindings`（实际提交前向及按模式计数）、`route_replays` / `route_replay_misses`、`skipped_recomputes`。Profiler 关注权重等待、梯度归并及 ACK；Dump 差异见 [分布式采集](../diagnostics.md#分布式采集)。

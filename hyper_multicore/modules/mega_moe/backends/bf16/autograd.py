@@ -150,10 +150,15 @@ def _restore_unweighted_output(rows: torch.Tensor, mapping: torch.Tensor, top_k:
     return multicore_ops.moe_token_permute_grad(rows, mapping, rows.shape[0] // top_k, top_k)
 
 
+def _single_backward() -> bool:
+    """Only allow destructive reuse when this backward consumes the graph."""
+    keep_graph = getattr(torch._C._autograd, "_get_current_graph_task_keep_graph", None)  # pylint: disable=protected-access
+    return keep_graph is not None and not keep_graph() and not torch.is_grad_enabled() and not is_tensor_dump_active()
+
+
 def _can_reuse_saved_up_proj(ctx: Any, saved: _SavedBackwardState, grad_output: Any) -> bool:
     """Reuse saved up_proj storage for swiglu_grad when the graph will not replay."""
-    keep_graph = getattr(torch._C._autograd, "_get_current_graph_task_keep_graph", None)  # pylint: disable=protected-access
-    if keep_graph is None or keep_graph() or torch.is_grad_enabled() or is_tensor_dump_active():
+    if not _single_backward():
         return False
     if getattr(ctx, "activation_reservation", None) is not None:
         return False
@@ -184,8 +189,9 @@ def _stage_backward_source(
     if getattr(ctx.plan.spec, "dispatch_mode", "push") == "push":
         if not ctx.has_unpermute:
             return grad_output, None
-        # GMM2 recomputation writes its expert output to routed_buffer. Its gradient needs a separate destination.
-        if permutation_inputs[1] is None:
+        # GMM2 recomputation and borrowed Combine outputs occupy routed_buffer.
+        # UnpermuteGrad forbids aliasing the expert output with its gradient.
+        if permutation_inputs[1] is None or getattr(ctx, "borrowed_replay", False) is True:
             source = grad_output.new_empty((ctx.source_rows, ctx.plan.spec.hidden_size))
         else:
             source = _workspace_tensor(ctx.workspace.routed_buffer, "routed_buffer")[:ctx.source_rows]
@@ -235,6 +241,8 @@ def _checkpoint_pack_signatures():
     return (module.active_pack, meta_extractor, code) if code is not None else None
 
 
+# Only a replay entered synchronously by the matching backward can lend its buffers.
+_UNPACKING_JOINT: ContextVar[Any] = ContextVar("hmc_unpacking_joint", default=None)
 _SINGLE_BACKWARD_PACK: ContextVar[Any] = ContextVar("hmc_single_backward_checkpoint_pack", default=None)
 
 
@@ -420,8 +428,13 @@ def _prepare_backward_execution(
     reusable_swiglu_grad: Any | None = None,
 ) -> _BackwardExecution:
     """Resolve workspace, event counters, and intermediate tensors for backward."""
-    dispatch = (torch.empty_like(saved.dispatch) if plan.spec.dispatch_mode == "pull"
-                else _workspace_tensor(workspace.expert_buffer, "expert_buffer"))
+    if plan.spec.dispatch_mode == "pull":
+        dispatch = torch.empty_like(saved.dispatch)
+    elif getattr(plan.spec, "joint_replay_buffers", False) is True:
+        # The receive address is collective, even when a rank took the owned-copy path.
+        dispatch = _workspace_tensor(workspace.backward_expert_buffer, "backward_expert_buffer")
+    else:
+        dispatch = _workspace_tensor(workspace.expert_buffer, "expert_buffer")
     grad_x = _workspace_tensor(workspace.routed_buffer, "routed_buffer")
     weights = (saved.weight1, saved.weight2) if owner_weights is None else owner_weights
     groups = saved.group_list[:weights[0].shape[0]] if weights[0].shape[0] < saved.group_list.numel() else saved.group_list
@@ -478,18 +491,20 @@ def _save_forward_state(
     metadata: RouteMetadata,
     permutation_inputs: tuple[Any, ...],
     topk_weights: torch.Tensor | None,
-    *, original_input: torch.Tensor | None = None, skip_first_save: bool = False,
+    *, original_input: torch.Tensor | None = None, skip_first_save: bool = False, borrow_replay: bool = False,
     frozen_weights: tuple[torch.Tensor, ...] = (),
 ) -> Any:
-    """Restore the owned output and save its backward state in the existing call."""
+    """Return the token output and save owned or leased expert rows for backward."""
     spec = plan.spec
     policy = getattr(plan.spec, "activation_policy", DEFAULT_ACTIVATION_POLICY)
     output = execution.combine[:ctx.source_rows]
-    if not spec.apply_probs_before_fc2 and not skip_first_save:
+    if not spec.apply_probs_before_fc2 and not skip_first_save and not borrow_replay:
         output = output.clone()
     intermediates = execution.intermediates
     if policy.dispatch == "recompute":
         saved_dispatch = original_input
+    elif borrow_replay:
+        saved_dispatch = execution.dispatch[:metadata.expert_capacity]
     elif spec.dispatch_mode == "pull":
         saved_dispatch = execution.dispatch
     else:
@@ -947,6 +962,7 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
         workspace_claimed: bool,
         weight_binding: Any = None,
         frozen_weights: tuple[torch.Tensor, ...] = (),
+        replay_key: object | None = None,
     ) -> Any:
         """Launch the BF16 forward op and save owned backward inputs.
 
@@ -999,6 +1015,8 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
             # Dispatch and combine overwrite disjoint route ranges before consumers run.
             capacity = metadata.expert_capacity
             skip_first_save = ctx.has_unpermute and _skip_first_forward_save(spec, routed_tokens)
+            ctx.replay_key = replay_key
+            ctx.borrowed_replay = False
             execution = _prepare_forward_execution(
                 workspace,
                 plan,
@@ -1020,9 +1038,17 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
                 execution, stream=workspace.lease_stream,
                 weight_binding=weight_binding, **bank)
             launched = True
+            owner = _UNPACKING_JOINT.get()
+            borrow = (owner is not None and replay_key is not None and owner.replay_key is replay_key
+                      and owner.workspace is workspace and not skip_first_save
+                      and _checkpoint_storage_supported(spec, routed_tokens))
+            if borrow:
+                workspace.reserve_replay(replay_key)
+                owner.borrowed_replay = True
             return _save_forward_state(
                 ctx, plan, workspace, execution, owner_weights, metadata, permutation_inputs, topk_weights,
-                original_input=original_input, skip_first_save=skip_first_save, frozen_weights=frozen_weights,
+                original_input=original_input, skip_first_save=skip_first_save, borrow_replay=borrow,
+                frozen_weights=frozen_weights,
             )
         finally:
             if acquired:
@@ -1045,16 +1071,28 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
             Gradients aligned with the differentiable forward inputs.
         """
         workspace = ctx.workspace
-        # Non-reentrant checkpoint hooks allow each saved tensor to be unpacked only once.
-        saved_tensors = ctx.saved_tensors
-        ctx.maybe_clear_saved_tensors()
-        saved, permutation_inputs = _saved_backward_state(saved_tensors)
-        del saved_tensors
-        dx, dw1, dw2, dp = _backward_with_state(ctx, grad_output, saved, permutation_inputs)
+        try:
+            # A matching route record identifies replay even without the first-forward pack hook.
+            borrow = ctx.replay_key is not None and _single_backward()
+            token = _UNPACKING_JOINT.set(ctx) if borrow else None
+            try:
+                # Unpacking may synchronously enter the matching non-reentrant replay.
+                saved_tensors = ctx.saved_tensors
+            finally:
+                if token is not None:
+                    _UNPACKING_JOINT.reset(token)
+            ctx.maybe_clear_saved_tensors()
+            saved, permutation_inputs = _saved_backward_state(saved_tensors)
+            del saved_tensors
+            dx, dw1, dw2, dp = _backward_with_state(ctx, grad_output, saved, permutation_inputs)
+        finally:
+            if ctx.borrowed_replay:
+                workspace.cancel_replay(ctx.replay_key)
+                ctx.borrowed_replay = False
         _release_completed_graph(ctx, workspace)
         if ctx.weight_binding is not None:
             ctx.weight_binding.release_graph(ctx)
-        gradients = (dx, dw1, dw2, None, None, None, None, dp, None, None, None)
+        gradients = (dx, dw1, dw2, None, None, None, None, dp, None, None, None, None)
         return gradients[:len(ctx.needs_input_grad)]
 
 
@@ -1065,7 +1103,10 @@ def _backward_with_state(ctx, grad_output, saved, permutation_inputs):
     frozen_weights = ()
     if getattr(ctx, "has_frozen_bank", False) is True:
         frozen_weights, permutation_inputs = permutation_inputs[-2:], permutation_inputs[:-2]
-    workspace.claim()
+    if getattr(ctx, "borrowed_replay", False) is True:
+        workspace.claim(replay_owner=ctx.replay_key)
+    else:
+        workspace.claim()
     binding = ctx.weight_binding
     owner_weights = saved.weight1, saved.weight2
     acquired = False
@@ -1149,6 +1190,8 @@ class _CheckpointedMegaMoeFunction(torch.autograd.Function):  # pylint: disable=
         ctx.has_permutation = ctx.has_unpermute = True
         ctx.topk_dtype = probs.dtype
         ctx.activation_reservation = reservation
+        ctx.replay_key = None
+        ctx.borrowed_replay = False
         ctx.weight_binding = weight_binding
         ctx.plan = plan
         ctx.workspace = workspace
@@ -1234,6 +1277,10 @@ def execute_mega_moe_with_permutation(
         Owned expert-major rows, or token-major rows when topk_weights is provided,
         differentiable with respect to input tokens, expert weights and Router probabilities.
     """
+    replay_key = None
+    if (frozen_weights and plan.spec.joint_replay_buffers and topk_weights is not None
+            and route.checkpoint_record is not None):
+        replay_key = route.checkpoint_record.replay_key
     return _MegaMoeFunction.apply(
         hidden_states,
         _native_weight_operand(weight1, plan),
@@ -1246,6 +1293,7 @@ def execute_mega_moe_with_permutation(
         workspace_claimed,
         weight_binding,
         frozen_weights,
+        replay_key,
     )
 
 
