@@ -55,6 +55,6 @@ def test_packet_words_preserve_all_bit_patterns():
         assert words.dtype == torch.bfloat16 and words.data_ptr() == packet.data_ptr()
         return words.flip(0), route_ids
 
-    with patch.object(mx_adapter.route, '_permute_topk_input', side_effect=permute):
+    with patch.object(mx_adapter, '_permute_topk_input', side_effect=permute):
         result, mapping = mx_adapter._permute_packet_words(packet, ids)
     assert mapping is ids and torch.equal(packet.flip(0), result)
