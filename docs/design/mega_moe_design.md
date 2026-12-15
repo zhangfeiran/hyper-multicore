@@ -169,7 +169,7 @@ Atlas A2/A3系列产品的 BF16 路径支持三项任务粒度优化，前两项
   但与 Compact 的 Vector 就绪扫描兼容。
 
 实现见[任务压缩与批处理](../../hyper_multicore/modules/mega_moe/schedule_policy.py)。
-副本 Pull 的实际行数处理与融合任务约束见 [HotReplica 设计](hot_replica_design.md#megamoe-执行适配)。
+副本仅使用 Push，权重与梯度协议见 [HotReplica 设计](hot_replica_design.md#megamoe-执行适配)。
 
 `NPU_ARCH=3510` 的 BF16 与 MXFP8 共用队列编排策略，各自生成数学任务。UDMA 传输为每个远端 peer 固定一个
 通信 worker，并按 FIFO 提交。MTE Pull 可以让多个 worker 并行读取同一远端的不同分片。
@@ -327,7 +327,7 @@ MegaMoE 接收专家放置策略给出的逻辑配额，校验逻辑专家身份
 执行器将原属及副本槽组织到同一执行计划，并管理投影权重就绪、梯度归并、通信完成和资源生命周期。
 普通路径与副本路径共用通信 workspace。
 
-放置策略、成本模型、回退条件、训练协议及重算见 [HotReplica 设计](hot_replica_design.md)。
+设备放置策略、容量修复、训练协议及重算见 [HotReplica 设计](hot_replica_design.md)。
 
 ### 自动回收与清理接入
 

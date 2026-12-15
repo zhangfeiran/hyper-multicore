@@ -91,11 +91,13 @@ output = experts(
 
 BF16 权重支持 EIO `([e,H,2I], [e,I,H])` 和 EOI `([e,2I,H], [e,H,I])`。
 布局在首次使用时确定，后续须一致。EOI 权重须连续。
+Ascend 950PR&950DT系列产品的 BF16 路径在使用 FP32 partial dW 时也接受两组 FP32 原属权重，
+在计算前转换为 BF16，并为 FP32 叶子参数返回 FP32 梯度。
 FSDP 等参数管理机制应在专家模块的 forward 中传入本次已 unshard 的权重。MXFP8 权重见[下节](#mxfp8-权重约定)。
 
 ### 自适应专家放置
 
-在支持专家放置的 BF16 和 MXFP8 路径上，可通过 `MegaMoeTuningOptions(expert_placement=planner)` 配置 HotReplica。
+在支持专家放置的 BF16 和 MXFP8 路径上，同时配置 `expert_placement` 和 `device_route_token_bound` 启用 HotReplica。
 普通调用默认 Pull。配置专家放置后默认 Push，显式 `dispatch_mode="pull"` 需要与支持副本 Pull 的制品配合。
 模型仍提供逻辑专家参数和原始路由，放置策略负责本轮的副本分配。见 [HotReplica 指南](hot_replica.md)。
 
@@ -136,7 +138,6 @@ experts = MegaMoeExperts(
         apply_probs_before_fc2=True, partial_weight_grad_dtype="float32"),
     tuning_options=MegaMoeTuningOptions(
         dispatch_mode="push",
-        route_mode="bounded_device",
         device_route_token_bound=4096,
         expert_placement=HotReplicaPlanner(receive_capacity_percent=200),
     ),
@@ -167,8 +168,7 @@ FP32 梯度归并到原属参数。模型继续传入原始专家参数和逻辑
 | SiTUGLU、SiLU 后裁剪 | 支持 | 支持 | 支持 | — |
 | FC2 前后加权、FP32 partial dW | 支持 | 支持 | 支持 | 支持 |
 | PyTorch FX 前反向，使用 FC2 前加权 | 支持 | 支持 | 支持 | — |
-| [有界设备路由](#设备路由) | Pull | Pull、HotReplica Push | Pull | Pull、MXFP8 索引 Push、HotReplica Push |
-| HotReplica 专家放置 | — | MTE，默认 Push，可选 Pull¹ | — | 有界 Push，FP32 partial dW |
+| [HotReplica 设备路由与规划](#设备路由) | — | Push，MTE | Push，FP32 partial dW | Push，FP32 partial dW |
 | [共享专家融合](#mxfp8-共享专家) | — | — | — | 支持 |
 | [选择性重算](#选择性重算) | — | — | — | 支持路由输入重放、路由激活重算和共享专家重算 |
 | [外部权重梯度缓冲](#训练框架回调) | — | — | — | 支持 |
@@ -180,19 +180,17 @@ FP32 梯度归并到原属参数。模型继续传入原始专家参数和逻辑
 | `task` / `task_unfenced` 采集 | 支持 | 支持 | 支持 | 支持 |
 | `wave` 采集 | — | — | — | 支持 Token Wave 调用 |
 
-¹ HotReplica Pull 需要支持按实际行数 GET 的构建产物，见 [HotReplica 指南](hot_replica.md)。
-
 ### Ascend 950PR&950DT系列产品的 MXFP8 分发路径
 
 | 路径 | 前向 / 反向 Dispatch 载荷 | 路由 | Token Wave |
 | --- | --- | --- | --- |
-| Pull | BF16 / BF16，或 MXFP8 / BF16、MXFP8 / MXFP8 | 精确或有界 | UDMA 下可开启 |
+| Pull | BF16 / BF16，或 MXFP8 / BF16、MXFP8 / MXFP8 | 精确 | UDMA 下可开启 |
 | 普通 Push | BF16 / BF16 | 精确 | — |
 | HotReplica Push | BF16 / BF16 | 有界 | — |
-| MXFP8 索引 Push | MXFP8 / BF16 或 MXFP8 / MXFP8 | 精确或有界 | UDMA 下可开启 |
+| MXFP8 索引 Push | MXFP8 / BF16 或 MXFP8 / MXFP8 | 精确 | UDMA 下可开启 |
 
 UDMA Pull 采用 FC2 前加权时可以自动使用索引 Dispatch，BF16 载荷也适用。前向 MXFP8 载荷要求
-UDMA、FC2 前加权和输入重放。设备路由的等长和容量约束见[设备路由](#设备路由)。
+UDMA、FC2 前加权和输入重放。设备路由的源上界和接收容量约束见[设备路由](#设备路由)。
 
 ### 精度支持
 
@@ -256,7 +254,7 @@ Token Wave 调用也可采 Wave 事件。采集范围和限制见[诊断指南](
 | `SiTUGLUParameters.beta` | 必填 | SiTUGLU 的 beta。beta 和倒数须是正的 FP32 正常数 |
 | `SiTUGLUParameters.linear_beta` | `0.0` | 正值开启 up 分支 tanh，须可表示为有限正 FP32 |
 | `MegaMoeNumericsOptions.apply_probs_before_fc2` | `False` | 默认对 FC2 输出加权。设为 `True` 时先按 FP32 概率加权 BF16 激活，再按目标精度执行 FC2 |
-| `MegaMoeNumericsOptions.partial_weight_grad_dtype` | `None` | `None` 和 `"native"` 使用原生 partial dW 精度，`"float32"` 使用 FP32 partial dW |
+| `MegaMoeNumericsOptions.partial_weight_grad_dtype` | `None` | `"native"` 选择原生精度，`"float32"` 选择 FP32。省略时使用原生精度，Ascend 950PR&950DT系列产品的 BF16 HotReplica 默认使用 FP32 |
 
 SiTUGLU 使用 BF16，且 I 须为 16 的倍数。
 
@@ -384,25 +382,18 @@ return self.experts.forward_fx(
 
 ### 设备路由
 
-默认的 `route_mode="exact"` 使用本轮精确接收量，支持各 EP 成员输入长度不同。
-普通精确 Pull 会在任一 EP 成员缺少索引所需的设备信息时使用常规重排与输出恢复。
-启用有界路由、低精度 Dispatch 或共享专家融合时，若有任一 EP 成员缺少所需设备信息，执行器会在初始化时报错。
-实验性 `route_mode="bounded_device"` 在设备上校验实际计数与容量，可省去稳态路由计数回读。
-同一 EP 组须使用相同的配置和上界。根据是否传入 `expert_placement`，可选以下路径。
-
-| 专家放置 | 适用路径 | 接收上限 |
+| 配置 | 计数与容量 | 调度 |
 | --- | --- | --- |
-| 关闭 | Pull，等长输入 | 本轮每卡输入 token 数 × Top-K，向上对齐到 128 行，最少 128 行 |
-| 关闭 | MXFP8 索引 Push | 等长时同 Pull。指定 `device_route_token_bound` 后允许不等长，改用该上界 × Top-K 对齐 |
-| 内置 `HotReplicaPlanner` | A3 BF16 Push、Ascend 950 MXFP8 Push | 按 `device_route_token_bound × top_k × 百分比` 向上取整预留。本轮按实际平均行数规划，必要时使用 K64 修复预算 |
+| 普通执行 | 在 Host 读取本次实际计数或容量摘要，按需扩容 | 默认 Pull，可选 Push |
+| HotReplica | 每卡给出源 token 上界，设备校验计数、分配副本和生成收发偏移 | 仅 Push，允许本轮零副本 |
 
-关闭 HotReplica 时，如需按本轮实际接收量管理空间，使用 `MegaMoeTuningOptions(dispatch_mode="push")`，
-同时移除设备路由模式和源 token 上界。无副本的有界路径要求调用方保证最忙目标卡的接收量也在上限内。
-MXFP8 索引 Push 要求
-`forward_dispatch_dtype="mxfp8"`、UDMA、FC2 前加权和 `MegaMoeRecomputeOptions(permute=True)`。
+两条路径都支持各 EP 成员输入长度不同。普通执行的索引传输仍按实际容量准备空间。
+普通精确 Pull 在任一 EP 成员缺少索引所需的设备信息时使用常规重排与输出恢复。
+启用 HotReplica、低精度 Dispatch 或共享专家融合时，缺少所需设备信息会报错。
 
-配置 HotReplica 时，A3 BF16 Push 可按[设备规划配置](hot_replica.md)启用上表第三行，也支持原有的精确路由和 Host 规划。Ascend 950 MXFP8 仅支持设备规划。
-配置和切换方法见[分段传输示例](#ascend950-mxfp8-分段传输示例)。
+HotReplica 的稳态路由不回读设备计数。初始化、拓扑探测、扩容和诊断可能同步。
+关闭时同时移除 `expert_placement` 和 `device_route_token_bound`。容量定义、失败条件与迁移见
+[HotReplica 指南](hot_replica.md)。
 
 ## 执行调优
 
@@ -417,8 +408,7 @@ MXFP8 索引 Push 要求
 | `initial_capacity_factor` | `None` | 初始容量倍数，Pull 源数据默认 1.0，Push 接收默认 1.25 |
 | `capacity_growth_factor` | `None` | 容量增长倍数，默认 1.25。两个倍数均支持有限且不小于 1 的数值 |
 | `dispatch_split`、`combine_split` | `4096` | 通信分片行数，须为 128 的正整数倍。Ascend 950PR&950DT系列产品上符合自动编排条件的 BF16 MTE Pull 会按容量调整值为 128 的分片设置 |
-| `route_mode` | `"exact"` | 路由计数策略。可选 `"bounded_device"`，适用范围见[设备路由](#设备路由) |
-| `device_route_token_bound` | `None` | 有界模式下每个源 rank 的 token 数上界，须为正整数。MXFP8 索引 Push 可选，设备 HotReplica 必填 |
+| `device_route_token_bound` | `None` | 每个源 rank 的本地 token 上界。HotReplica 必填正整数，普通执行必须省略 |
 | `expert_placement` | `None` | 传入 [HotReplica Planner](hot_replica.md) 启用自适应专家放置 |
 | `replica_bank` | `"shared"` | HotReplica 缓冲区共享策略，可选 `"dedicated"` |
 | `forward_dispatch_dtype` | `"bf16"` | 可选 `"mxfp8"`。要求 Ascend 950PR&950DT系列产品的 MXFP8 路径、UDMA、FC2 前加权和 `permute=True` |
