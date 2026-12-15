@@ -23,14 +23,12 @@ import torch
 import torch.distributed as dist
 from hyper_multicore import _collective, shmem
 from hyper_multicore._device import device_ub_bytes
-from hyper_multicore._native_manifest import A5_BF16_KERNEL_PIPELINE_VERSION
-from hyper_multicore._loader import load_torch_npu, query_npu_arch, validate_native_compatibility
+from hyper_multicore._loader import load_torch_npu, query_npu_arch
 from . import transport as moe_transport
 from .heap_manager import _get_heap_manager, _workspace_layout
 from .hot_replica.bf16.native import a5_mte_edges, load_replica_capabilities
 from .hot_replica.bf16.resources import PlacementResources
 from .hot_replica.mx_adapter import MXPlacementResources
-from .hot_replica.planner.receive import load_replica_planner
 from .spec import MegaMoeSpec, bind_mega_moe_spec
 from .workspace import MegaMoeWorkspace, _workspace_event_experts
 
@@ -53,24 +51,8 @@ def _require_a3(tensor, *, dispatch_mode: str = "push") -> bool:
     return bool(capabilities.get("bf16_replica_partials", False))
 
 
-def _require_a5_bf16(tensor):
-    """Validate the selected Ascend950 BF16 bank and its device pipeline."""
-    if tensor.device.type != "npu" or tensor.dtype != torch.bfloat16:
-        raise ValueError("BF16 HotReplica requires BF16 input on Ascend950")
-    selected = validate_native_compatibility()
-    artifacts = selected["variant"].get("hot_replica_bf16_arch35")
-    if not artifacts or artifacts.get("soc") != "ascend950":
-        raise RuntimeError("The selected Torch/PTA adapter has no Ascend950 BF16 HotReplica artifacts")
-    for key in ("bridge", "kernels"):
-        if not (selected["root"] / artifacts[key]).is_file():
-            raise RuntimeError(f"Selected Ascend950 BF16 HotReplica artifact is missing: {key}")
-    if "planner" in artifacts:
-        load_replica_planner(selected["root"] / artifacts["planner"])
-    return artifacts.get("kernel_pipeline") == A5_BF16_KERNEL_PIPELINE_VERSION
-
-
 def _require_mx(tensor, cube_cores):
-    """Validate aligned-planner artifacts and sparse weight transport before SHMEM."""
+    """Check the device and helper budget before SHMEM initialization."""
     if tensor.device.type != "npu" or tensor.dtype != torch.bfloat16:
         raise ValueError("MXFP8 HotReplica requires BF16 input on Ascend950")
     load_torch_npu()
@@ -83,18 +65,11 @@ def _require_mx(tensor, cube_cores):
 
     if cube_cores != MX_GRADIENT_CUBE_CORES:
         raise ValueError(f"MXFP8 HotReplica requires {MX_GRADIENT_CUBE_CORES} Cube cores, got {cube_cores}")
-    if os.environ.get("HCCL_OP_EXPANSION_MODE") != "AICPU_CacheDisable":
-        raise ValueError("MXFP8 HotReplica prefetch requires HCCL_OP_EXPANSION_MODE=AICPU_CacheDisable")
-    selected = validate_native_compatibility()
-    artifacts = selected["variant"].get("hot_replica_bf16_arch35", {})
-    if "planner" not in artifacts:
-        raise RuntimeError("The selected Torch/PTA adapter has no Ascend950 HotReplica planner")
-    load_replica_planner(selected["root"] / artifacts["planner"])
 
 
 def require_capability(
     tensor: torch.Tensor, group: torch.distributed.ProcessGroup, *,
-    dispatch_mode: str = "push", architecture: int = 2201, mx_cube_cores: int | None = None,
+    dispatch_mode: str = "push", mx_cube_cores: int | None = None,
 ) -> tuple[bool, tuple[int, ...]]:
     """Agree on the device artifacts and node labels before planning any route."""
     local_error = None
@@ -102,8 +77,6 @@ def require_capability(
     try:
         if mx_cube_cores is not None:
             _require_mx(tensor, mx_cube_cores)
-        elif architecture == 3510:
-            fused_support = _require_a5_bf16(tensor)
         else:
             fused_support = _require_a3(tensor, dispatch_mode=dispatch_mode)
     except Exception as error:  # pylint: disable=broad-exception-caught
@@ -162,7 +135,7 @@ class _MegaMoeExecutionResources:
         if placement:
             fused_support, rank_nodes = require_capability(
                 tensor, specification["ep_group"],
-                dispatch_mode=self.spec.dispatch_mode, architecture=self.spec.architecture,
+                dispatch_mode=self.spec.dispatch_mode,
                 mx_cube_cores=self.spec.num_cube_cores if mx_placement else None,
             )
             if self.spec.architecture == 2201 and self.spec.dispatch_mode == "pull":
@@ -210,8 +183,7 @@ class _MegaMoeExecutionResources:
                     edges_op = getattr(torch.ops.hyper_multicore, "mega_moe_mxfp8_device_edges", None)
                     if edges_op is None or not edges_op():
                         raise RuntimeError("The loaded A5 MXFP8 artifact lacks device replica edge support")
-                    if (specification.get("fixed_replica_experts") is None
-                            and not hasattr(torch.ops.hyper_multicore, "capacity_replica_route_k64")):
+                    if not hasattr(torch.ops.hyper_multicore, "capacity_replica_route_k64"):
                         raise RuntimeError("The loaded A5 MXFP8 artifact lacks K64 replica capacity repair")
                 self.plan = self._initial_plan(tensor)
                 self.workspace = MegaMoeWorkspace(
@@ -228,13 +200,6 @@ class _MegaMoeExecutionResources:
             )
             if device_replica_planner:
                 mte_edges = a5_mte_edges(tensor, self.heap_manager)
-                fixed = specification.get("fixed_replica_experts")
-                home = self.spec.local_experts
-                for guest, expert in enumerate(fixed or ()):
-                    owner = expert // home
-                    if expert >= 0 and (rank_nodes[owner] != rank_nodes[guest] or
-                                        (mte_edges and not mte_edges[owner][guest])):
-                        raise ValueError("Fixed device replica edges require bidirectional same-node MTE")
         except Exception:
             self.heap_manager.rollback_reservations(added_specifications, self.workspace)
             if attached and not self.heap_manager.workspaces:
@@ -247,17 +212,13 @@ class _MegaMoeExecutionResources:
             self.placement = MXPlacementResources(
                 self, replica_slots_per_rank=specification.get("replica_slots_per_rank"),
                 dedicated_bank=specification.get("replica_bank") == "dedicated",
-                cross_node_cost=specification.get("cross_node_cost"),
                 receive_capacity_percent=specification.get("receive_capacity_percent"), rank_nodes=rank_nodes,
-                fixed_replica_experts=specification.get("fixed_replica_experts"),
-                device_replica_planner=device_replica_planner,
                 mte_edges=mte_edges,
             )
         elif placement:
             self.placement = PlacementResources(
                 self, specification, shared, rank_nodes=rank_nodes,
-                bf16_partials=fused_support and self.spec.architecture == 2201,
-                a5_pipeline=fused_support and self.spec.architecture == 3510,
+                bf16_partials=fused_support,
             )
 
     def _route_spec(self, experts: int | None) -> MegaMoeSpec:
@@ -294,7 +255,7 @@ class _MegaMoeExecutionResources:
             self.spec.receive_capacity, self.spec.ep_size, self.spec.dispatch_mode,
             self.spec.expert_weight_layout, self.spec.apply_probs_before_fc2, self.spec.partial_weight_grad_dtype,
             self.spec.activation_parameters,
-            self.spec.max_receive_rows, self.spec.device_replica_planner, self.spec.prioritize_routed_backward,
+            self.spec.max_receive_rows, self.spec.device_replica_planner,
             self.spec.precision, self.spec.transport_engine, self.spec.ready_depth, self.spec.prioritize_routed,
             self.spec.udma_dual_qp, self.spec.pair_peer_puts,
             self.spec.schedule_policy, self.spec.lowering, self.spec.input_replay_quant,
@@ -369,7 +330,7 @@ class _MegaMoeExecutionResources:
                   "ready_depth", "prioritize_routed", "schedule_policy", "lowering", "compute_split",
                   "shared_compute_split", "input_replay_quant", "forward_schedule", "backward_schedule",
                   "batch_experts", "nominal_schedule",
-                  "max_receive_rows", "fixed_replica_experts", "device_replica_planner", "prioritize_routed_backward",
+                  "max_receive_rows", "device_replica_planner",
                   "hot_replica", "planner_key", "replica_bank", "recompute")
         # BF16 is the sole supported dtype; the literal tags also identify the protocol.
         manifest = ("dynamic_tokens_v4", "bfloat16", self.spec.expert_weight_layout, self.spec.architecture,

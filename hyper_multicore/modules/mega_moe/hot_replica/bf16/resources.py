@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
 from dataclasses import dataclass, replace
 from hashlib import sha256
 import weakref
@@ -36,14 +35,13 @@ from hyper_multicore.modules.mega_moe.spec import (
 )
 
 from ..checkpoint import is_checkpointing
-from ..mx_gradient import MXGradientPool
 from ..placement import _LoweredPlacement, remap_expert_ids, validate_lowered_ids, validate_quotas
 from ..planner.api import BasePlanner, PlacementRequest
 from ..planner.hot_replica import HotReplicaPlanner, replica_slot_budget
 from ..planner.plan import ExpertExecutionPlan, ExpertReplicaConfig
-from ..planner.receive import ReplicaCapacityError, ReplicaCost, receive_limit
+from ..planner.receive import ReplicaCost, receive_limit
+from ..mx_gradient import MXGradientPool
 from .bank import ExpertWeightBinding, ReplicaExecutionMode, SharedExpertPool
-from .native import a5_mte_edges, unreachable_replica_edge
 from .pipeline import ReplicaPipeline, fused_replica_slots, supports_bounded_placement, supports_pipeline
 
 if TYPE_CHECKING:
@@ -108,7 +106,7 @@ def render_geometry(
 
 
 class BoundedPlacement:
-    """Cache immutable geometries for the last source counts on one stream."""
+    """Cache the last immutable geometry for one execution resource."""
 
     def __init__(self, spec: MegaMoeSpec, *, replica_slots_per_rank: int | None = None,
                  nodes: tuple[int, ...] = ()) -> None:
@@ -117,28 +115,16 @@ class BoundedPlacement:
         slots = replica_slot_budget(spec.local_experts, replica_slots_per_rank)
         self.config = ExpertReplicaConfig(spec.num_experts, spec.ep_size, slots)
         self.nodes = nodes
-        self.snapshot = self.context = None
-        self._geometries: OrderedDict[tuple[ReplicaCost, int | None], _Geometry | None] = OrderedDict()
-        # A5 can use different prices in the first forward and in checkpoint recompute.
-        self._cache_entries = 2 if spec.architecture == 3510 else 1
-
-    @property
-    def geometry(self) -> _Geometry | None:
-        """Return the most recently selected geometry, if it has guests."""
-        if self._geometries:
-            return self._geometries[next(reversed(self._geometries))]
-        return None
+        self.snapshot = self.key = self.geometry = None
 
     def clear(self) -> None:
-        """Release cached route tensors and their source counts."""
-        self.snapshot = self.context = None
-        self._geometries.clear()
+        """Release cached device tensors owned by the last rendered geometry."""
+        self.key = self.snapshot = self.geometry = None
 
     def select(
         self, hidden: torch.Tensor, ids: torch.Tensor, counts: torch.Tensor, source_rows: list[int],
         inverse: torch.Tensor | None, prices: ReplicaCost, snapshot: PlacementWire | None = None,
         *, planner: HotReplicaPlanner, host_rows: list[list[int]] | None = None, limit: int | None = None,
-        peer_edges: tuple = (),
     ) -> _LoweredPlacement | None:
         """Choose and materialize one plan for the agreed counts and receive budget."""
         spec = self.spec
@@ -149,34 +135,21 @@ class BoundedPlacement:
         else:
             wire = counts.cpu().numpy()
         stream = torch.npu.current_stream(hidden.device) if hidden.device.type == "npu" else None
-        context = (hidden.device, stream, torch.is_inference_mode_enabled(), peer_edges)
-        if self.context != context or not np.array_equal(self.snapshot, wire):
-            self._geometries.clear()
-            self.context, self.snapshot = context, wire.copy()
-        key = (prices, limit)
-        if key not in self._geometries:
-            plan = planner._search(  # pylint: disable=protected-access
-                wire, self.config, self.nodes, prices, limit, peer_edges=peer_edges,
-            )
+        key = (prices, hidden.device, stream, torch.is_inference_mode_enabled(), limit)
+        if self.key != key or not np.array_equal(self.snapshot, wire):
+            plan = planner._search(wire, self.config, self.nodes, prices, limit)  # pylint: disable=protected-access
             geometry = None if plan is None else render_geometry(
                 plan, spec, hidden.device, max(source_rows) // spec.top_k, prepare_metadata=not spec.batch_experts,
             )
-            if len(self._geometries) == self._cache_entries:
-                self._geometries.popitem(last=False)
-            self._geometries[key] = geometry
-        else:
-            self._geometries.move_to_end(key)
-        geometry = self._geometries[key]
-        return None if geometry is None else geometry.lower(hidden, ids, inverse)
+            self.key, self.snapshot, self.geometry = key, wire.copy(), geometry
+        return None if self.geometry is None else self.geometry.lower(hidden, ids, inverse)
 
 
 _SHARED_BANKS = weakref.WeakKeyDictionary()
 
 
-def _get_mega_bank(
-    hidden, owner, *, tokens, received, preferred_receive=None, pipeline=False, mx_guest_slots=None,
-    mx_device_edges=False,
-):
+def _get_mega_bank(hidden, owner, *, tokens, received, preferred_receive=None, pipeline=False,
+                   mx_guest_slots=None):
     """Register a HotReplica allocation in the existing MegaMoE heap transaction."""
     parent = owner.parent
     spec = parent.spec
@@ -185,23 +158,22 @@ def _get_mega_bank(
     owner_id = id(owner) if dedicated else None
     extent = owner.bank_extent if pipeline else None
     cube_cores = spec.num_cube_cores
-    device_prefetch = pipeline and spec.architecture == 3510
     key = (spec.local_experts, spec.hidden_size, spec.intermediate_size, hidden.dtype, owner_id, extent,
            cube_cores)
     if mx_guest_slots is not None:
-        key += (spec.ep_group, spec.expert_weight_layout, spec.transport_engine, mx_guest_slots, mx_device_edges)
+        key += (spec.ep_group, spec.expert_weight_layout, spec.transport_engine, mx_guest_slots)
     with manager.access():
         banks = _SHARED_BANKS.setdefault(manager, weakref.WeakValueDictionary())
         pool = banks.get(key)
         if pool is None or pool.closed:
             pool_type = SharedExpertPool if mx_guest_slots is None else MXGradientPool
-            pool_options = ({} if mx_guest_slots is None else
-                            {"guest_slots": mx_guest_slots, "device_edges": mx_device_edges})
+            options = ({"pipeline": pipeline and dedicated} if mx_guest_slots is None else
+                       {"guest_slots": mx_guest_slots})
             pool = pool_type(
                 hidden, spec.ep_group, spec.local_experts, spec.intermediate_size,
-                spec.num_cube_cores, spec.expert_weight_layout, root=manager, access=manager.access, **pool_options,
+                spec.num_cube_cores, spec.expert_weight_layout, root=manager, access=manager.access,
+                **options,
             )
-            pool.requires_mte_edges = spec.architecture == 3510 and mx_guest_slots is None
             reservation = {
                 "kind": pool.pool_kind, "layout": spec.expert_weight_layout, "local_experts": spec.local_experts,
             }
@@ -210,12 +182,11 @@ def _get_mega_bank(
                 str(hidden.dtype), spec.expert_weight_layout, cube_cores,
             )
             if pipeline:
-                pool.pipeline = ReplicaPipeline(pool, shared_layouts=not dedicated, device_prefetch=device_prefetch)
+                if not dedicated:
+                    pool.pipeline = ReplicaPipeline(pool, shared_layouts=True)
                 pool.bank_experts = extent
                 signature += (pool.bank_experts,)
             if mx_guest_slots is not None:
-                if mx_device_edges:
-                    signature += ("device_edges",)
                 signature += (mx_guest_slots,)
             layout = _WorkspaceLayout(pool.allocation_bytes, signature, spec.local_experts)
             added = manager.reserve(
@@ -255,7 +226,7 @@ class PlacementResources:
     """Select BF16 routes and own their lazy expert bank."""
 
     def __init__(self, parent: Any, specification: dict[str, Any], shared: bool, *,
-                 bf16_partials: bool = False, a5_pipeline: bool = False, rank_nodes: tuple[int, ...] = ()) -> None:
+                 bf16_partials: bool = False, rank_nodes: tuple[int, ...] = ()) -> None:
         """Attach lazy placement resources to one existing BF16 owner."""
         self.parent = parent
         self.shared = shared
@@ -269,13 +240,13 @@ class PlacementResources:
         spec = parent.spec
         can_split_weights = supports_bounded_placement(spec)
         self.requires_fused_return = can_split_weights and spec.expert_weight_layout == "EIO"
-        supported = built_in and (can_split_weights or spec.architecture == 3510)
+        supported = built_in and can_split_weights
         self.bounded = (BoundedPlacement(spec, replica_slots_per_rank=self.replica_slots_per_rank,
                                         nodes=rank_nodes)
                         if supported else None)
         self.wire_cache = PlacementWireCache.for_spec(spec) if supported else None
         self.dedicated_bank = specification.get("replica_bank") == "dedicated"
-        self.pipeline_enabled = a5_pipeline and supports_pipeline(spec, 1, bank_experts=self.bank_extent)
+        self.pipeline_enabled = False
         if can_split_weights:
             fp32_partials = self._uses_fp32_partials()
             self.pipeline_enabled = (fp32_partials or bf16_partials) and supports_pipeline(
@@ -308,7 +279,6 @@ class PlacementResources:
         training = checkpointing or (bool(autograd_mask & 1) and bool(autograd_mask & 0b11110))
         if self.bounded is None:
             limit = receive_limit(self.receive_capacity_percent, total, spec.ep_size)
-            peer_edges = self._peer_edges(hidden)
             request = self.request(hidden, gathered, summary, total, training, checkpointing, host_rows)
             placement = self._select_custom(planner, request, hidden, ids, inverse, limit,
                                             mandatory=limit is not None and summary.maximum > limit)
@@ -316,37 +286,16 @@ class PlacementResources:
             prices, limit, keep_home = planner._policy(  # pylint: disable=protected-access
                 spec.hidden_size, spec.intermediate_size, spec.num_cube_cores, training,
                 spec.transport_engine, summary.maximum, total, spec.ep_size,
-                architecture=spec.architecture, rank_nodes=self.rank_nodes, dispatch_mode=spec.dispatch_mode,
             )
             if keep_home:
                 return None
-            peer_edges = self._peer_edges(hidden)
-            try:
-                placement = self.bounded.select(
-                    hidden, ids, gathered[:, 3:], source_rows, inverse, prices, snapshot,
-                    planner=planner, host_rows=host_rows, limit=limit, peer_edges=peer_edges,
-                )
-            except ReplicaCapacityError as error:
-                if not peer_edges:
-                    raise
-                raise ReplicaCapacityError(
-                    f"{error} Permitted A5 BF16 replica edges require bidirectional MTE."
-                ) from error
+            placement = self.bounded.select(
+                hidden, ids, gathered[:, 3:], source_rows, inverse, prices, snapshot,
+                planner=planner, host_rows=host_rows, limit=limit,
+            )
         mandatory = limit is not None and summary.maximum > limit
-        if placement is not None:
-            edge = unreachable_replica_edge(placement, spec.local_experts, peer_edges)
-            if edge is not None:
-                if mandatory:
-                    raise ReplicaCapacityError(f"A5 BF16 replica edge {edge} lacks bidirectional MTE")
-                self.statistics["protocol_rejections"] = self.statistics.get("protocol_rejections", 0) + 1
-                return None
         return self.bind(hidden, placement, tokens=summary.plan_tokens,
                          mandatory=mandatory, training=training)
-
-    def _peer_edges(self, hidden):
-        if self.parent.spec.architecture == 3510:
-            return a5_mte_edges(hidden, self.parent.heap_manager)
-        return ()
 
     def _select_custom(self, planner, request, hidden, ids, inverse, limit, *, mandatory):
         """Converge bad quotas and verify that every EP rank will execute the same dispatch."""
@@ -399,7 +348,6 @@ class PlacementResources:
             apply_probs_before_fc2=spec.apply_probs_before_fc2,
             ordinary_receive_capacity=(workspace.capacity_floor or None) if workspace is not None else None,
             rank_nodes=self.rank_nodes, dispatch_mode=spec.dispatch_mode, transport_engine=spec.transport_engine,
-            architecture=spec.architecture,
         )
 
     def _ensure_bank(self, hidden: torch.Tensor, placement: _LoweredPlacement, tokens: int, mandatory: bool) -> bool:
@@ -478,7 +426,7 @@ class PlacementResources:
     def _uses_fp32_partials(self):
         """Use the same partial-gradient dtype as the ordinary placed launch."""
         spec = self.parent.spec
-        return spec.architecture == 3510 or spec.partial_weight_grad_dtype == "float32"
+        return spec.partial_weight_grad_dtype == "float32"
 
     @property
     def bank_extent(self) -> int:

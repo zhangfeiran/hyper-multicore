@@ -1,13 +1,18 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
 """MX gradient reader modes use identical source lifetimes and FP32 completion records."""
+from contextlib import nullcontext
+from unittest.mock import Mock, patch
 import struct
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from hyper_multicore.modules.mega_moe.hot_replica.bf16 import native
+from hyper_multicore.modules.mega_moe.hot_replica.bf16.resources import _get_mega_bank, _release_mega_bank
+from hyper_multicore.modules.mega_moe.hot_replica.mx_prefetch import _device_weight_descriptor
 from hyper_multicore.modules.mega_moe.hot_replica.mx_gradient import (
-    MXGradientStorage, pack_mx_backward_returns, pack_mx_gradient_return,
+    GRADIENT_HELPERS, MXGradientPool, MXGradientStorage, pack_mx_backward_returns, pack_mx_gradient_return,
 )
 
 
@@ -19,77 +24,93 @@ def _inputs():
 
 def test_minimum_qp_set_keeps_token_and_helper_queues_disjoint():
     args = _inputs()
-    v = pack_mx_gradient_return(*args[:-1], 5, device_edges=True)
-    assert v == pack_mx_gradient_return(*args, device_edges=True)
+    v = pack_mx_gradient_return(*args[:-1], 5)
+    assert v == pack_mx_gradient_return(*args)
     assert struct.unpack_from("<32Q", v, 23 * 8) == (1, 2, 3, 4) * 8
     with pytest.raises(ValueError, match="four unowned"):
-        pack_mx_gradient_return(*args[:-1], 4, device_edges=True)
+        pack_mx_gradient_return(*args[:-1], 4)
+    fields = struct.unpack("<55Q", v)
+    assert fields[:4] == (17, 2, 1, 21)
+    assert fields[10:12] == (args[0].copies.data_ptr(), 4)
+    assert fields[16:23] == args[3]
+    assert struct.unpack_from("<3Q", pack_mx_backward_returns(v, v)) == (3, 3, 58)
 
 
-@pytest.mark.parametrize("mode,version", [("auto", 10), ("pipeline", 11), ("mapped", 12)])
-def test_device_record_modes_keep_addresses_epoch_events_and_qps(mode, version):
-    """Switch the reader only and retain the W13 release of both projections."""
-    args = _inputs()
-    base = pack_mx_gradient_return(*args, device_edges=True)
-    new = pack_mx_gradient_return(*args, device_edges=True, read_mode=mode)
-    assert struct.unpack_from("<Q", new)[0] == version
-    assert base[8:] == new[8:]
-    assert struct.unpack_from("<7Q", new, 16 * 8) == args[3]
-    assert struct.unpack_from("<32Q", new, 23 * 8) == (1, 2, 3, 4) * 8
-    header = struct.pack("<3Q", 3, 3, 3 + len(base) // 8)
-    assert pack_mx_backward_returns(base, new) == header + base + new
+@pytest.mark.parametrize("backward", [False, True])
+def test_batched_weight_descriptors(backward):
+    packet = _device_weight_descriptor(1, 64, 512, 8, 2, 4096, backward=backward)
+    assert struct.unpack("<8Q", packet) == (1, 64, 576, 8, 2, 4096, 1088, 3 if backward else 2)
 
 
-@pytest.mark.parametrize("mode,device", [("other", True), ("mapped", False), ("pipeline", False)])
-def test_read_mode_rejection(mode, device):
-    """A host edge cannot silently switch protocols."""
-    with pytest.raises(ValueError, match="read mode"):
-        pack_mx_gradient_return(*_inputs(), device_edges=device, read_mode=mode)
+@pytest.mark.parametrize("guest_slots", [2, 6])
+def test_mx_gradient_bank_registers_with_workspace_growth(guest_slots):
+    """Reserve the FP32 guest inbox and both projections in the route transaction."""
+    hidden = torch.empty((0, 128), dtype=torch.bfloat16)
+    spec = SimpleNamespace(local_experts=6, hidden_size=128, intermediate_size=64, num_cube_cores=24,
+                           ep_group=object(), expert_weight_layout="EIO", architecture=3510, transport_engine="udma")
+    manager = Mock()
+    manager.access.side_effect = nullcontext
+    workspace = object()
+    parent = SimpleNamespace(spec=spec, heap_manager=manager, workspace=workspace)
+    owner = Mock(bounded=None, dedicated_bank=False)
+    owner.parent = parent
+    with (patch("torch.distributed.get_rank", return_value=0),
+          patch("torch.distributed.get_world_size", return_value=16),
+          patch.object(MXGradientPool, "allocate") as allocate):
+        pool = _get_mega_bank(hidden, owner, mx_guest_slots=guest_slots, tokens=4096, received=32768)
+    assert manager.reserve.call_args.kwargs['workspace_growth'] == (workspace, 4096, 32768)
+    ((key, layout),), = manager.reserve.call_args.args
+    assert key["kind"] == "hot_replica_mx_gradients"
+    assert pool.guest_slots == guest_slots
+    assert layout.collective_signature[-1] == guest_slots
+    fp32_guests = guest_slots * 3 * spec.hidden_size * spec.intermediate_size * 4
+    flags = (3 * pool.flag_words + GRADIENT_HELPERS * 4 * 16) * 4
+    scratch = GRADIENT_HELPERS * 2 * pool.chunk_elements * 4
+    weights = (2 * GRADIENT_HELPERS + 16) * guest_slots * 64 + 3 * 128 * 66 * guest_slots
+    assert layout.required_bytes == fp32_guests + flags + scratch + weights + 1024
+    assert owner in pool.owners and pool.pipeline is None
+    manager.bind.assert_called_once_with(pool, spec, key)
+    allocate.assert_called_once_with()
 
 
-@pytest.mark.parametrize("mode", ["auto", "pipeline", "mapped"])
-def test_skip_empty_preserves_dependencies(mode):
-    """The owner may skip its own empty task only. Guest TN events stay in the record."""
-    args = _inputs()
-    base = pack_mx_gradient_return(*args, device_edges=True, read_mode=mode)
-    skip = pack_mx_gradient_return(*args, device_edges=True, read_mode=mode, skip_empty=True)
-    assert skip == base[:88] + struct.pack("<Q", 1) + base[96:]
+def test_mx_bank_shares_compatible_owners_and_closes_only_after_last_owner():
+    hidden = torch.empty((0, 128), dtype=torch.bfloat16)
+    spec = SimpleNamespace(local_experts=6, hidden_size=128, intermediate_size=64, num_cube_cores=32,
+                           ep_group=object(), expert_weight_layout="EIO", architecture=3510, transport_engine="udma")
+    manager = Mock()
+    manager.access.side_effect = nullcontext
+    parent = SimpleNamespace(spec=spec, heap_manager=manager, workspace=object())
+    owners = [Mock(dedicated_bank=dedicated, pool=None) for dedicated in (False, False, False, True)]
+    for owner in owners:
+        owner.parent = parent
+    with (patch("torch.distributed.get_rank", return_value=0),
+          patch("torch.distributed.get_world_size", return_value=2),
+          patch.object(MXGradientPool, "allocate") as allocate):
+        for owner, slots in zip(owners, (2, 2, 1, 2)):
+            owner.pool = _get_mega_bank(hidden, owner, tokens=1024, received=2048, mx_guest_slots=slots)
+    pool = owners[0].pool
+    assert owners[1].pool is pool
+    assert len({pool, owners[2].pool, owners[3].pool}) == allocate.call_count == 3
+    _release_mega_bank(owners[0])
+    manager.close_workspace.assert_not_called()
+    _release_mega_bank(owners[1])
+    manager.close_workspace.assert_called_once_with(pool)
 
 
-def test_skip_empty_rejects_host_routes():
-    """Host-planned edges do not guarantee prezeroed TN output."""
-    with pytest.raises(ValueError, match="prezeroed device"):
-        pack_mx_gradient_return(*_inputs(), device_edges=False, skip_empty=True)
-
-
-def test_multi_slot_return_preserves_each_guest_event_and_peer_qps():
-    """Keep the event table per slot and the QP table per peer."""
-    placement, rank, home, events, *rest = _inputs()
-    placement.borrowed_capacity = 2
-    placement.copies = torch.full((8, 2), -1, dtype=torch.int32)
-    placement.copies[0] = torch.tensor([12, 13])
-    raw = pack_mx_gradient_return(placement, rank, home, events + (67,), *rest,
-                                  device_edges=True, read_mode="grouped", skip_empty=True)
-    words = struct.unpack(f"<{len(raw) // 8}Q", raw)
-    assert words[2] == 2 and words[10] == placement.copies.data_ptr()
-    assert words[15] == 24 and words[16:24] == tuple(range(60, 68))
-    assert words[24:] == (1, 2, 3, 4) * 8
-
-
-@pytest.mark.parametrize("mode,teams,version", [
-    ("pair", 2, 13), ("parallel", 4, 13), ("adaptive", 4, 14),
-    ("grouped", 4, 17), ("twin_up", 4, 18), ("twin_both", 4, 19),
-])
-def test_parallel_return_is_bounded_and_keeps_full_tn_fences_and_peer_qps(mode, teams, version):
-    """Team partitioning changes neither producer fences nor the QP0 owner."""
-    args = _inputs()
-    ref = pack_mx_gradient_return(*args, device_edges=True)
-    raw = pack_mx_gradient_return(*args, device_edges=True, read_mode=mode, skip_empty=True)
-    assert raw == struct.pack("<Q", version) + ref[8:88] + struct.pack("<Q", teams) + ref[96:]
-    with pytest.raises(ValueError, match="bounded"):
-        pack_mx_gradient_return(*args, device_edges=True, read_mode=mode)
-    with pytest.raises(ValueError, match="read mode"):
-        pack_mx_gradient_return(*args, read_mode=mode, skip_empty=True)
-    storage = MXGradientStorage(256, 512, 768, 1024, 1280, 1536, 24)
-    with pytest.raises(ValueError, match="aligned team banks"):
-        pack_mx_gradient_return(*args[:5], storage, *args[6:], device_edges=True, read_mode=mode, skip_empty=True)
+def test_a5_mte_peers_require_both_directions_and_refresh_after_restart():
+    """A half-reachable peer cannot enter either replica protocol."""
+    manager = Mock(root_group=object(), members=(4, 9, 12), epoch=0)
+    rows = ((True, True, True), (True, True, True), (False, True, True))
+    with (
+        patch.object(torch.distributed, "get_rank", return_value=0),
+        patch.object(native, "_local_mte_peers", return_value=rows[0]) as probe,
+        patch.object(native._collective, "exchange", return_value=[(row, None) for row in rows]) as agree,
+    ):
+        edges = native.a5_mte_edges(None, manager)
+        assert edges == ((True, True, False), (True, True, True), (False, True, True))
+        assert native.a5_mte_edges(None, manager) is edges
+        probe.assert_called_once_with(None, 0, 3)
+        manager.epoch += 1
+        agree.return_value = [((True, True, True), None)] * 3
+        assert native.a5_mte_edges(None, manager) == ()
+        assert probe.call_count == 2

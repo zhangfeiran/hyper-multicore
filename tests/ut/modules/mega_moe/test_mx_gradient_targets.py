@@ -28,26 +28,14 @@ void check(const unsigned *experts, unsigned length, unsigned workers) {
   for (auto &t : teams) {
     assert(t.count == expected);
     if (t.id >= t.count) continue;
-    MxGradientPair pair;
     for (unsigned i = 0; i < length; ++i) {
       const auto expert = experts[i];
       if (!MxGradientAssigned(t, expert, i)) continue;
       assert(owners[expert] == 0 || owners[expert] == t.id + 1);
       owners[expert] = t.id + 1;
-      pair.Add(i);
       ++hits[t.id];
     }
     if (length) assert(hits[t.id]);
-    assert(pair.count == hits[t.id]);
-    if (pair.count == 2) {
-      assert(pair.first < pair.second && pair.second < length);
-      assert(owners[experts[pair.first]] == t.id + 1 && owners[experts[pair.second]] == t.id + 1);
-    }
-    assert(!MxGradientPair::Enabled(17, t.count, true));
-    assert(!MxGradientPair::Enabled(18, t.count, false));
-    assert(MxGradientPair::Enabled(18, t.count, true) == (expected == 4));
-    assert(MxGradientPair::Enabled(19, t.count, false) == (expected == 4));
-    assert(MxGradientPair::Enabled(19, t.count, true) == (expected == 4));
   }
   assert(hits[0] + hits[1] + hits[2] + hits[3] == length);
   for (unsigned i = 0; i < length; ++i) assert(owners[experts[i]]);

@@ -58,7 +58,6 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
   m.def("mega_moe_mxfp8_source_packet() -> bool", []() { return true; });
   m.def("mega_moe_mxfp8_packet_row_offsets() -> bool", []() { return true; });
   m.def("mega_moe_mxfp8_packet_empty_credits() -> bool", []() { return true; });
-  m.def("mega_moe_mxfp8_local_empty_dispatch() -> bool", []() { return true; });
   m.def("mega_moe_mxfp8_before_fc2() -> bool", []() { return true; });
   m.def("mega_moe_mxfp8_abi_version() -> int", []() -> int64_t { return 26; });
 }

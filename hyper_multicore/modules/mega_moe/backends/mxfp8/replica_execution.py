@@ -1,9 +1,8 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
 """Orchestrate native MX expert graphs without retaining gathered weight views."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import partial
-import os
 from typing import Any
 
 import torch
@@ -17,22 +16,18 @@ from .launch import launch_mxfp8_experts
 from .replica_launch import (prepare_mxfp8_launch, require_mxfp8_packet_empty_credits,
                      require_mxfp8_packet_row_offsets, require_mxfp8_row_quant_input)
 from .weights import MXFP8PhysicalWeight
-from ...probability_abi import ProbabilityPlane
 from ...route import PreparedTopKRoute
 
 
 def _top8_mode(spec, rows: torch.Tensor, mapping: torch.Tensor) -> str:
     """Select using invocation metadata alone, without inspecting a device value."""
-    mode = os.getenv('HYPER_MULTICORE_A5_MX_TOKEN_IO', 'off')
-    if mode not in ('off', 'reduce', 'expand', 'both'):
-        raise ValueError('HYPER_MULTICORE_A5_MX_TOKEN_IO must be off, reduce, expand or both')
-    if (mode == 'off' or spec.architecture != 3510 or spec.top_k != 8
+    if (spec.architecture != 3510 or spec.top_k != 8
             or not 0 < spec.hidden_size <= 5120 or spec.hidden_size % 64
             or rows.dtype != torch.bfloat16 or not rows.is_contiguous()
             or mapping.dtype != torch.int32 or mapping.ndim != 1 or not mapping.is_contiguous()
             or mapping.numel() * spec.hidden_size >= 1 << 32):
         return 'off'
-    return mode
+    return 'both'
 
 
 def _reduce_topk(spec, rows: torch.Tensor, mapping: torch.Tensor) -> torch.Tensor:
@@ -100,87 +95,37 @@ class MXFP8Execution:
         resources, workspace = self.resources, self.resources.workspace
         device = hidden.device
         metadata = route.metadata
-        pull = resources.spec.dispatch_mode == "pull"
-        # Symmetric transport keeps its reservation. Rank-local activations
-        # and their retained backward storage only need this route's live rows.
         capacity = metadata.expert_capacity
-        plan_capacity = capacity if pull else workspace.expert_capacity
-        route_experts = None if self.placement is None else self.placement.counts_by_source.shape[1]
-        replay = route.checkpoint_record if self.placement is not None else None
-        save_state = retain_backward or (replay is not None and replay.keep_state)
         packed_input = route.routed_tokens.dtype == torch.int8
-        if packed_input and (save_state or pull):
+        if packed_input and retain_backward:
             raise RuntimeError("Packed MXFP8 input requires an unsaved Push forward")
-        row_only_input = not save_state and os.environ.get("HYPER_MULTICORE_A5_MX_FORWARD_ROW_QUANT_X") == "1"
-        if row_only_input or packed_input:
+        if not retain_backward:
             require_mxfp8_row_quant_input()
-        packet_row_offsets = (
-            packed_input and os.environ.get("HYPER_MULTICORE_A5_MX_PACKET_ROW_OFFSETS") == "1"
-        )
-        if packet_row_offsets:
+        if packed_input:
             require_mxfp8_packet_row_offsets()
-        packet_fold_empty = (
-            packed_input and os.environ.get("HYPER_MULTICORE_A5_MX_PACKET_FOLD_EMPTY") == "1"
-        )
-        if packet_fold_empty:
             require_mxfp8_packet_empty_credits()
-        binding = route.weight_binding
-        plan = resources.plan_for_capacity(plan_capacity, device, tokens=metadata.plan_tokens,
-                                           route_experts=route_experts, row_only_input=row_only_input or packed_input,
-                                           packed_input=packed_input, packet_row_offsets=packet_row_offsets,
-                                           packet_fold_empty=packet_fold_empty,
-                                           local_empty=bool(binding and binding.local_empty_dispatch),
-                                           guest_bands=bool(binding and binding.banded),
-                                           home_prefix=metadata._dispatch_wire is not None)
+        plan = resources.plan_for_capacity(
+            workspace.expert_capacity, device, tokens=metadata.plan_tokens,
+            route_experts=self.placement.counts_by_source.shape[1], row_only_input=not retain_backward,
+            packed_input=packed_input, guest_bands=route.weight_binding.banded,
+        )
         spec = plan.spec
         transport = metadata.for_kernel(spec.hidden_size)
-        dispatch = transport
-        if packed_input:
-            packet_width = route.routed_tokens.shape[1]
-            dispatch = metadata if packet_row_offsets else metadata.for_kernel(packet_width)
-        if pull:
-            dispatch_buffer = torch.empty((capacity, spec.hidden_size), dtype=torch.bfloat16, device=device)
-            source_buffer = workspace.source_buffer
-        else:
-            source_buffer = route.routed_tokens
+        dispatch = metadata if packed_input else transport
+        source_buffer = route.routed_tokens
         forward = plan.forward
-        weight_placement = self.placement
-        up = None
-        if replay is not None and replay.agreed is not None and replay.record is not None:
-            if not retain_backward or packed_input or pull or not spec.apply_probs_before_fc2:
-                raise RuntimeError('MX checkpoint output must restore a training Push forward')
-            # A miss on any source keeps every Down and Combine, including its credits.
-            if replay.keep_up:
-                up, weight_placement = replay.projection(self.placement)
-            if replay.rebuild_activation:
-                prefix = forward.checkpoint_input
-            elif replay.keep_state:
-                prefix = forward.checkpoint_state
-            else:
-                prefix = forward.checkpoint_activation if replay.keep_up else forward.checkpoint_prefix
-            chosen = torch.where(replay.agreed, prefix, forward.runtime)
-            forward = replace(forward, runtime=chosen)
-        columns = replay.take_columns() if replay is not None else None
-        full_state = columns is not None and not replay.rebuild_activation
         x_row, x_scale, x_col, x_col_scale = _quantized_buffers(
             capacity, spec.hidden_size, spec.local_experts, device,
-            row_only=row_only_input or packed_input or columns is not None)
+            row_only=not retain_backward)
         a_row, a_scale, a_col, a_col_scale = _quantized_buffers(
-            capacity, spec.intermediate_size, spec.local_experts, device, row_only=full_state)
-        if columns is not None:
-            x_col, x_col_scale = columns[:2]
-        if full_state:
-            a_col, a_col_scale, origin = columns[2:]
-        if up is None:
-            up = torch.empty((capacity, 2 * spec.intermediate_size), dtype=torch.bfloat16, device=device)
+            capacity, spec.intermediate_size, spec.local_experts, device)
+        up = torch.empty((capacity, 2 * spec.intermediate_size), dtype=torch.bfloat16, device=device)
         down = torch.empty((capacity, spec.hidden_size), dtype=torch.bfloat16, device=device)
-        if not pull:
-            workspace.claim()
+        workspace.claim()
         try:
-            if not pull:
-                dispatch_buffer = workspace.expert_buffer
-                if packed_input:
-                    dispatch_buffer = dispatch_buffer.view(torch.uint8).view(-1)[:capacity * packet_width]
+            dispatch_buffer = workspace.expert_buffer
+            if packed_input:
+                dispatch_buffer = dispatch_buffer.view(torch.uint8).view(-1)[:capacity * source_buffer.shape[1]]
             routed_buffer = workspace.routed_buffer
             buffers = [
                 dispatch_buffer, dispatch.dispatch_target_off, source_buffer,
@@ -199,35 +144,18 @@ class MXFP8Execution:
                     torch_npu.npu_scatter_nd_update_(
                         planes.slice(probabilities.numel()), route.unpermute_mapping.view(-1, 1),
                         probabilities.reshape(-1))
-                if replay is not None and replay.rebuild_activation:
-                    received = planes.planes[ProbabilityPlane.RECEIVED, :capacity]
-                    if columns is not None:
-                        # Done before the device-ready handshake. A remote veto
-                        # runs the original Dispatch and overwrites the live rows.
-                        received.copy_(columns[2])
-                if not full_state:
-                    origin = up.new_empty((capacity, spec.intermediate_size) if save_state else (0,))
+                origin = up.new_empty((capacity, spec.intermediate_size) if retain_backward else (0,))
                 auxiliary = (planes.raw, origin)
-                if columns is None and replay is not None and replay.keep_state and replay.agreed is not None:
-                    replay.restore_columns(x_col, x_col_scale, a_col, a_col_scale, origin)
             events = workspace.prepare_event_counters(forward=True, counter_bytes=forward.event_capacity * 4)
-            if self.placement is None:
-                self._launch([*buffers, *auxiliary] if auxiliary else buffers, forward, events, plan)
-            else:
-                with self.weight_prefetch.lease((weight1, weight2), weight_placement,
-                                                backward=False) as (guests, ready):
-                    self._launch([*buffers, *guests, ready, *auxiliary], forward, events, plan)
+            with self.weight_prefetch.lease((weight1, weight2), self.placement,
+                                            backward=False) as (guests, ready):
+                self._launch([*buffers, *guests, ready, *auxiliary], forward, events, plan)
             expert_output = routed_buffer[:route.routed_tokens.shape[0]]
             if spec.apply_probs_before_fc2:
                 output = _reduce_topk(spec, expert_output, route.unpermute_mapping)
-                if replay is not None:
-                    saved = (x_col, x_col_scale, a_col, a_col_scale, origin)
-                    if replay.rebuild_activation and replay.vote is None:
-                        saved = (x_col, x_col_scale, received.clone())
-                    output = replay.restore(output, up, saved)
                 probability_input = origin
             else:
-                if (retain_backward and not pull and source_buffer.numel()
+                if (retain_backward and source_buffer.numel()
                         and source_buffer.untyped_storage().data_ptr() != hidden.untyped_storage().data_ptr()):
                     # The private buffer keeps the dProbs input alive beyond the workspace lease.
                     expert_output = source_buffer.copy_(expert_output)
@@ -248,21 +176,7 @@ class MXFP8Execution:
                                    metadata.all_experts_active), workspace,
             )
         finally:
-            if not pull:
-                workspace.release()
-
-    def _allocate_weight_gradients(self, weights, dtype, device, all_experts_active):
-        """Initialize only outputs that the full-K TN producers can skip."""
-        if self.placement is None or self.placement.owner_rows is None:
-            allocate = torch.empty if all_experts_active else torch.zeros
-            return tuple(allocate(weight.logical_shape, dtype=dtype, device=device) for weight in weights)
-        owners = tuple(torch.empty(weight.logical_shape, dtype=dtype, device=device) for weight in weights)
-        counts = self.placement.owner_rows[:owners[0].shape[0]]
-        for slot, count in enumerate(counts):
-            if count == 0:
-                for weight in owners:
-                    weight[slot].zero_()
-        return owners
+            workspace.release()
 
     def backward(self, gradient: torch.Tensor, saved: tuple[torch.Tensor, ...], metadata: _ExecutionMetadata,
                  weight1: MXFP8PhysicalWeight, weight2: MXFP8PhysicalWeight) -> tuple[torch.Tensor, ...]:
@@ -276,26 +190,18 @@ class MXFP8Execution:
             capacity, spec.hidden_size, spec.local_experts, device)
         du_row, du_scale, du_col, du_col_scale = _quantized_buffers(
             capacity, 2 * spec.intermediate_size, spec.local_experts, device)
-        pull = spec.dispatch_mode == 'pull'
-        expand = (not pull and spec.apply_probs_before_fc2 and metadata.source_rows > 0
-                  and _top8_mode(spec, gradient, mapping) in ('expand', 'both'))
-        if pull:
-            source = workspace.source_buffer[:metadata.source_rows]
-        elif not expand:
+        expand = (spec.apply_probs_before_fc2 and metadata.source_rows > 0
+                  and _top8_mode(spec, gradient, mapping) == 'both')
+        if not expand:
             source = torch.empty((metadata.source_rows, spec.hidden_size), dtype=torch.bfloat16, device=device)
-        dispatch = torch.empty((capacity, spec.hidden_size), dtype=torch.bfloat16, device=device) if pull else None
         da = torch.empty((capacity, spec.intermediate_size), dtype=torch.bfloat16, device=device)
         dx = torch.empty((capacity, spec.hidden_size), dtype=torch.bfloat16, device=device)
-        partial_dtype = torch.float32 if spec.partial_weight_grad_dtype == "float32" else torch.bfloat16
-        bounded = spec.max_receive_rows is not None
-        dw1, dw2 = self._allocate_weight_gradients((weight1, weight2), partial_dtype, device,
-                                                   metadata.all_experts_active or bounded)
-        if bounded:
-            multicore_ops.zero_empty_expert_gradients(dw1, dw2, group_list[:dw1.shape[0]])
+        dw1, dw2 = (torch.empty(weight.logical_shape, dtype=torch.float32, device=device)
+                    for weight in (weight1, weight2))
+        multicore_ops.zero_empty_expert_gradients(dw1, dw2, group_list[:dw1.shape[0]])
         workspace.claim()
         try:
-            if not pull:
-                dispatch = workspace.expert_buffer
+            dispatch = workspace.expert_buffer
             routed_buffer = workspace.routed_buffer
             flat_gradient = gradient.reshape(-1, spec.hidden_size).contiguous()
             auxiliary = ()
@@ -315,7 +221,7 @@ class MXFP8Execution:
                     probability_input, flat_gradient, mapping, probs, source, grad_probs,
                 )
             buffers = [
-                dispatch, dispatch_target, workspace.source_buffer if pull else source,
+                dispatch, dispatch_target, source,
                 dispatch_source, dispatch_size,
                 a_col, dw2, weight2.row_data, da, up, du_row, weight1.row_data, dx,
                 routed_buffer, combine_target, combine_source,
@@ -324,19 +230,15 @@ class MXFP8Execution:
                 plan.backward.gmm, plan.backward.quant,
             ]
             events = workspace.prepare_event_counters(forward=False, counter_bytes=plan.backward.event_capacity * 4)
-            if self.placement is None:
-                self._launch([*buffers, *auxiliary] if auxiliary else buffers,
+            with self.weight_prefetch.lease((weight1, weight2), self.placement,
+                                            backward=True) as (guests, ready), \
+                    self.gradient_pool.native_return(self.placement, plan.backward, (dw1, dw2),
+                                                     device_groups=group_list) as returns:
+                self._launch([*buffers, *guests, ready, *returns, *auxiliary],
                              plan.backward, events, plan, direction="backward")
-            else:
-                gradient_options = {"device_groups": group_list} if bounded else {}
-                with self.weight_prefetch.lease((weight1, weight2), self.placement,
-                                                backward=True) as (guests, ready), \
-                        self.gradient_pool.native_return(self.placement, plan.backward, (dw1, dw2),
-                                                         **gradient_options) as returns:
-                    self._launch([*buffers, *guests, ready, *returns, *auxiliary],
-                                 plan.backward, events, plan, direction="backward")
             if spec.apply_probs_before_fc2:
-                grad_probs = planes.slice(metadata.source_rows, gradient=True).index_select(0, mapping).reshape_as(probs)
+                grad_rows = planes.slice(metadata.source_rows, gradient=True)
+                grad_probs = grad_rows.index_select(0, mapping).reshape_as(probs)
             grad_hidden = _reduce_topk(spec, routed_buffer[:metadata.source_rows], mapping)
             return grad_hidden.reshape(metadata.hidden_shape), grad_probs.to(metadata.probs_dtype), dw1, dw2
         finally:

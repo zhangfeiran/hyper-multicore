@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
-"""Keep MX pre-FC2 transport, local execution and native descriptor contracts separate."""
+"""Keep MX pre-FC2 transport and native descriptor contracts separate."""
 from dataclasses import replace
 import struct
 
@@ -7,10 +7,9 @@ import pytest
 
 from hyper_multicore.diagnostics.common.graph import validate_mega_kernel_diagnostic_contract
 from hyper_multicore.modules.mega_moe.backends.mxfp8.replica_graph import build_mxfp8_runtime
-from hyper_multicore.modules.mega_moe.schedule import explain_schedule
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 from hyper_multicore.modules.mega_moe.task_options import MegaMoeTransportPayload, transport_payload
-from hyper_multicore.scheduler.config import EVENT_INVALID_ID, TaskType
+from hyper_multicore.scheduler.config import TaskType
 from hyper_multicore.tasks.replica_quantization_mxfp8 import MxQuantDescriptor, MX_SWIGLU_TASK, MX_QUANT_TASK
 
 
@@ -29,18 +28,15 @@ def _activations(runtime):
 
 
 @pytest.mark.parametrize("forward", [True, False])
-@pytest.mark.parametrize("guests", [True, False])
-def test_auxiliary_ports_do_not_replace_replica_records(forward, guests):
-    """Probability side effects use the same transfer credits under both Push layouts."""
-    spec = _spec()
-    options = dict(forward=forward, home_experts=5 if guests else None,
-                   gradient_helpers=guests and not forward, row_only_input=forward,
-                   packed_input=forward, packet_row_offsets=forward, packet_fold_empty=forward)
+def test_auxiliary_ports_do_not_replace_replica_records(forward):
+    spec = replace(_spec(), device_replica_planner=True, max_receive_rows=2048)
+    options = dict(forward=forward, home_experts=5, guest_bands=False, stripe=False,
+                   row_only_input=forward, packed_input=forward)
     plain = build_mxfp8_runtime(replace(spec, apply_probs_before_fc2=False), **options)
     weighted = build_mxfp8_runtime(spec, **options)
     for runtime in (plain, weighted):
         validate_mega_kernel_diagnostic_contract(runtime.graph, runtime.config, 68)
-    assert plain.buffer_count == ((32 if guests else 27) if forward else (41 if guests else 33))
+    assert plain.buffer_count == (32 if forward else 41)
     assert weighted.buffer_count == plain.buffer_count + 2
     assert plain.gmm_descriptors == weighted.gmm_descriptors
     assert plain.gradient_ready_events == weighted.gradient_ready_events
@@ -61,24 +57,6 @@ def test_auxiliary_ports_do_not_replace_replica_records(forward, guests):
     assert payloads == {MegaMoeTransportPayload.TOKENS_WITH_PROBABILITIES,
                         MegaMoeTransportPayload.TOKENS if forward else
                         MegaMoeTransportPayload.TOKENS_WITH_PROBABILITY_GRADIENTS}
-
-
-@pytest.mark.parametrize("forward", [True, False])
-def test_external_dispatch_uses_only_b0_math(forward):
-    """Local expert inputs are already visible on stream. The graph cannot reference peers."""
-    spec = replace(_spec(), rank_id=0, ep_size=1)
-    runtime = build_mxfp8_runtime(spec, forward=forward, local_compute=True)
-    cfg = runtime.config
-    assert runtime.buffer_count == (29 if forward else 36)
-    assert not cfg.ready_event and not cfg.completion_event and not runtime.gradient_ready_events
-    assert all(r[1] == 3 and r[-3:] == ((27 if forward else 33), 0, 0) for r in _activations(runtime))
-    for task in cfg.all_tasks[:cfg.task_num]:
-        assert task.task_type not in (TaskType.TASK_SHMEM_PUT_MEM_SIGNAL, TaskType.TASK_SHMEM_GET_MEM)
-        assert (task.dependent_event == EVENT_INVALID_ID) == (task.task_type == MX_QUANT_TASK)
-    schedules = explain_schedule(cfg)['queues']
-    assert all(q['tasks'] for q in schedules)
-    with pytest.raises(ValueError, match="without replicas"):
-        build_mxfp8_runtime(spec, forward=forward, local_compute=True, home_experts=6)
 
 
 def test_probability_descriptor_is_opt_in():

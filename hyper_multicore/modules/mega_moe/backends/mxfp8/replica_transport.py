@@ -76,7 +76,8 @@ def transport_queues(cfg: Any, spec: Any, task_ids: Any, *, local_stripes: bool 
             slot, part = divmod(task.task_index, stripes)
             if slot // spec.local_experts != spec.rank_id:
                 raise ValueError("Only local Push copies may use a striped transfer grid")
-            local = slot % spec.local_experts if task.inputs[3].base_ptr_offset < spec.num_experts else spec.local_experts
+            home = task.inputs[3].base_ptr_offset < spec.num_experts
+            local = slot % spec.local_experts if home else spec.local_experts
             # When the idle set is too small (e.g. one lane at EP32),
             # interleave self transfers on the odd lanes in the same phase.
             available = idle if len(idle) >= stripes else pool

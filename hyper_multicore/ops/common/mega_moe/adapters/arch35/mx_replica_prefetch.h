@@ -2,11 +2,30 @@
 // Licensed under the Apache License, Version 2.0.
 #pragma once
 
-#include "common/mega_moe/adapters/arch35/bf16_replica_prefetch.h"
+#include "common/mega_moe/replica_weight_ready.h"
+#include "data_plane/rma.h"
 #include "common/mega_moe/contracts/mx_launch_descriptor.h"
 #include "common/mega_moe/contracts/mx_replica_edges.h"
 
 namespace MulticoreMx {
+
+__aicore__ inline void PutA5ReplicaWeightMte(GM_ADDR destination, GM_ADDR source, uint64_t bytes, int32_t peer) {
+  namespace shmem = hyper_multicore::shmem;
+  uint64_t ub_address, ub_bytes;
+  if (!shmem::cann::device::query_mte_resources(peer, ub_address, ub_bytes) || ub_bytes < 32 ||
+      ub_bytes > UINT32_MAX) AscendC::Trap();
+  auto *ub = reinterpret_cast<__ubuf__ uint8_t *>(ub_address);
+  // The generic SDK Put can select UDMA QP0 even in an explicit MTE schedule.
+  // Replica helpers must not share the token workers' UDMA queues.
+  constexpr uint32_t max_bytes = 1U << 28;
+  for (uint64_t offset = 0; offset < bytes; offset += max_bytes) {
+    const uint32_t chunk = bytes - offset < max_bytes ? static_cast<uint32_t>(bytes - offset) : max_bytes;
+    shmem::cann::device::mte_put_nbi(destination + offset, source + offset, ub,
+                                    static_cast<uint32_t>(ub_bytes), chunk, peer, EVENT_ID0);
+    shmem::cann::device::mte_quiet();
+  }
+}
+
 
 // Each helper owns QP part+1 independently on every peer. QP0 belongs to the
 // token workers. Only the WQE uses UB, and the SDK releases it before return.
@@ -51,12 +70,9 @@ __aicore__ inline void PrefetchMxReplicaWeights(GM_ADDR *inputs, const __gm__ Mx
   auto launch_weights = reinterpret_cast<const __gm__ MxDeviceWeightReady *>(inputs[port]);
   const uint64_t home = launch_weights->base.home, slots = launch_weights->base.slots;
   const uint64_t epoch = launch_weights->base.epoch;
-  uint64_t mode = 0;
-  if (launch->buffer_bytes[port] == sizeof(MxUdmaWeightReady)) {
-    mode = reinterpret_cast<const __gm__ MxUdmaWeightReady *>(inputs[port])->mode;
-    if (backward ? mode != kMxBackwardWeightBatch : (mode != 1 && mode != 2)) AscendC::Trap();
-  }
-  const bool batch = mode == 2 || mode == kMxBackwardWeightBatch;
+  if (launch->buffer_bytes[port] != sizeof(MxUdmaWeightReady)) AscendC::Trap();
+  const auto mode = reinterpret_cast<const __gm__ MxUdmaWeightReady *>(inputs[port])->mode;
+  if (mode != (backward ? kMxBackwardWeightBatch : 2)) AscendC::Trap();
   const uint32_t rank = launch->rank, ep = launch->ep;
   if (rank >= ep || home == 0 || slots == 0 || home + slots != launch->experts / ep ||
       epoch == 0 || epoch > INT32_MAX || launch_weights->copies == 0 ||
@@ -84,7 +100,7 @@ __aicore__ inline void PrefetchMxReplicaWeights(GM_ADDR *inputs, const __gm__ Mx
         const int32_t logical = copies[peer * slots + slot];
         if (logical < 0 || logical / home != rank) continue;
         if (peer == rank) AscendC::Trap();
-        const bool udma = mode && MxUdmaPeer(peer);
+        const bool udma = MxUdmaPeer(peer);
         MulticoreRuntime::WaitReplicaEpoch(launch_weights->credit + (peer * slots + slot) * line, epoch);
         for (uint32_t field = 2 * projection; field < 2 * projection + 2; ++field) {
           const uint32_t source = sources[field], guest = port - 4 + field;
@@ -97,15 +113,15 @@ __aicore__ inline void PrefetchMxReplicaWeights(GM_ADDR *inputs, const __gm__ Mx
           auto destination = inputs[guest] + slot * bytes + start;
           auto origin = inputs[source] + (logical % home) * bytes + start;
           if (udma) PutMxWeightUdma(destination, origin, end - start, peer, part);
-          else MulticoreMoE::PutA5ReplicaWeightMte(destination, origin, end - start, peer);
+          else PutA5ReplicaWeightMte(destination, origin, end - start, peer);
         }
-        if (!udma || !batch || slot + 1 != slots) {
+        if (!udma || slot + 1 != slots) {
           PublishMxWeight(launch_weights, projection, slot, part, peer, udma);
         }
       }
     }
     // Only the last slot may leave an outstanding data/scale pair per QP.
-    if (batch) {
+    {
       for (uint32_t peer = 0; peer < ep; ++peer) {
         const int32_t logical = copies[(peer + 1) * slots - 1];
         if (logical >= 0 && logical / home == rank && MxUdmaPeer(peer)) {

@@ -140,7 +140,6 @@ class MegaMoeSpec:
     input_replay_quant: str = "deferred"
     forward_schedule: PhaseScheduleOptions | None = None
     backward_schedule: PhaseScheduleOptions | None = None
-    prioritize_routed_backward: bool = False
     max_receive_rows: int | None = None
     device_replica_planner: bool = False
 
@@ -396,5 +395,4 @@ def bind_mega_moe_spec(
         input_replay_quant=specification.get("input_replay_quant", "deferred"),
         forward_schedule=forward_schedule,
         backward_schedule=backward_schedule,
-        prioritize_routed_backward=specification.get("prioritize_routed_backward", False),
     )

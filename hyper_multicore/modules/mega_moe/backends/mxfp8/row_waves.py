@@ -22,7 +22,7 @@ def _pair(records, index, vector):
     return len(records) - 1
 
 
-def expand_row_waves(cfg, op, values, stage, records, *, split_input=False, split_activation=False):
+def expand_row_waves(cfg, op, values, stage, records, *, backward):
     """Use separate per-half projection and activation events. Join on the last projection."""
     vector = stage in (-1, 1)
     experts = values.single_rank_expert_num
@@ -32,7 +32,7 @@ def expand_row_waves(cfg, op, values, stage, records, *, split_input=False, spli
     # Keep all protocol event numbers unchanged. Allocate from the spare
     # slots after both complete handshake lines in the existing workspace.
     extra = values.all_event_num + 3 + 2 * ATOMIC_ADD_VALUE_LEN
-    if extra + (2 + int(split_input)) * experts + ATOMIC_ADD_VALUE_LEN > cfg.event_capacity:
+    if extra + 3 * experts + ATOMIC_ADD_VALUE_LEN > cfg.event_capacity:
         raise ValueError("MX row waves exceed the event workspace")
     # Expand backwards in place so no unread descriptor can be overwritten.
     for i in reversed(range(count)):
@@ -45,14 +45,14 @@ def expand_row_waves(cfg, op, values, stage, records, *, split_input=False, spli
         second.extra_value_0 = _pair(records, first.extra_value_0, vector)
         # In the activation-first backward both dX ranges keep the original
         # full dW1 fence. The second activation has no private completion.
-        if stage > 0 and not (stage == 2 and split_activation):
+        if stage > 0 and not (stage == 2 and backward):
             second.dependent_event = extra + (stage - 1) * experts + expert
-        elif stage == 0 and split_input:
+        elif stage == 0:
             second.dependent_event = extra + 2 * experts + expert
-        if stage == -1 and split_activation:
+        if stage == -1 and backward:
             # The last dY event proves that both column ranges are ready for full-K dW2.
             second.dependent_event = first.trigger_event
-        if stage < 2 and not (stage == 1 and split_activation):
+        if stage < 2 and not (stage == 1 and backward):
             second.trigger_event = extra + (stage % 3) * experts + expert
             cfg.all_event_num_triggers[second.trigger_event] = width
         else:
@@ -72,17 +72,17 @@ def expand_row_waves(cfg, op, values, stage, records, *, split_input=False, spli
         output.split_num = op.task_num
 
 
-def bind_guest_bands(cfg, op, values, *, split_output, home_prefix=False, home_output=False):
+def bind_guest_bands(cfg, op, values, *, home_output):
     """Route two guest pieces with distinct rendezvous and the original QP0 owner."""
     local, peers = values.single_rank_expert_num, values.ep
     extra = values.all_event_num + 3 + 2 * ATOMIC_ADD_VALUE_LEN + 3 * local
-    output_events = extra + 2 + (local - 1 if home_prefix else 0)
+    output_events = extra + 2 + local - 1
     if output_events + (local - 1 if home_output else 0) + ATOMIC_ADD_VALUE_LEN > cfg.event_capacity:
         raise ValueError("Guest bands exceed the event workspace")
     start = values.pre_task_num - op.task_num
-    if op.name in ('quant_x', 'quant_dy') or (split_output and op.name in ('down', 'dx')):
+    if op.name in ('quant_x', 'quant_dy', 'down', 'dx'):
         width = op.task_num // (2 * local)
-        if home_prefix and op.name in ('quant_x', 'quant_dy'):
+        if op.name in ('quant_x', 'quant_dy'):
             for j in range(local - 1):
                 for lane in range(width):
                     cfg.all_tasks[start + (2 * j + 1) * width + lane].dependent_event = extra + 2 + j
@@ -113,7 +113,7 @@ def bind_guest_bands(cfg, op, values, *, split_output, home_prefix=False, home_o
     if op.task_num != values.all_expert_num:
         raise ValueError("Guest bands require one original fragment per slot and peer")
     for peer in range(peers):
-        if home_prefix and op.name == 'dispatch':
+        if op.name == 'dispatch':
             for j in range(local - 1):
                 # The first put keeps the original event. The same QP owner
                 # completes the second part without an extra queue entry.
@@ -132,7 +132,7 @@ def bind_guest_bands(cfg, op, values, *, split_output, home_prefix=False, home_o
         if op.name == 'dispatch':
             second.trigger_event = extra
             cfg.all_event_num_triggers[extra] = peers
-        elif split_output:
+        else:
             first.dependent_event = extra + 1
         # Keep the peer and expert identity, including self-copy ownership.
         # Only the offset-table index is different. The extra vector tasks

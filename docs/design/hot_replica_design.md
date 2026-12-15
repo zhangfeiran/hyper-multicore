@@ -59,21 +59,21 @@ UDMA FIFO 路径采用按来源交换和分段接收，其他布局采用连续 
 FP32 梯度读取完成。多槽时同一原属卡按接收卡和槽号顺序归并，避免并发写入同一梯度或复用同一 QP。
 物化后再核对逐源行数守恒、映射区间与各目标的接收量，整个决策无需把路由计数读回 Host。
 
-## 放置模型与成本决策
+## A3 BF16 放置模型与成本决策
 
 - **逻辑与物理映射**：设 EP=P、总专家 E、每 rank 原属 L=E/P。每个逻辑专家有唯一 owner；guest 槽仅为临时物理执行位。对每个 source 与逻辑专家，分配到 owner 及 guest 槽的行数之和须等于 `C[s, e]`。槽上限、空槽零行、逐位置逻辑身份守恒与全组一致均为硬约束。
-- **成本模型**。内置策略将计算、固定启用开销与副本传输换算为等效 GEMM 行数。A3 BF16 的训练和前向分别用 18·H·I 和 6·H·I，A5 按精度和执行路径使用各自的系数。
+- **成本模型**：内置 BF16 planner 将计算（训练按 18·H·I、前向按 6·H·I 换算）、固定启用开销与副本传输换算为等效 GEMM 行数：
 
 ```text
-delta = (candidate_peak_rows - home_peak_rows) * compute_cost + setup_cost + transfer_cost + matrix_copy_cost
+delta = (candidate_peak_rows - home_peak_rows) * compute_cost + setup_cost + transfer_cost
 transfer_cost = sum(max(owner_price * peak_sent, guest_price * peak_received) for each phase)
 ```
 
 其中 `peak_sent`/`peak_received` 为乘以跨节点倍率后的副本边权峰值，系数来自既定 BF16 校准。自动策略先判断理想均衡能否偿付启用开销，再比较原属、单槽与多槽候选；显式 `receive_capacity_percent` 超限时优先满足硬上限，必要时触发容量修复搜索。
 
-- **搜索与物化**。内置策略依据原属峰值、可达边和拓扑代价构造离散水位目标及均值、硬上限候选，再比较各搜索前缀的全组峰值与传输开销。BF16 配额优先利用源本地性。MXFP8 的内部区间按 64 行切分，并按原始 source 顺序物化。Native Host（C++）与 Python 使用一致的搜索和配额合同。
+- **搜索与物化**：内置策略依据原属峰值与拓扑边权构造离散水填目标及均值/硬上限候选，执行前缀搜索比较全组峰值与传输开销，代价相近时依次比较物理槽宽度、边权、移动数与峰值。配额依源本地性与固定顺序逐 source 生成；Native Host（C++）与 Python 保持一致规划语义。
 
-## MegaMoE 执行适配
+## A3 BF16 执行适配
 
 - **前向通算重叠**：原属与 guest 槽进入同一物理计划，原属权重立即可用，guest 的 W13 / W2 按消费顺序分别做投影级权重就绪等待，避免全局前置屏障。Push/Pull 仅改变分发方向，不改变权重与归属合同。
 
@@ -88,7 +88,7 @@ flowchart LR
 - **反向投影与梯度归并**：反向按 W2、W13 顺序准备权重（可复用已确认驻留或快照）。各物理槽对本槽 token 完成完整归约后按 band（输出矩阵分段，非未归约 split-K）写出 BF16 或 FP32 partial；owner 待所有 partial 就绪后以 FP32 固定顺序归并并写回参数梯度，再发 ACK 释放 guest 存储。训练态（含 checkpoint 首次无梯度前向）要求融合 dW band 协议，普通无梯度可执行 staged 预取。
 - **A3 compact 反向调度**：Cube 按完整投影阶段执行。为 owner 预留梯度归并核后，按剩余 Vector 工作核数和每核可扫描深度检查队列覆盖范围。若无法覆盖全部任务，Vector 工作队列先排派发任务，避免对端等待的派发被依赖同一投影的激活或回传任务挡住。能覆盖时保留交错顺序。
 
-## 资源、重算与诊断
+## A3 BF16 资源、重算与诊断
 
 - **资源与生命周期**：提交前独立校验接收行数、物理堆预算与梯度协议；原属与副本共享 workspace，副本 bank 支持 shared/dedicated；执行租约维护 stream 顺序、代际计数与 SHMEM 堆重建重绑（通用机制见 [MegaMoE 设计](mega_moe_design.md#状态与资源生命周期)）。
 - **激活重算**：每次 checkpoint 持有独立记录，校验参数逻辑版本、有序路由与 EP 一致性；非重入须确认原布局，重入未命中可重规划。布局重放、权重复用与激活复用分层校验。
@@ -96,7 +96,7 @@ flowchart LR
 
 ## 后端实现说明与源码索引
 
-A3 BF16 MTE Push/Pull 的 bank 以 BF16 专家记录为容量单位。BF16 partial 分配约 `2L`，FP32 partial 分配约 `3L`，两种协议的 guest 上限均为 `L`。副本 Pull 按有效行数切分 GET。A5 BF16 核内路径沿可直接映射的 MTE 边预取并归并 FP32 partial。A5 MXFP8 Push 在 Host 或设备上选择 K64 区间，按投影预取权重，FP32 梯度回传使用独立的 UDMA helper 队列。 [依赖锁](../../hyper_multicore/_build/dependencies.lock.json)
+A3 BF16 MTE Push/Pull 的 bank 以 BF16 专家记录为容量单位。BF16 partial 分配约 `2L`，FP32 partial 分配约 `3L`，两种协议的 guest 上限均为 `L`。副本 Pull 按有效行数切分 GET。A5 MXFP8 Push 在设备上选择 K64 区间，按投影预取权重，FP32 梯度回传使用独立的 UDMA helper 队列。 [依赖锁](../../hyper_multicore/_build/dependencies.lock.json)
 
 | 职责 | 当前入口 |
 | --- | --- |

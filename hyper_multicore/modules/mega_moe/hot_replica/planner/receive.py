@@ -15,14 +15,10 @@
 """Choose expert intervals directly from the receive, slot and link budgets."""
 from __future__ import annotations
 
-from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from enum import Enum
 from heapq import heapify, heappop, heappush
 import importlib.util
-from itertools import chain
-import os
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -30,11 +26,11 @@ from typing import Any
 import numpy as np
 
 from ._dispatch import ReplicaCapacityError, _materialize
-from .plan import ExpertExecutionPlan, ExpertReplicaConfig, _integer
+from .plan import ExpertExecutionPlan, ExpertReplicaConfig
 
 _backend = None
 _BACKEND_LOCK = Lock()
-_PLANNER_ABI = 4
+_PLANNER_ABI = 3
 
 
 def load_replica_planner(library: Path) -> None:
@@ -57,8 +53,8 @@ def load_replica_planner(library: Path) -> None:
 
 
 def select_prefix(
-    totals: Any, counts: Any, config: Any, quantum: int, levels: tuple[int, ...], nodes: tuple[int, ...],
-    multiplier: float, prices: Any, capacity: int | None, minimum_rows: int = 1, peer_edges: tuple = (),
+    totals: Any, counts: Any, config: Any, levels: tuple[int, ...], nodes: tuple[int, ...],
+    multiplier: float, prices: Any, capacity: int | None,
 ) -> tuple[list[tuple[int, int, int, int, int]], int] | None:
     """Parse the counts once and return the winning moves and best visited peak."""
     if getattr(_backend, "PLANNER_ABI", None) != _PLANNER_ABI:
@@ -67,20 +63,10 @@ def select_prefix(
         return None
     ranks = config.ep_size
     return _backend.select_prefix(
-        tuple(totals), counts, ranks, config.replica_slots_per_rank, quantum, levels,
+        tuple(totals), counts, ranks, config.replica_slots_per_rank, 1, levels,
         nodes or (0,) * ranks, prices.phases, multiplier, prices.compute, prices.setup,
         -1 if capacity is None else capacity, prices.search_single_slot,
-        minimum_rows, prices.matrix_copy, peer_edges or None,
     )
-
-
-def aligned_dispatch(
-    matrix: Any, slots: Any, spans: Any, ranks: int, home: int, width: int,
-) -> tuple[tuple[int, ...], ...] | None:
-    """Materialize K64-aligned source intersections in the native host extension."""
-    if getattr(_backend, "PLANNER_ABI", None) != _PLANNER_ABI:
-        return None
-    return _backend.aligned_dispatch(matrix, slots, spans, ranks, home, width)
 
 
 def _validate_rank_nodes(nodes: Sequence[int], size: int) -> tuple[int, ...]:
@@ -99,13 +85,6 @@ def receive_limit(percent: Any, total: int, ranks: int) -> int | None:
     return (total * percent + 100 * ranks - 1) // (100 * ranks) if type(percent) is int else None
 
 
-class SourceQuota(Enum):
-    """How source rows are assigned after choosing an expert's execution ranks and shares."""
-
-    LOCAL = "source_local"
-    RANK_ORDER = "rank_order"
-
-
 @dataclass(frozen=True)
 class ReplicaCost:
     """Exposed cost in GEMM rows, with owner and guest prices for each serial transfer phase."""
@@ -113,9 +92,6 @@ class ReplicaCost:
     setup: float = 0.
     phases: tuple[tuple[float, float], ...] = ()
     compute: float = 1.
-    minimum_replica_rows: int = 1
-    matrix_copy: float = 0.
-    admission: ReplicaCost | None = None
     search_single_slot: bool = False
 
     def transfer(self, sent: float, received: float) -> float:
@@ -128,67 +104,6 @@ class ReplicaCost:
             return False
         mean = (total + ranks - 1) // ranks
         return (peak - mean) * self.compute <= self.setup
-
-
-@dataclass(frozen=True)
-class _CostCoefficients:
-    """Coefficients for activation, busiest endpoints and all matrix copies."""
-
-    setup_seconds: float = 0.
-    setup_peak_fraction: float = 0.
-    endpoint_per_core: float = 0.
-    endpoint_per_half_inner: float = 0.
-    endpoint_seconds: float = 0.
-    endpoint_rows: float = 0.
-    phases: tuple[tuple[float, float], ...] = ((1., 1.),)
-    copy_rows: float = 0.
-    minimum_replica_rows: int = 1
-
-    def cost(self, hidden_size: int, intermediate_size: int, cube_cores: int, peak: int) -> ReplicaCost:
-        """Convert time and whole-matrix charges into equivalent GEMM rows."""
-        if hidden_size <= 0 or intermediate_size <= 0 or cube_cores <= 0:
-            raise ValueError("hidden_size, intermediate_size and cube_cores must be positive")
-        rows_per_second = cube_cores * 7.4e12 / (6 * hidden_size * intermediate_size)
-        endpoint = (self.endpoint_per_core * cube_cores + int(self.endpoint_per_half_inner * (intermediate_size // 2))
-                    + self.endpoint_seconds * rows_per_second + self.endpoint_rows)
-        return ReplicaCost(
-            setup=rows_per_second * self.setup_seconds + peak * self.setup_peak_fraction,
-            phases=tuple((owner * endpoint, guest * endpoint) for owner, guest in self.phases),
-            minimum_replica_rows=self.minimum_replica_rows,
-            matrix_copy=self.copy_rows,
-        )
-
-
-_A5_BF16 = {
-    True: _CostCoefficients(setup_peak_fraction=.25, endpoint_per_half_inner=1.),
-    False: _CostCoefficients(setup_peak_fraction=.4),
-}
-_A5_MXFP8 = {
-    True: _CostCoefficients(setup_peak_fraction=.25, endpoint_per_half_inner=1., minimum_replica_rows=8192),
-    False: _CostCoefficients(setup_peak_fraction=.25, minimum_replica_rows=8192),
-}
-
-_BASE_PROFILES = {
-    **{(3510, "bf16", transport, training): profile
-       for transport in ("mte", "udma") for training, profile in _A5_BF16.items()},
-    **{(3510, "mxfp8", "udma", training): profile for training, profile in _A5_MXFP8.items()},
-}
-_AUTO_TRAINING = {
-    (3510, "bf16", "udma"): replace(_A5_BF16[True], setup_peak_fraction=.12, copy_rows=1600.),
-    (3510, "mxfp8", "udma"): replace(_A5_MXFP8[True], endpoint_per_half_inner=1.25),
-}
-
-# Convert the previously qualified MXFP8 latency fit to the common equivalent-row model.
-# The reference matrix area fixes the units of the fit across hidden/intermediate sizes.
-_MX_MEASURED_RATE_RATIO = 32768 * 6 * 5120 * 1792 / (.009681789 * 32 * 7.4e12)
-_AUTO_ADMISSION = {
-    (3510, "mxfp8", "udma"): ((8, 8), "16", _CostCoefficients(
-        setup_seconds=-.00172378 * _MX_MEASURED_RATE_RATIO,
-        setup_peak_fraction=.806552 / 9.681789,
-        endpoint_seconds=.001412271 * _MX_MEASURED_RATE_RATIO,
-        endpoint_rows=.233497 * 32768 / 9.681789,
-    )),
-}
 
 
 def bf16_cost(
@@ -215,41 +130,14 @@ def bf16_cost(
     return ReplicaCost(rows_per_second * setup_seconds, phases, search_single_slot=search_single_slot)
 
 
-def replica_cost(
-    architecture: int, precision: str, transport: str | None, training: bool, automatic: bool,
-    hidden: int, inner: int, cores: int, peak: int, *, rank_nodes: tuple[int, ...] = (),
-) -> ReplicaCost:
-    """Select coefficients for the executor and price its candidates in one unit."""
-    key = (architecture, precision, transport)
-    profile = _AUTO_TRAINING.get(key) if training and automatic else None
-    if profile is None:
-        profile = _BASE_PROFILES.get((*key, training))
-    if profile is None:
-        score = bf16_cost(hidden, inner, cores, training, transport_engine=transport, search_single_slot=automatic)
-    else:
-        score = replace(profile.cost(hidden, inner, cores, peak), search_single_slot=automatic)
-    validation = _AUTO_ADMISSION.get(key)
-    if training and automatic and validation is not None and rank_nodes:
-        expected_sizes, expected_qp, admission = validation
-        sizes = tuple(sorted(Counter(rank_nodes).values()))
-        if sizes == expected_sizes and os.environ.get("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM") == expected_qp:
-            return replace(score, admission=admission.cost(hidden, inner, cores, peak))
-    return score
-
-
-def _lower(matrix, config, totals, moves, nodes, source_quota, limit):
+def _lower(counts, config, totals, moves, nodes, limit):
     """Render the selected shares using the executor's source-order contract."""
-    ordered = source_quota is SourceQuota.RANK_ORDER
-    if ordered:
-        matrix = np.asarray(matrix)
-    elif isinstance(matrix, np.ndarray):
-        matrix = matrix.tolist()
     home = config.home_experts
     rows = [{e: totals[e] for e in range(r * home, (r + 1) * home)} for r in range(config.ep_size)]
     for owner, rank, expert, start, stop in moves:
         rows[owner][expert] -= stop - start
         rows[rank][expert] = stop - start
-    return _materialize(matrix, rows, config, limit, rank_nodes=nodes, source_locality=not ordered)
+    return _materialize(counts, rows, config, limit, rank_nodes=nodes)
 
 
 def _transfer_charge(nodes, owner, guest, multiplier):
@@ -257,20 +145,9 @@ def _transfer_charge(nodes, owner, guest, multiplier):
     return multiplier if nodes and nodes[owner] != nodes[guest] else 1.
 
 
-def _tail(remaining: int, wanted: int, room: int, quantum: int) -> int:
-    """Choose the nearest legal cut, respecting the receiver's remaining row budget."""
-    cut = max(0, remaining - min(wanted, room))
-    if quantum == 1:
-        return cut
-    low = cut // quantum * quantum
-    if remaining - low <= room and cut - low <= quantum // 2:
-        return low
-    return min(remaining, low + quantum)
-
-
 def _best_prefix_move(
     owner, after, remaining, guests, sent, received, max_sent, max_received,
-    config, target, quantum, nodes, multiplier, prices, source_counts, peer_edges, minimum_rows,
+    config, target, nodes, multiplier, prices, source_counts,
 ):
     """Pick the highest-scoring legal move out of the current busiest owner."""
     excess = after[owner] - target
@@ -278,13 +155,12 @@ def _best_prefix_move(
     experts = range(owner * home, (owner + 1) * home)
     best_key = best_move = None
     for rank, load in enumerate(after):
-        if (load >= target or len(guests[rank]) >= config.replica_slots_per_rank
-                or peer_edges and not peer_edges[owner][rank]):
+        if load >= target or len(guests[rank]) >= config.replica_slots_per_rank:
             continue
         charge = _transfer_charge(nodes, owner, rank, multiplier)
         next_sent = max(max_sent, sent[owner] + charge)
         next_received = max(max_received, received[rank] + charge)
-        transfer = prices.transfer(next_sent, next_received) + prices.matrix_copy * charge
+        transfer = prices.transfer(next_sent, next_received)
         room = target - load
         # No legal cut beats the maximum possible pairwise relief.
         if best_key is not None and min(room, (after[owner] - load) // 2) - transfer < best_key[0]:
@@ -293,9 +169,9 @@ def _best_prefix_move(
             end = remaining[expert]
             if not end or expert in guests[rank]:
                 continue
-            cut = _tail(end, excess, room, quantum)
+            cut = max(0, end - min(excess, room))
             moved = end - cut
-            if moved < minimum_rows:
+            if moved <= 0:
                 continue
             # Marginal reduction of the two endpoints, then source locality and whole experts.
             relief = after[owner] - max(after[owner] - moved, load + moved)
@@ -307,8 +183,7 @@ def _best_prefix_move(
     return best_move
 
 
-def _prefixes(totals, loads, config, target, quantum, nodes, multiplier, prices, source_counts,
-              peer_edges, minimum_rows):
+def _prefixes(totals, loads, config, target, nodes, multiplier, prices, source_counts):
     """Drain the busiest owner first. Intermediate equal-peak moves can clear a plateau."""
     after = loads.copy()
     remaining = list(totals)
@@ -321,7 +196,7 @@ def _prefixes(totals, loads, config, target, quantum, nodes, multiplier, prices,
         _, owner = heappop(donors)
         best_move = _best_prefix_move(
             owner, after, remaining, guests, sent, received, max_sent, max_received,
-            config, target, quantum, nodes, multiplier, prices, source_counts, peer_edges, minimum_rows,
+            config, target, nodes, multiplier, prices, source_counts,
         )
         if best_move is None:
             continue
@@ -338,24 +213,20 @@ def _prefixes(totals, loads, config, target, quantum, nodes, multiplier, prices,
         yield (owner, rank, expert, cut, end), max(after), max_sent, max_received, charge
 
 
-def _select_prefixes(totals, loads, config, levels, quantum, nodes, multiplier, prices, source_counts,
-                     capacity, peer_edges):
+def _select_prefixes(totals, loads, config, levels, nodes, multiplier, prices, source_counts, capacity):
     """Use the native selector for the built-in score, or evaluate the Python score."""
-    minimum_rows = prices.minimum_replica_rows if capacity is None else 1
     # A subclass can override the cost calculation used by the Python selector.
     # pylint: disable=unidiomatic-typecheck
     if type(prices) is ReplicaCost:
-        native = select_prefix(totals, source_counts, config, quantum, levels, nodes, multiplier,
-                               prices, capacity, minimum_rows, peer_edges)
+        native = select_prefix(totals, source_counts, config, levels, nodes, multiplier, prices, capacity)
         if native is not None:
             return native
-    return _select_python_prefixes(totals, loads, config, levels, quantum, nodes, multiplier, prices,
-                                   source_counts, capacity, peer_edges, minimum_rows)
+    return _select_python_prefixes(totals, loads, config, levels, nodes, multiplier, prices, source_counts, capacity)
 
 
 def _score_budget_prefixes(
-    totals, loads, config, budget, target, quantum, nodes, multiplier, prices, source_counts,
-    capacity, peak, best, best_seen, compare_slots, peer_edges, minimum_rows,
+    totals, loads, config, budget, target, nodes, multiplier, prices, source_counts,
+    capacity, peak, best, best_seen, compare_slots,
 ):
     """Evaluate all prefixes for one target load and guest-slot budget."""
     moves = []
@@ -363,8 +234,7 @@ def _score_budget_prefixes(
     length = width = 0
     occupied = [0] * len(loads) if compare_slots else None
     for move, after, sent, received, edge in _prefixes(
-        totals, loads, budget, target, quantum, nodes, multiplier, prices, source_counts,
-        peer_edges, minimum_rows,
+        totals, loads, budget, target, nodes, multiplier, prices, source_counts
     ):
         moves.append(move)
         best_seen = min(best_seen, after)
@@ -376,16 +246,14 @@ def _score_budget_prefixes(
                 width = min(config.replica_slots_per_rank, max(1, 2 * width))
         if capacity is not None and after > capacity:
             continue
-        delta = ((after - peak) * prices.compute + prices.setup + prices.transfer(sent, received)
-                 + prices.matrix_copy * weighted_edges)
+        delta = (after - peak) * prices.compute + prices.setup + prices.transfer(sent, received)
         key = (delta, width, weighted_edges, len(moves), after)
         if best is None or key < best:
             best, length = key, len(moves)
     return (moves[:length] if length else None), best, best_seen, width
 
 
-def _select_python_prefixes(totals, loads, config, levels, quantum, nodes, multiplier, prices, source_counts,
-                            capacity, peer_edges, minimum_rows):
+def _select_python_prefixes(totals, loads, config, levels, nodes, multiplier, prices, source_counts, capacity):
     """Score prefixes from each target and legal slot budget in Python."""
     peak = max(loads)
     best_seen = peak
@@ -396,8 +264,8 @@ def _select_python_prefixes(totals, loads, config, levels, quantum, nodes, multi
     for target in levels:
         for budget in budgets:
             winner, best, best_seen, width = _score_budget_prefixes(
-                totals, loads, config, budget, target, quantum, nodes, multiplier, prices, source_counts,
-                capacity, peak, best, best_seen, compare_slots, peer_edges, minimum_rows,
+                totals, loads, config, budget, target, nodes, multiplier, prices, source_counts,
+                capacity, peak, best, best_seen, compare_slots,
             )
             if winner is not None:
                 selected = winner
@@ -407,36 +275,32 @@ def _select_python_prefixes(totals, loads, config, levels, quantum, nodes, multi
     return selected, best_seen
 
 
-def _fill_capacity(totals, config, limit, quantum, nodes, multiplier, peer_edges):
-    """Fill one receiver at a time from one owner; keep unaligned expert tails at home.
+def _fill_capacity(totals, config, limit, nodes, multiplier):
+    """Fill one receiver at a time from one owner.
 
     Draining past a donor's own excess lets it become a receiver later. For row quotas
     and a full home-sized slot budget this constructs a feasible layout at the mean.
     """
     home, ranks = config.home_experts, config.ep_size
-    left = [n // quantum for n in totals]
+    left = list(totals)
     loads = [sum(left[r * home:(r + 1) * home]) for r in range(ranks)]
-    caps = [(limit - sum(n % quantum for n in totals[r * home:(r + 1) * home])) // quantum
-            for r in range(ranks)]
-    if min(caps) < 0 or sum(caps) < sum(loads):
+    if limit * ranks < sum(loads):
         return None
     moves = []
     while True:
-        owner = max(range(ranks), key=lambda r: loads[r] - caps[r])
-        if loads[owner] <= caps[owner]:
+        owner = max(range(ranks), key=loads.__getitem__)
+        if loads[owner] <= limit:
             return moves
-        peers = [r for r in range(ranks) if loads[r] < caps[r] and (not peer_edges or peer_edges[owner][r])]
-        if not peers:
-            return None
-        rank = min(peers, key=lambda r: (_transfer_charge(nodes, owner, r, multiplier), caps[r] - loads[r], r))
-        need = caps[rank] - loads[rank]
+        peers = [r for r in range(ranks) if loads[r] < limit]
+        rank = min(peers, key=lambda r: (_transfer_charge(nodes, owner, r, multiplier), limit - loads[r], r))
+        need = limit - loads[rank]
         experts = sorted(range(owner * home, (owner + 1) * home), key=lambda e: -left[e])
         for expert in experts[:config.replica_slots_per_rank]:
             blocks = min(need, left[expert])
             if not blocks:
                 break
-            start = (totals[expert] // quantum - left[expert]) * quantum
-            moves.append((owner, rank, expert, start, start + blocks * quantum))
+            start = totals[expert] - left[expert]
+            moves.append((owner, rank, expert, start, start + blocks))
             left[expert] -= blocks
             loads[owner] -= blocks
             loads[rank] += blocks
@@ -445,7 +309,7 @@ def _fill_capacity(totals, config, limit, quantum, nodes, multiplier, peer_edges
             return None
 
 
-def _pack_capacity(totals, config, limit, quantum, peer_edges):
+def _pack_capacity(totals, config, limit):
     """Search small residual hard cases when greedy allocation cannot fit."""
     ranks, home = config.ep_size, config.home_experts
     experts = sorted((e for e, n in enumerate(totals) if n), key=lambda e: -totals[e])
@@ -455,9 +319,6 @@ def _pack_capacity(totals, config, limit, quantum, peer_edges):
 
     def _cuts(start: int, end: int, rank: int, left: list[int], rest: list[int]) -> list[int]:
         stop = min(end, start + space[rank])
-        if quantum > 1:
-            first_aligned = (stop - 1) // quantum * quantum if stop == end else stop // quantum * quantum
-            return list(chain((end,) if stop == end else (), range(first_aligned, start, -quantum)))
         if stop - start <= 8:
             return list(range(stop, start, -1))
         room = space[rank]
@@ -490,8 +351,7 @@ def _pack_capacity(totals, config, limit, quantum, peer_edges):
             return True
         expert = experts[index]
         owner, end = expert // home, totals[expert]
-        left = [r for r in range(ranks) if r not in used and space[r]
-                and (r == owner or slots[r] and (not peer_edges or peer_edges[owner][r]))]
+        left = [r for r in range(ranks) if r not in used and space[r] and (r == owner or slots[r])]
         if sum(space[r] for r in left) < end - start:
             return False
         for rank in sorted(left, key=lambda r: (r != owner, -space[r], r)):
@@ -506,14 +366,15 @@ def _pack_capacity(totals, config, limit, quantum, peer_edges):
     return moves if _place(0, 0, set()) else None
 
 
-def _check_mandatory_lower_bound(totals, loads, config, mean, limit, peer_edges):
+def _check_mandatory_lower_bound(totals, loads, config, mean, limit):
     """Reject provably infeasible hard caps before starting search."""
     ranks, home = config.ep_size, config.home_experts
-    lower = mean
-    for r, load in enumerate(loads):
-        available_peers = max(0, (sum(peer_edges[r]) if peer_edges else ranks) - 1)
-        available = available_peers * config.replica_slots_per_rank
-        lower = max(lower, load - sum(sorted(totals[r * home:(r + 1) * home], reverse=True)[:available]))
+    available = (ranks - 1) * config.replica_slots_per_rank
+    lower = max(
+        mean,
+        max(load - sum(sorted(totals[r * home:(r + 1) * home], reverse=True)[:available])
+            for r, load in enumerate(loads)),
+    )
     if lower > limit:
         raise ReplicaCapacityError(
             f"Receive limit conflict: receive limit {limit} rows, "
@@ -521,15 +382,15 @@ def _check_mandatory_lower_bound(totals, loads, config, mean, limit, peer_edges)
         )
 
 
-def _repair_mandatory_capacity(totals, config, limit, quantum, nodes, multiplier, best_seen, peer_edges):
+def _repair_mandatory_capacity(totals, config, limit, nodes, multiplier, best_seen):
     """Fallback to constructive fill and bounded packing when prefix search misses a hard cap."""
-    selected = _fill_capacity(totals, config, limit, quantum, nodes, multiplier, peer_edges)
+    selected = _fill_capacity(totals, config, limit, nodes, multiplier)
     if selected is None:
-        selected = _pack_capacity(totals, config, limit, quantum, peer_edges)
+        selected = _pack_capacity(totals, config, limit)
     if selected is None:
         raise ReplicaCapacityError(
             f"No placement found within receive limit {limit} rows with "
-            f"{config.replica_slots_per_rank} guest slots/rank, quantum {quantum}. "
+            f"{config.replica_slots_per_rank} guest slots/rank. "
             f"Best peak visited by the balancing search: {best_seen} rows"
         )
     return selected
@@ -554,7 +415,7 @@ def _normalize_counts(matrix: Any) -> tuple[tuple[int, ...], ...]:
     return tuple(map(tuple, matrix.tolist() if isinstance(matrix, np.ndarray) else matrix))
 
 
-def _search_levels(loads, mean, mandatory_limit, soft_target, prices, nodes, multiplier, peer_edges):
+def _search_levels(loads, mean, mandatory_limit, soft_target, prices, nodes, multiplier):
     """Build exact discrete water-filling targets alongside mean and hard limits."""
     if soft_target is not None:
         return (max(mean, soft_target),)
@@ -563,7 +424,7 @@ def _search_levels(loads, mean, mandatory_limit, soft_target, prices, nodes, mul
     if peak > mean:
         peak_rank = loads.index(peak)
         peers = sorted(
-            (r for r in range(len(loads)) if r != peak_rank and (not peer_edges or peer_edges[peak_rank][r])),
+            (r for r in range(len(loads)) if r != peak_rank),
             key=lambda r: (_transfer_charge(nodes, peak_rank, r, multiplier), loads[r]),
         )
         best_k, best_delta, pref, sent_w, t_by_k = 0, 0., 0, 0., {}
@@ -573,8 +434,7 @@ def _search_levels(loads, mean, mandatory_limit, soft_target, prices, nodes, mul
             sent_w += ch
             target = max(mean, (peak + pref + k) // (k + 1))
             t_by_k[k] = target
-            delta = ((target - peak) * prices.compute + prices.setup + prices.transfer(sent_w, ch)
-                     + prices.matrix_copy * sent_w)
+            delta = (target - peak) * prices.compute + prices.setup + prices.transfer(sent_w, ch)
             if delta < best_delta:
                 best_delta, best_k = delta, k
         if best_k:
@@ -586,21 +446,16 @@ def _search_levels(loads, mean, mandatory_limit, soft_target, prices, nodes, mul
 
 
 def select_replica_plan(
-    matrix: Any, config: ExpertReplicaConfig, *, quantum: int = 1,
-    receive_capacity_percent: int | str | None = "auto", limit: int | None = None,
-    nodes: tuple[int, ...] = (), cross_node_cost: float | None = None,
-    prices: ReplicaCost = ReplicaCost(), source_quota: SourceQuota = SourceQuota.LOCAL,
-    totals: Any = None, soft_target: int | None = None, materialize: Any = None, peer_edges: tuple = (),
+    matrix: Any, config: ExpertReplicaConfig, *, receive_capacity_percent: int | str | None = "auto",
+    limit: int | None = None, nodes: tuple[int, ...] = (), cross_node_cost: float | None = None,
+    prices: ReplicaCost = ReplicaCost(), totals: Any = None, soft_target: int | None = None,
 ) -> ExpertExecutionPlan | None:
     """Minimize exposed rank work subject to physical slots, legal cuts and the receive limit.
 
     The optional absolute limit is for callers that already own a row budget. All built-in
     planners use the percentage of this invocation's actual rows. An empty result is B0.
-    The row cut quantum and source quota policy are independent.
     """
     ranks, home = config.ep_size, config.home_experts
-    _integer(quantum, "Fragment quantum", 1)
-    source_quota = SourceQuota(source_quota)
     nodes = _validate_rank_nodes(nodes, ranks)
     if totals is None:
         totals = (matrix.sum(0, dtype=np.int64).tolist() if isinstance(matrix, np.ndarray)
@@ -614,26 +469,13 @@ def select_replica_plan(
     if not mandatory and (not config.replica_slots_per_rank or prices.keep_home(peak, total, ranks)):
         return None
     if mandatory:
-        _check_mandatory_lower_bound(totals, loads, config, mean, limit, peer_edges)
+        _check_mandatory_lower_bound(totals, loads, config, mean, limit)
     source_counts = _normalize_counts(matrix)
     hard_limit = limit if mandatory else None
-    levels = _search_levels(loads, mean, hard_limit, soft_target, prices, nodes, multiplier, peer_edges)
-    selected, best_seen = _select_prefixes(totals, loads, config, levels, quantum, nodes, multiplier, prices,
-                                         source_counts, hard_limit, peer_edges)
+    levels = _search_levels(loads, mean, hard_limit, soft_target, prices, nodes, multiplier)
+    selected, best_seen = _select_prefixes(
+        totals, loads, config, levels, nodes, multiplier, prices, source_counts, hard_limit,
+    )
     if mandatory and not selected:
-        selected = _repair_mandatory_capacity(totals, config, limit, quantum, nodes, multiplier, best_seen, peer_edges)
-    if not selected:
-        return None
-    counts = matrix if source_quota is SourceQuota.RANK_ORDER else source_counts
-    plan = (_lower(counts, config, totals, selected, nodes, source_quota, limit) if materialize is None
-            else materialize(source_counts, config, totals, selected))
-    if limit is not None and max(plan.destination_loads) > limit:
-        raise ReplicaCapacityError(f"Placement exceeds receive limit {limit} rows")
-    acceptance = prices.admission
-    if limit is None and acceptance is not None:
-        degree = plan.maximum_transfer_degree
-        delta = ((max(plan.destination_loads) - peak) * acceptance.compute + acceptance.setup
-                 + acceptance.transfer(degree, degree))
-        if delta > 0:
-            return None
-    return plan
+        selected = _repair_mandatory_capacity(totals, config, limit, nodes, multiplier, best_seen)
+    return _lower(source_counts, config, totals, selected, nodes, limit) if selected else None

@@ -74,15 +74,6 @@ def a5_mte_edges(tensor, manager):
     return edges
 
 
-def unreachable_replica_edge(placement, home, edges):
-    """Return the first owner/guest pair lacking the required capabilities."""
-    if edges:
-        for guest, owners in enumerate(placement.copies_by_rank):
-            for expert in owners:
-                if expert >= 0 and not edges[expert // home][guest]:
-                    return expert // home, guest
-    return None
-
 @lru_cache(maxsize=None)
 def _selection(npu_arch: int) -> tuple[Path, str, dict, dict]:
     """Resolve artifact paths and capabilities from the same validated variant."""

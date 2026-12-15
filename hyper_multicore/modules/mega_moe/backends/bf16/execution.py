@@ -37,7 +37,7 @@ def forward(
     pull = resources.spec.dispatch_mode == "pull"
     before_fc2 = resources.spec.apply_probs_before_fc2
     binding = route.weight_binding
-    plan_options = {} if binding is None else _replica_plan_options(binding, resources.spec)
+    plan_options = {} if binding is None else _replica_plan_options(binding, resources.spec.num_experts)
     if route.forward_preparation is None:
         plan = resources.plan_for_tokens(route.metadata.plan_tokens, hidden_flat.device, **plan_options)
     else:
@@ -70,20 +70,14 @@ def forward(
     return output.reshape_as(hidden_states)
 
 
-def _replica_plan_options(binding, spec):
+def _replica_plan_options(binding, num_experts):
     """Match the plan to the execution slots and gradient return workers."""
     options = {}
     route_experts = binding.placement.counts_by_source.shape[1]
-    if route_experts != spec.num_experts:
+    if route_experts != num_experts:
         options["route_experts"] = route_experts
-    if spec.architecture == 3510:
-        # Preserve the precision of the owner and guest partials through the bank reduction.
-        options["weight_grad_dtype"] = torch.float32
     if binding.fused:
-        options.update(
-            replica_pipeline=True,
-            reserve_merge_workers=binding.owns_returns or spec.architecture == 3510,
-        )
+        options.update(replica_pipeline=True, reserve_merge_workers=binding.owns_returns)
     return options
 
 

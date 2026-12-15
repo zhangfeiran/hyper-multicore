@@ -73,7 +73,7 @@ def prepare_expert_invocation(
     shared_expert_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
     prepare_execution: Callable | None = None,
     prepare_local: Callable[[], Any] | None = None,
-    framework_callbacks: int = 0, training: bool = True,
+    framework_callbacks: int = 0,
 ) -> Iterator[PreparedTopKRoute]:
     """Converge preflight errors on the existing route collective before physical binding.
 
@@ -106,7 +106,7 @@ def prepare_expert_invocation(
     mx_placement = placement is not None and getattr(resources.spec, "precision", "bf16") == "mxfp8"
     if mx_placement:
         with torch.inference_mode(False), torch.no_grad():
-            route = placement.prepare_route(hidden, ids, probs, counts, mask, training=training)
+            route = placement.prepare_route(hidden, ids, probs, counts, mask)
         if tensor_dump:
             _reject_active_replica_dump(route)
         yield route

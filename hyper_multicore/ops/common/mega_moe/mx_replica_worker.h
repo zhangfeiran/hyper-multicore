@@ -45,18 +45,16 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
     if (team.id >= MulticoreMx::kMxMaxGradientTeams || team.lane >= MulticoreMx::kMxReplicaHelpers) return;
     const uint64_t words = launch->buffer_bytes[return_position] / sizeof(uint64_t);
     const auto table = reinterpret_cast<__gm__ const uint64_t *>(input_list[return_position]);
-    if (words < 35 || (table[0] != 2 && table[0] != 3) ||
+    if (words < 35 || table[0] != 3 ||
         table[1] != 3 || table[2] < 19 || table[2] > words - 16) {
       AscendC::Trap();
     }
     const auto down = table + table[1], up = table + table[2];
-    if (UsesGradientTeams(down[0]) || UsesGradientTeams(up[0])) {
-      if (table[0] != 3 || down[0] != up[0] || down[1] != up[1] || !down[2] || down[2] != up[2] ||
-          !down[10] || down[10] != up[10] || down[11] != up[11] || (down[11] != 2 && down[11] != 4) ||
-          (down[0] != MulticoreMx::kMxTeamGradientRecord && down[11] != 4) ||
-          launch->ep == 0 || launch->experts / launch->ep <= down[2]) AscendC::Trap();
-      AssignGradientTeams(down, launch->ep, launch->experts / launch->ep - down[2], team);
-    }
+    if (down[0] != MulticoreMx::kMxGroupedGradientRecord || up[0] != down[0] ||
+        down[1] != up[1] || !down[2] || down[2] != up[2] || !down[10] || down[10] != up[10] ||
+        down[11] != MulticoreMx::kMxMaxGradientTeams || down[11] != up[11] ||
+        launch->ep == 0 || launch->experts / launch->ep <= down[2]) AscendC::Trap();
+    AssignGradientTeams(down, launch->ep, launch->experts / launch->ep - down[2], team);
     if (team.id >= team.count) return;
     const bool handoff = team.count > 1 &&
         launch->buffer_bytes[MulticoreMx::kMxBackwardWeightPort] == sizeof(MulticoreMx::MxUdmaWeightReady);
@@ -77,7 +75,7 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
     // Both projections use the same edges. Each helper finishes its W2 reads
     // before W13; W13's final ACK therefore releases both guest banks.
     ReturnMxProjection(table + table[1], table[2] - table[1], launch->ep,
-                       launch->experts / launch->ep, table[0] == 2, team, handoff);
+                       launch->experts / launch->ep, false, team, handoff);
     ReturnMxProjection(table + table[2], words - table[2], launch->ep,
                        launch->experts / launch->ep, true, team, handoff);
 #endif
@@ -308,47 +306,27 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
     uint32_t peer, slot, home_expert, event;
   };
 
-  __aicore__ inline bool UsesGradientTeams(uint64_t version) {
-    return version == MulticoreMx::kMxTeamGradientRecord || version == MulticoreMx::kMxAdaptiveGradientRecord ||
-           MulticoreMx::MxGroupedReturn(version);
-  }
-
-  __aicore__ inline bool IsDeviceGradientRecord(uint64_t version) {
-    return version == MulticoreMx::kMxDeviceGradientRecord ||
-           version == MulticoreMx::kMxPipelinedGradientRecord ||
-           version == MulticoreMx::kMxMappedGradientRecord ||
-           UsesGradientTeams(version);
-  }
-
   __aicore__ inline GradientEdge ReadGradientEdge(const __gm__ uint64_t *record, uint32_t index,
                                                   uint32_t ep, uint32_t home, bool incoming) {
     const uint32_t rank = record[1], slots = record[2];
-    if (IsDeviceGradientRecord(record[0])) {
-      const uint32_t target = incoming ? rank : index / slots;
-      const uint32_t slot = incoming ? index : index % slots;
-      const auto copies = reinterpret_cast<const __gm__ int32_t *>(record[10]);
-      const int32_t expert = copies[target * slots + slot];
-      if (expert == -1) return {ep, 0, 0, 0};
-      if (expert < 0 || expert >= home * ep || expert / home == target) AscendC::Trap();
-      const uint32_t owner = expert / home, home_expert = expert % home;
-      if (incoming) {
-        return {owner, slot, home_expert, static_cast<uint32_t>(record[16 + home + slot])};
-      }
-      if (owner != rank) return {ep, 0, 0, 0};
-      return {target, slot, home_expert, static_cast<uint32_t>(record[16 + home_expert])};
+    const uint32_t target = incoming ? rank : index / slots;
+    const uint32_t slot = incoming ? index : index % slots;
+    const auto copies = reinterpret_cast<const __gm__ int32_t *>(record[10]);
+    const int32_t expert = copies[target * slots + slot];
+    if (expert == -1) return {ep, 0, 0, 0};
+    if (expert < 0 || expert >= home * ep || expert / home == target) AscendC::Trap();
+    const uint32_t owner = expert / home, home_expert = expert % home;
+    if (incoming) {
+      return {owner, slot, home_expert, static_cast<uint32_t>(record[16 + home + slot])};
     }
-    const auto row = incoming ? record + 16 + 3 * index : record + 16 + 3 * record[10] + 4 * index;
-    if (row[0] >= ep || row[1] >= slots || (!incoming && row[2] >= home)) AscendC::Trap();
-    return {static_cast<uint32_t>(row[0]), static_cast<uint32_t>(row[1]),
-            incoming ? 0 : static_cast<uint32_t>(row[2]), static_cast<uint32_t>(row[incoming ? 2 : 3])};
+    if (owner != rank) return {ep, 0, 0, 0};
+    return {target, slot, home_expert, static_cast<uint32_t>(record[16 + home_expert])};
   }
 
   __aicore__ inline void AssignGradientTeams(const __gm__ uint64_t *record, uint32_t ep, uint32_t home,
                                              MulticoreMx::MxGradientTeam &team) {
     // No host readback. Large expert sets keep the ordered single-team path.
     if (home > 64) return;
-    const bool grouped = MulticoreMx::MxGroupedReturn(record[0]);
-    if (!grouped && vector_num < 2 + (record[11] - 1) * 2 * MulticoreMx::kMxReplicaHelpers) return;
     const auto copies = reinterpret_cast<const __gm__ int32_t *>(record[10]);
     MulticoreMx::MxGradientTargets targets;
     const uint32_t slots = record[2];
@@ -359,16 +337,8 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
       // peer must share a single ordered team on QP lane+1.
       if ((i + 1) % slots != 0) return;
       targets.Add(expert % home);
-      if (!grouped && targets.repeated) return;
     }
-    if (grouped) {
-      targets.Assign(team, vector_num);
-      return;
-    }
-    if (targets.edges < 2 || (record[0] == MulticoreMx::kMxAdaptiveGradientRecord && targets.edges < record[11])) {
-      return;
-    }
-    team.count = targets.edges < record[11] ? targets.edges : record[11];
+    targets.Assign(team, vector_num);
   }
 
   __aicore__ inline bool EmptyHomeExpert(uint32_t expert) {
@@ -381,16 +351,11 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
                                            MulticoreMx::MxGradientTeam team, bool handoff) {
     constexpr uint32_t helpers = MulticoreMx::kMxReplicaHelpers;
     const uint32_t rank = record[1], slots = record[2], epoch = record[3], worker = team.lane;
-    const bool device_edges = IsDeviceGradientRecord(record[0]);
     const uint64_t elements = record[4];
-    const uint64_t incoming_count = device_edges ? slots : record[10];
-    const uint64_t owned_count = device_edges ? ep * slots : record[11];
-    const uint64_t qp_offset = device_edges ? 16 + local_experts : 16 + 3 * incoming_count + 4 * owned_count;
-    const bool parallel = UsesGradientTeams(record[0]);
-    const bool skip_empty = parallel || (device_edges && record[11] == 1);
-    if ((!device_edges && record[0] != 9) || (device_edges && (!record[10] || (!parallel && record[11] > 1))) ||
-        rank >= ep || slots == 0 || slots >= local_experts || epoch == 0 || elements == 0 ||
-        incoming_count > slots || owned_count > ep * slots || record[14] != helpers ||
+    const uint64_t incoming_count = slots, owned_count = ep * slots;
+    const uint64_t qp_offset = 16 + local_experts;
+    if (!record[10] || rank >= ep || slots == 0 || slots >= local_experts ||
+        epoch == 0 || elements == 0 || record[14] != helpers ||
         record[15] != qp_offset || words != qp_offset + ep * helpers) {
       AscendC::Trap();
     }
@@ -400,7 +365,7 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
     const auto ack = reinterpret_cast<GM_ADDR>(record[8]);
     // Partition the existing two-bank staging area. Never borrow token QP0.
     const uint32_t banks = team.count == 3 ? 4 : team.count;
-    if (parallel && (record[13] == 0 || record[13] > (1U << 19) || record[13] % (8 * banks))) AscendC::Trap();
+    if ((record[13] == 0 || record[13] > (1U << 19) || record[13] % (8 * banks))) AscendC::Trap();
     const uint32_t chunk = record[13] / banks;
     const auto done = reinterpret_cast<GM_ADDR>(record[9]) + team.id * helpers * kReplicaFlagLineBytes;
     const auto scratch = reinterpret_cast<GM_ADDR>(record[12]) + team.id * helpers * 2 * chunk * sizeof(float);
@@ -416,64 +381,18 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
       }
     }
     uint32_t ordinal = 0;
-    uint32_t begin = 0;
-#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
-    // Team records require the joint ACK, so only W13 has acknowledge set.
-    if (MulticoreMx::MxGradientPair::Enabled(record[0], team.count, acknowledge)) {
-      MulticoreMx::MxGradientPair pair;
-      for (uint32_t i = 0; i < owned_count; ++i) {
-        const auto edge = ReadGradientEdge(record, i, ep, home, false);
-        if (edge.peer != ep && MulticoreMx::MxGradientAssigned(team, edge.home_expert, ordinal++)) {
-          pair.Add(i);
-        }
-      }
-      ordinal = 0;
-      if (pair.count == 2) {
-        // Team assignment above permits paired reads only at the final
-        // slot on two different peers.
-        const auto a = ReadGradientEdge(record, pair.first, ep, home, false);
-        const auto b = ReadGradientEdge(record, pair.second, ep, home, false);
-        const uint32_t qp = record[qp_offset + a.peer * helpers + worker];
-        if (qp != worker + 1 || qp != record[qp_offset + b.peer * helpers + worker]) AscendC::Trap();
-        if (!EmptyHomeExpert(a.home_expert)) WaitForDependency(a.event, 5);
-        if (a.home_expert != b.home_expert && !EmptyHomeExpert(b.home_expert)) WaitForDependency(b.event, 5);
-        WaitReplicaEpoch(reinterpret_cast<uint64_t>(ready) + (a.peer * slots + a.slot) * kReplicaFlagLineBytes, epoch);
-        WaitReplicaEpoch(reinterpret_cast<uint64_t>(ready) + (b.peer * slots + b.slot) * kReplicaFlagLineBytes, epoch);
-        AddTwoReplicaGradientsUdma(output + a.home_expert * elements * sizeof(float),
-                                  output + b.home_expert * elements * sizeof(float),
-                                  guest + a.slot * elements * sizeof(float), elements,
-                                  a.peer, b.peer, worker, helpers, scratch, chunk, qp);
-        begin = owned_count;
-      }
-    }
-#endif
-    for (uint32_t i = begin; i < owned_count; ++i) {
+    for (uint32_t i = 0; i < owned_count; ++i) {
       const auto edge = ReadGradientEdge(record, i, ep, home, false);
       if (edge.peer == ep || !MulticoreMx::MxGradientAssigned(team, edge.home_expert, ordinal++)) continue;
       // Only bounded TN has already zeroed the empty home outputs on this stream.
       // Its prezeroed K=0 task never touches the output, even when still queued.
-      if (!skip_empty || !EmptyHomeExpert(edge.home_expert)) WaitForDependency(edge.event, 5);
+      if (!EmptyHomeExpert(edge.home_expert)) WaitForDependency(edge.event, 5);
       WaitReplicaEpoch(reinterpret_cast<uint64_t>(ready) + (edge.peer * slots + edge.slot) * kReplicaFlagLineBytes, epoch);
       const uint32_t qp = record[qp_offset + edge.peer * helpers + worker];
       if (handoff && qp != worker + 1) AscendC::Trap();
       auto dst = output + edge.home_expert * elements * sizeof(float);
       auto src = guest + edge.slot * elements * sizeof(float);
-      if (record[0] == MulticoreMx::kMxMappedGradientRecord) {
-        if (!(aclshmemi_get_state()->topo_list[edge.peer] & ACLSHMEM_TRANSPORT_MTE)) AscendC::Trap();
-        AddReplicaGradient(dst, src, elements, edge.peer, worker, helpers);
-      } else if (parallel || record[0] == MulticoreMx::kMxPipelinedGradientRecord) {
-        // The planner needs a mapped peer for prefetch. An adaptive return
-        // can use that mapping if the same peer lacks a UDMA endpoint.
-        // Forced UDMA experiments must still reject an unavailable path.
-        const auto transports = aclshmemi_get_state()->topo_list[edge.peer];
-        if (!(transports & ACLSHMEM_TRANSPORT_UDMA) &&
-            (record[0] != MulticoreMx::kMxAdaptiveGradientRecord || !(transports & ACLSHMEM_TRANSPORT_MTE))) {
-          AscendC::Trap();
-        }
-        AddReplicaGradientUdma<true>(dst, src, elements, edge.peer, worker, helpers, scratch, chunk, qp);
-      } else {
-        AddReplicaGradientUdma(dst, src, elements, edge.peer, worker, helpers, scratch, chunk, qp);
-      }
+      AddReplicaGradientUdma(dst, src, elements, edge.peer, worker, helpers, scratch, chunk, qp);
     }
     if (!acknowledge) return;
     PublishReplicaEpoch(done + worker * kReplicaFlagLineBytes, epoch);

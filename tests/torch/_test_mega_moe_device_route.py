@@ -32,7 +32,7 @@ from hyper_multicore.experimental import (
 from hyper_multicore._loader import query_npu_arch
 from hyper_multicore._device import device_ub_bytes
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import backend as mx_backend
-from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import replica_share_mask
+from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import HOME_PREFIX
 from hyper_multicore.modules.mega_moe.route import (
     RouteMetadata,
     _INVALID_WEIGHT_MASK,
@@ -68,10 +68,8 @@ def _check_replica_capacity_repair(device):
     ub = device_ub_bytes(device.index)
     nodes = torch.zeros(ep, dtype=torch.int32, device=device)
     edges = torch.ones((ep, ep), dtype=torch.int32, device=device)
-    for prefix, policy in ((False, "multi_owner_recenter"), (True, "multi_owner_exchange")):
-        with patch.dict(os.environ, HYPER_MULTICORE_A5_MX_REPLICA_SHARE=policy,
-                        HYPER_MULTICORE_A5_MX_LOGICAL_ROUTE="1"):
-            flags = replica_share_mask()
+    for prefix in (False, True):
+        flags = HOME_PREFIX if prefix else 0
         for breadth, percent, slots, required in ((90, 200, 2, 2), (150, 150, 3, 3), (228, 125, 5, 4), (8, 200, 2, 1)):
             counts = torch.bincount(torch.arange(4096 * 8) % breadth, minlength=ep * home)
             payload = torch.zeros((ep, 3 + ep * home), dtype=torch.int32)
@@ -90,7 +88,7 @@ def _check_replica_capacity_repair(device):
             if breadth == 8:
                 assert torch.bincount(ids[ids >= 0]).max() > 2
 
-        # The ordinary search allows two guests per expert. Four cold ranks
+        # The live limit requires more than two guests. Four cold ranks
         # can satisfy the 256-row live limit without using the 768-row floor.
         payload = torch.zeros((8, 3 + 8 * home), dtype=torch.int32)
         payload[:, 1:4] = torch.tensor([128, flags, 128], dtype=torch.int32)
@@ -105,25 +103,22 @@ def _check_replica_receive_percent(device):
     ub = device_ub_bytes(device.index)
     nodes = torch.zeros(2, device=device, dtype=torch.int32)
     edges = torch.ones((2, 2), device=device, dtype=torch.int32)
-    for parallel in (False, True):
-        for extra in (38, 0, 38):
-            # The reservation is 341. The live limit changes from 154 to 129 and back.
-            payload = torch.tensor([[0, 82 + extra, 0, 53, 9, 20 + extra, 0],
-                                    [0, 111, 0, 78, 13, 0, 20]], dtype=torch.int32, device=device)
-            wire, copies, _ = ops.bounded_replica_plan(
-                payload, nodes, edges, 0, ub, 341, 256, 1, receive_percent=133, parallel=parallel)
-            assert copies.cpu().flatten().tolist() == [-1, -1 if extra else 0]
-            loads = wire[:, 3:].cpu().reshape(2, 2, 3).sum((0, 2))
-            assert loads.sum() == 193 + extra and loads.max() <= (154 if extra else 129)
-            offsets, sizes = ops.bounded_route_offsets(
-                wire, 0, ub, 512, 256, 341, 1, parallel=parallel, receive_percent=133)
-            spec = MegaMoeSpec(local_num_tokens=82 + extra, hidden_size=512, intermediate_size=256,
-                               num_experts=6, top_k=1, initial_capacity_factor=None, receive_capacity=384,
-                               ep_size=2, ep_group=None, rank_id=0, num_cube_cores=32, auto_tokens=True)
-            counts = wire[:, 3:].cpu()
-            expected = _compute_route_metadata(counts[0], counts, None, spec, 384)
-            actual = _unpack_route_offsets(offsets, sizes, spec, 384)
-            _assert_metadata_equal(actual, expected, 512)
+    for extra in (38, 0, 38):
+        # The reservation is 341. The live limit changes from 154 to 129 and back.
+        payload = torch.tensor([[0, 82 + extra, 0, 53, 9, 20 + extra, 0],
+                                [0, 111, 0, 78, 13, 0, 20]], dtype=torch.int32, device=device)
+        wire, copies, offsets, sizes = ops.capacity_replica_route(
+            payload, nodes, edges, 0, ub, 341, 256, 1, 512, 133, 1, False)
+        assert copies.cpu().flatten().tolist() == [-1, -1 if extra else 0]
+        loads = wire[:, 3:].cpu().reshape(2, 2, 3).sum((0, 2))
+        assert loads.sum() == 193 + extra and loads.max() <= (154 if extra else 129)
+        spec = MegaMoeSpec(local_num_tokens=82 + extra, hidden_size=512, intermediate_size=256,
+                           num_experts=6, top_k=1, initial_capacity_factor=None, receive_capacity=384,
+                           ep_size=2, ep_group=None, rank_id=0, num_cube_cores=32, auto_tokens=True)
+        counts = wire[:, 3:].cpu()
+        expected = _compute_route_metadata(counts[0], counts, None, spec, 384)
+        actual = _unpack_route_offsets(offsets, sizes, spec, 384)
+        _assert_metadata_equal(actual, expected, 512)
 
 
 def test_shared_metadata_entries():

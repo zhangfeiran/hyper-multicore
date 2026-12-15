@@ -202,13 +202,14 @@ using namespace hyper_multicore::moe_route;
 int main() {
     // The two sources submit 193 tokens. Top-3 gives ceil(579 * 133 / 200) = 386.
     ReplicaRouteValidation check{256, 1022, 3, 133};
-    std::vector<int32_t> wire(18), stripe(16);
-    wire[1] = stripe[0] = 82;
-    wire[10] = stripe[8] = 111;
+    std::vector<int32_t> stripe(16);
+    stripe[0] = 82;
+    stripe[8] = 111;
     assert(check.ReceiveLimit({stripe}, 2, 8) == 386);
-    check.CheckDestination(386, {wire}, 2, 9);
+    std::vector<int32_t> header = {0, 15, 0, 0, 17, 0};
+    assert(check.Source({header}, 3, false) == 17);
     try {
-        check.CheckDestination(387, {wire}, 2, 9);
+        check.Source({header}, 3, true);
         return 1;
     } catch (const std::runtime_error&) {}
     assert(ReplicaReceiveLimit(0, 48, 200, 65536) == 0);

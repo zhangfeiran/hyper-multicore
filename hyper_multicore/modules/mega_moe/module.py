@@ -20,7 +20,7 @@ __all__ = ["MegaMoeExperts"]
 
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from functools import partial
 from typing import Any
 
@@ -51,16 +51,6 @@ from .spec import (
 from .recompute import MegaMoeRecomputeOptions
 from .transport import requested_transport
 from .schedule import resolve_compute_split, resolve_shared_stage_endpoints, validate_schedule_options
-
-
-@dataclass(frozen=True, kw_only=True)
-class _MXRouteReplayOptions(MegaMoeTuningOptions):
-    """Internal fixture for bounded home-only or fixed-placement route replays."""
-
-    dispatch_mode: str = "push"
-    route_mode: str = "bounded_device"
-    max_receive_rows: int
-    fixed_replica_experts: tuple[int, ...] | None = None
 
 
 class _InvalidExpertWeights(ValueError):
@@ -120,8 +110,6 @@ def _resolve_expert_options(precision, activation, numerics_options, tuning_opti
         tuning = replace(tuning, dispatch_mode="push" if tuning.expert_placement is not None else "pull")
     scheduler = validate_schedule_options(tuning.scheduler)
     _validate_precision_schedule(precision, scheduler)
-    if scheduler.prioritize_routed_backward and (precision != "mxfp8" or tuning.dispatch_mode != "push"):
-        raise ValueError("prioritize_routed_backward requires MXFP8 Push")
     activation_parameters = _resolve_activation_parameters(activation)
     if precision == "mxfp8":
         validate_mxfp8_activation(activation_parameters)
@@ -189,12 +177,6 @@ def _resolve_replica_options(tuning, precision, ep_group, num_experts, numerics)
     planner = tuning.expert_placement
     if planner is not None and not isinstance(planner, BasePlanner):
         raise TypeError("expert_placement must be a BasePlanner or None")
-    if isinstance(tuning, _MXRouteReplayOptions):
-        if (planner is not None or precision != "mxfp8" or tuning.dispatch_mode != "push"
-                or tuning.route_mode != "bounded_device"):
-            raise ValueError("Fixed route replay requires bounded MXFP8 Push without expert_placement")
-        if tuning.fixed_replica_experts is not None:
-            planner = HotReplicaPlanner(replica_slots_per_rank=1)
     if tuning.replica_bank not in ("shared", "dedicated"):
         raise ValueError("replica_bank must be shared or dedicated")
     if tuning.replica_bank == "dedicated" and planner is None:
@@ -221,13 +203,15 @@ def _resolve_recompute_options(recompute_options, precision, shared_intermediate
 
 
 def _resolve_route_options(tuning, precision, options):
-    """Resolve indexed routing, MX device placement or an internal replay once per executor."""
+    """Resolve indexed routing or MX device placement once per executor."""
     mode, bound = tuning.route_mode, tuning.device_route_token_bound
     options.update(route_mode=mode, device_route_token_bound=bound, local_num_tokens=_COMMUNICATION_SPLIT,
-                   max_local_num_tokens=None, max_receive_rows=None, fixed_replica_experts=None,
+                   max_local_num_tokens=None, max_receive_rows=None,
                    device_replica_planner=False)
     if mode not in ("exact", "bounded_device"):
         raise ValueError("route_mode must be exact or bounded_device")
+    if precision == "mxfp8" and options["hot_replica"] and mode != "bounded_device":
+        raise ValueError("MXFP8 HotReplica requires bounded_device route_mode")
     if mode == "exact":
         if bound is not None:
             raise ValueError("device_route_token_bound requires bounded_device route_mode")
@@ -235,7 +219,7 @@ def _resolve_route_options(tuning, precision, options):
     # pylint: disable-next=unidiomatic-typecheck
     if bound is not None and (type(bound) is not int or bound <= 0):
         raise ValueError("device_route_token_bound must be a positive integer")
-    if options["hot_replica"] or isinstance(tuning, _MXRouteReplayOptions):
+    if options["hot_replica"]:
         _resolve_bounded_placement(tuning, precision, options)
         return
     indexed = tuning.dispatch_mode == "push" and tuning.forward_dispatch_dtype == "mxfp8"
@@ -253,10 +237,6 @@ def _resolve_bounded_placement(tuning, precision, options):
     if bound is None:
         raise ValueError("Bounded MXFP8 HotReplica requires device_route_token_bound")
     options.update(local_num_tokens=_align_capacity(bound), max_local_num_tokens=bound)
-    if isinstance(tuning, _MXRouteReplayOptions):
-        options.update(max_receive_rows=tuning.max_receive_rows,
-                       fixed_replica_experts=tuning.fixed_replica_experts)
-        return
     if options["cross_node_cost"] is not None:
         raise ValueError("Bounded HotReplica does not support cross_node_cost")
     percent = options["receive_capacity_percent"]
@@ -265,18 +245,6 @@ def _resolve_bounded_placement(tuning, precision, options):
     if percent is not None and percent > 2**31 - 1:
         raise ValueError("Bounded HotReplica requires an INT32 receive_capacity_percent")
     options["device_replica_planner"] = True
-
-
-def _validate_replay_copies(copies, experts, peers):
-    """Accept only disjoint owner and guest pairs for fixed route replay."""
-    if (not isinstance(copies, tuple) or len(copies) != peers
-            or any(not isinstance(expert, int) or isinstance(expert, bool) or not -1 <= expert < experts
-                   for expert in copies)):
-        raise ValueError("fixed_replica_experts requires one logical expert ID or -1 per EP rank")
-    guests = {rank for rank, expert in enumerate(copies) if expert >= 0}
-    owners = {copies[guest] // (experts // peers) for guest in guests}
-    if not guests or len(owners) != len(guests) or guests & owners:
-        raise ValueError("Fixed replicas require distinct owners and guests with at most one edge each")
 
 
 def _minimum_replica_percent(home, slots):
@@ -306,9 +274,6 @@ def _resolve_mx_receive_bound(specification):
             percent = _minimum_replica_percent(home, slots)
             specification["receive_capacity_percent"] = percent
         specification["max_receive_rows"] = receive_limit(percent, tokens * top_k, 1)
-    copies = specification["fixed_replica_experts"]
-    if copies is not None:
-        _validate_replay_copies(copies, specification["num_experts"], specification["ep_size"])
     rows = specification["max_receive_rows"]
     if not isinstance(rows, int) or isinstance(rows, bool) or not 0 < rows <= 2**31 - _COMMUNICATION_SPLIT:
         raise ValueError("MXFP8 receive capacity must fit INT32 after tile alignment")
@@ -346,7 +311,6 @@ def _expert_specification(
     """Bind validated constructor options into immutable execution choices."""
     specification = {
         'recompute': recompute,
-        "prioritize_routed_backward": scheduler.prioritize_routed_backward,
         "hidden_size": hidden_size,
         "intermediate_size": intermediate_size,
         "num_experts": num_experts,
@@ -458,7 +422,7 @@ class MegaMoeExperts(MulticoreModule):
             tuning_options: Public experimental tuning controls, imported from
                 ``hyper_multicore.experimental``. None selects the default policy.
                 Options are validated and copied into the instance configuration.
-                An expert_placement planner enables A3/A5 BF16 or A5 MXFP8 Push
+                An expert_placement planner enables A3 BF16 or A5 bounded MXFP8 Push
                 expert replicas on a multi-rank EP group. A3 BF16 Pull requires
                 a wheel with runtime-row GET support.
 
@@ -472,7 +436,8 @@ class MegaMoeExperts(MulticoreModule):
             tuning, scheduler, precision, shared_intermediate_size,
         )
         indexed_push = tuning.dispatch_mode == "push" and tuning.forward_dispatch_dtype == "mxfp8"
-        planner, ep_size, placement_options = _resolve_replica_options(tuning, precision, ep_group, num_experts, numerics)
+        planner, ep_size, placement_options = _resolve_replica_options(
+            tuning, precision, ep_group, num_experts, numerics)
         recompute = _resolve_recompute_options(recompute_options, precision, shared_intermediate_size)
         transport, indexed, dispatch_dtype, backward_dtype = _resolve_dispatch_options(
             tuning, precision, numerics, recompute, indexed_push,
@@ -483,7 +448,7 @@ class MegaMoeExperts(MulticoreModule):
             shared_intermediate_size, shared_stage_endpoints, compute_split, shared_compute_split,
             transport, indexed, dispatch_dtype, backward_dtype, indexed_push,
         )
-        replica_runtime = planner is not None or isinstance(tuning, _MXRouteReplayOptions)
+        replica_runtime = planner is not None
         if precision == 'mxfp8' and replica_runtime:
             if (compute_split is not None or shared_intermediate_size is not None or indexed
                     or recompute.permute or recompute.activation

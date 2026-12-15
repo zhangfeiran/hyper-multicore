@@ -122,7 +122,6 @@ class MegaMoeSchedulerOptions:
             Vector ``swiglu_grad_quant`` currently supports MXFP8 backward.
     """
     policy: str | None = None
-    prioritize_routed_backward: bool = False
     queue_ready_lookahead: int = 8
     batch_experts: bool | None = None
     nominal_schedule: bool | None = None
@@ -173,9 +172,10 @@ class MegaMoeTuningOptions:
             ceiling times Top-K, aligned to 128 rows. HotReplica also applies its receive
             percentage to the reservation. It targets the current group load first and
             can raise the target for K64 cuts without exceeding the reservation.
-        expert_placement: None keeps experts on their home ranks. MXFP8 Push accepts the
-            built-in HotReplicaPlanner with FP32 weight gradients. With bounded_device it
-            requires an explicit token ceiling. Set receive_capacity_percent to infer the
+        expert_placement: None keeps experts on their home ranks. Ascend910_93 BF16 uses
+            a host planner. Ascend950 MXFP8 Push requires the built-in HotReplicaPlanner,
+            FP32 weight gradients, bounded_device and an explicit token ceiling.
+            Set receive_capacity_percent to infer the
             guest slots per rank, or replica_slots_per_rank to infer the percentage.
             Setting both fixes both budgets. Device placement uses FIFO replica queues.
         replica_bank: "shared" leases one compatible bank across serial layers.

@@ -16,24 +16,24 @@
 from dataclasses import dataclass, replace
 from typing import Any
 from hyper_multicore.modules.mega_moe.numerics import validate_mxfp8_activation
-from hyper_multicore.scheduler.config import (EVENT_INVALID_ID, TaskAiCoreType, TaskDescC, TaskSplitValue, TaskType,
+from hyper_multicore.scheduler.config import (TaskSplitValue,
     init_task_split_value, configure_ready_handshake, validate_runtime_config)
 from hyper_multicore.scheduler.graph import ComputeGraph, OperatorNode, OpType, TensorSpec, SplitSpec
 from hyper_multicore.scheduler.runtime import allocate_runtime_config
 from hyper_multicore.scheduler.scheduler import revise_task_queue
+from hyper_multicore.scheduler.worker_queues import WAIT_HEAD
 from hyper_multicore.tasks.alltoall import AllToAllFillConfig, AllToAllType
 from hyper_multicore.tasks.gmm_mxfp8 import (MX_GMM_LAYOUTS, MX_GMM_TASK_TYPE,
                                             Mxfp8GmmFillConfig, serialize_mx_gmm_descriptors)
 from hyper_multicore.tasks.replica_quantization_mxfp8 import (MX_QUANT_TASK, MX_SWIGLU_TASK, MX_SWIGLU_GRAD_TASK,
     Mxfp8QuantFillConfig, serialize_mx_quant_descriptors)
 from hyper_multicore.tasks.activation import encode_activation_bound
-from hyper_multicore.tasks.utils import add_dynamic_data, add_terminate, advance_tsv_vector_only
+from hyper_multicore.tasks.utils import add_dynamic_data, add_terminate
 from .row_waves import (add_dispatch_tails, bind_guest_bands, expand_row_waves, group_combine_credits,
                         order_dispatch_tails, stripe_local_bands)
 from ...spec import MegaMoeSpec, expert_event_layout
 from ...probability import ProbabilityLayout, probability_stride
 from ...task_options import MegaMoeTransportPayload
-from hyper_multicore.scheduler.worker_queues import WAIT_HEAD
 from .replica_schedule import REPLICA_HELPERS, TWO_EXPERT_PIPELINE, configure_expert_queues
 
 _PACKED_DISPATCH_ROW_OFFSETS = 1 << 5
@@ -104,10 +104,11 @@ def _add_transport(graph: ComputeGraph, specs: dict[int, TensorSpec], *, forward
             fill.event_group = specs[1].shape[0]
 
 
-def _buffer_specs(spec: MegaMoeSpec, forward: bool, guests: bool, gradient_helpers: bool) -> dict[int, TensorSpec]:
+def _buffer_specs(spec: MegaMoeSpec, forward: bool) -> dict[int, TensorSpec]:
     """Define logical buffer positions for the selected MX graph direction."""
     h, width, rows, experts = spec.hidden_size, spec.intermediate_size, spec.routed_slots, spec.local_experts
-    count = (27 if forward else 33) + (5 if guests else 0) + (3 if gradient_helpers else 0)
+    # Five guest weight ports in both phases, three extra return ports in backward.
+    count = 32 if forward else 41
     result = {index: TensorSpec(f'buffer_{index}', [rows, h], index, dtype_size=1) for index in range(count)}
     ordinary = ({0: h, 2: h, 7: 2 * width, 11: h, 12: h} if forward
                 else {0: h, 2: h, 6: h, 8: width, 9: 2 * width, 12: h, 13: h, 18: 2 * width})
@@ -147,133 +148,47 @@ def _mx_gradient_ready_events(cfg: Any, experts: int, cubes: int) -> tuple:
     return tuple(tuple(group[0] for group in projection) for projection in events)
 
 
-def _dx_join_event(values):
-    # Terminate uses Combine + 1, and peer readiness starts at Combine + 3.
-    return values.all_event_num + 2
-
-
-class _JoinExpertDx:
-    """Publish one credit for each complete expert dX."""
-
-    @staticmethod
-    def fill(cfg, op, values):
-        event = _dx_join_event(values)
-        cfg.all_event_num_triggers[event] = op.task_num
-        for expert in range(op.task_num):
-            index = values.pre_task_num + expert
-            cfg.all_tasks[index] = TaskDescC(
-                task_type=TaskType.TASK_BEGIN_TASK_GRAPH,
-                task_aicore_type=TaskAiCoreType.TASK_AICORE_VECTOR,
-                dependent_event=values.pre_pre_event_num + expert + 1, trigger_event=event,
-                task_index=expert, task_split_num=op.task_num, task_split_value=1,
-            )
-            cfg.vector_task_indices[values.pre_vector_task_num + expert] = index
-        cfg.task_index_num[1] += op.task_num
-        advance_tsv_vector_only(values, op.task_num)
-
-
-def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
-                       home_experts: int | None = None, gradient_helpers: bool = False,
-                       row_only_input: bool = False, packed_input: bool = False,
-                       packet_row_offsets: bool = False, packet_fold_empty: bool = False,
-                       local_compute: bool = False, row_waves: bool = False, split_input: bool = False,
-                       split_activation: bool = False, wave_lookahead: bool = False,
-                       direct_workers: bool = False, ready_head: bool = False,
-                       local_empty: bool = False, guest_bands: bool = False, home_prefix: bool = False,
-                       home_output: bool = False, split_dx: bool = False, interleave_guest: bool = False,
-                       local_stripes: str = 'off', put: str = 'off', peer_drain: bool = False,
-                       reserve_return: bool = False, rotate_cubes: bool = False,
-                       independent_dx: bool = False,
-                       early_heads: int = 0) -> MXFP8Runtime:
-    """Wire per-expert dependencies; preserve adopted math, transport and task boundaries."""
+def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool, home_experts: int, guest_bands: bool,
+                       stripe: bool, row_only_input: bool = False, packed_input: bool = False) -> MXFP8Runtime:
+    """Lower the bounded Push schedule. Segmented Dispatch uses whole experts."""
+    if (spec.architecture != 3510 or spec.transport_engine != 'udma' or spec.dispatch_mode != 'push'
+            or not spec.device_replica_planner or spec.max_receive_rows is None
+            or spec.partial_weight_grad_dtype != 'float32'):
+        raise ValueError("MX replicas require bounded Ascend950 UDMA Push with FP32 TN outputs")
+    if guest_bands and (spec.ready_depth or spec.dispatch_split < spec.local_num_tokens or
+                        spec.schedule_policy not in ('auto', TWO_EXPERT_PIPELINE)):
+        raise ValueError("Ordered guest bands require unsplit FIFO Dispatch")
+    gradient_helpers = not forward
+    activation_first = gradient_helpers and spec.schedule_policy in ('auto', TWO_EXPERT_PIPELINE)
+    independent_dx = activation_first and not spec.ready_depth
+    backward_bands = not forward and guest_bands
+    home_output = forward and guest_bands and spec.combine_split >= spec.local_num_tokens
+    peer_drain = (guest_bands and spec.combine_split >= spec.local_num_tokens and spec.apply_probs_before_fc2
+                  and spec.local_num_tokens * max(4, 2 * spec.hidden_size) <= (1 << 28))
+    early_heads = 2 if forward and guest_bands and home_experts >= 2 else 0
+    put_flags = _STRIPED_PUT | _RESERVE_REPLICA_QPS
+    packet_options = (_PACKED_DISPATCH_ROW_OFFSETS | _PACKED_DISPATCH_EMPTY_CREDITS) if packed_input else 0
     activation_parameters = spec.activation_parameters
     validate_mxfp8_activation(activation_parameters)
-    if local_compute and (spec.ep_size != 1 or spec.rank_id != 0 or spec.dispatch_mode != "push"
-                          or home_experts is not None or spec.device_replica_planner or gradient_helpers
-                          or spec.prioritize_routed_backward or packed_input or not spec.apply_probs_before_fc2):
-        raise ValueError("Local MX compute requires already dispatched, weighted rows without replicas")
     clamp_bits = encode_activation_bound(activation_parameters.clamp_limit, name="clamp_limit")
-    if home_experts is not None and not 0 < home_experts < spec.local_experts:
+    if not 0 < home_experts < spec.local_experts:
         raise ValueError("An MX replica graph requires an original home bank and guest slots")
-    if gradient_helpers and (forward or home_experts is None or spec.partial_weight_grad_dtype != "float32"
-                             or spec.dispatch_mode != 'push'):
-        raise ValueError("MX gradient return requires guest slots and FP32 TN output")
     if row_only_input and not forward:
         raise ValueError("Row-only input quantization requires an MX forward graph")
-    if packed_input and (not row_only_input or spec.dispatch_mode != "push"):
+    if packed_input and not row_only_input:
         raise ValueError("Packed native input requires a row-only MX Push forward graph")
-    if packet_row_offsets and not packed_input:
-        raise ValueError("Row offsets require packed MXFP8 Dispatch")
-    if packet_fold_empty and not packed_input:
-        raise ValueError("Empty credit folding requires packed MXFP8 Dispatch")
-    if local_empty and (spec.architecture != 3510 or spec.dispatch_mode != "push" or
-                        spec.transport_engine != "udma" or not spec.device_replica_planner or
-                        home_experts is None or spec.dispatch_split < spec.local_num_tokens):
-        raise ValueError("Local empty Dispatch requires one A5 UDMA Push task per device replica slot and peer")
-    if put not in ('off', 'stripe') or (put == 'stripe' and (
-            spec.architecture != 3510 or local_compute or spec.dispatch_mode != 'push'
-            or spec.transport_engine != 'udma')):
-        raise ValueError("MX striped PUT requires Ascend950 UDMA Push")
-    put_flags = _STRIPED_PUT | (_RESERVE_REPLICA_QPS if home_experts is not None else 0)
-    packet_options = _PACKED_DISPATCH_ROW_OFFSETS if packet_row_offsets else 0
-    if packet_fold_empty:
-        packet_options |= _PACKED_DISPATCH_EMPTY_CREDITS
-    activation_first = gradient_helpers and spec.schedule_policy in ('auto', TWO_EXPERT_PIPELINE)
-    if independent_dx and (not activation_first or spec.architecture != 3510 or spec.ready_depth):
-        raise ValueError('Independent dX requires the A5 replica activation-first FIFO')
     values = _MXTaskValues(tp=1, ep=spec.ep_size, seq_size=spec.local_num_tokens,
                            all_expert_num=spec.num_experts, top_k=spec.top_k,
                            compute_stages=4 if forward else 6, dispatch_mode=spec.dispatch_mode)
-    specs = _buffer_specs(spec, forward, home_experts is not None, gradient_helpers)
+    specs = _buffer_specs(spec, forward)
     if packed_input:
         specs[0].dtype_size = specs[2].dtype_size = 1
     graph, gmms, quants = ComputeGraph(), [], []
-    if not local_compute:
-        _add_transport(graph, specs, forward=forward, dispatch_split=spec.dispatch_split, combine_split=spec.combine_split)
+    _add_transport(graph, specs, forward=forward, dispatch_split=spec.dispatch_split, combine_split=spec.combine_split)
     probability_port = len(specs) if spec.apply_probs_before_fc2 else 0
-    stride = probability_stride(spec) if probability_port and not local_compute else 0
+    stride = probability_stride(spec) if probability_port else 0
     h, width, capacity, cubes = spec.hidden_size, spec.intermediate_size, spec.receive_capacity, spec.num_cube_cores
-    prioritize_routed = (spec.prioritize_routed_backward and not forward and home_experts is None
-                         and spec.dispatch_mode == 'push')
-    if split_input and (not row_waves or not forward):
-        raise ValueError("MX input waves require the forward projection pipeline")
-    if wave_lookahead and not (split_input or split_activation):
-        raise ValueError("MX vector waves require paired quantization and activation tasks")
-    if split_activation and (forward or row_waves or spec.architecture != 3510 or local_compute or
-                             spec.dispatch_mode != 'push' or not (activation_first or prioritize_routed)):
-        raise ValueError("MX dY waves require an A5 Push activation-first or dX-first backward")
-    if row_waves and (spec.architecture != 3510 or spec.dispatch_mode != 'push' or local_compute or
-                      spec.schedule_policy not in ('auto', TWO_EXPERT_PIPELINE) or not (forward or prioritize_routed)):
-        raise ValueError("MX row waves require the A5 Push pipeline and full dX priority in backward")
-    if direct_workers and (
-            not wave_lookahead or not spec.device_replica_planner or spec.max_receive_rows is None
-            or home_experts is None or spec.transport_engine != 'udma'
-            or not (forward or activation_first)):
-        raise ValueError("MX direct workers require the bounded replica pipeline with paired vector waves")
-    if guest_bands and (not direct_workers or spec.ready_depth or spec.dispatch_mode != 'push' or
-                        not (split_input if forward else split_activation)):
-        raise ValueError("Guest bands require paired FIFO direct workers with A5 Push")
-    if home_prefix and (not guest_bands or local_empty or interleave_guest or local_stripes not in ('off', 'combine')
-                        or spec.dispatch_split < spec.local_num_tokens):
-        raise ValueError("Home prefixes require a single unstriped FIFO Dispatch with guest bands")
-    if home_output and (not forward or not guest_bands or interleave_guest or spec.combine_split < spec.local_num_tokens):
-        raise ValueError("Home output waves require unsplit forward Combine with ordered guest bands")
-    if peer_drain and (not guest_bands or spec.combine_split < spec.local_num_tokens
-                       or spec.local_num_tokens * max(4, 2 * spec.hidden_size) > (1 << 28)
-                       or interleave_guest or local_empty
-                       or not spec.apply_probs_before_fc2 or (forward and not home_output)):
-        raise ValueError("Peer drain requires unsplit ordered MX Combine with two final guest bands")
-    if split_dx and (forward or not guest_bands or not activation_first):
-        raise ValueError("Two dX deliveries require the activation-first backward with guest bands")
-    if interleave_guest and (not forward or not guest_bands or spec.local_experts < 4):
-        raise ValueError("Interleaving requires a forward guest with two independent bands and three or more homes")
-    if local_stripes not in ('off', 'dispatch', 'combine', 'both'):
-        raise ValueError("MX local stripes must be off, dispatch, combine or both")
-    if local_stripes != 'off' and (not guest_bands or interleave_guest or local_empty):
-        raise ValueError("Local stripes require ordinary Push guest bands with explicit credits")
-    if reserve_return and (forward or not gradient_helpers or not direct_workers):
-        raise ValueError("Reserved return workers require the direct MX replica backward")
-    vectors = cubes - REPLICA_HELPERS if direct_workers else 2 * cubes
+    vectors = cubes - REPLICA_HELPERS if guest_bands else 2 * cubes
     glist, gtable, qtable = (6, 25, 26) if forward else (19, 31, 32)
     types = {MX_QUANT_TASK: OpType.QUANTIZE, MX_SWIGLU_TASK: OpType.SWIGLU_QUANT,
              MX_SWIGLU_GRAD_TASK: OpType.SWIGLU_GRAD_QUANT}
@@ -288,7 +203,7 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
 
     def _gmm(name, layout, dims, inputs, output, scales, projection=None):
         guest_weights = None
-        if home_experts is not None and projection is not None:
+        if projection is not None:
             first = 27 if forward else 33
             position = first + 2 * projection
             guest_weights = (home_experts, position, position + 1, first + 4)
@@ -312,68 +227,41 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
         _gmm('dw1', 'TN', (h, 2 * width, capacity), [17, 27], 18, (30, 28))
         _gmm('dx', 'NT', (capacity, h, 2 * width), [10, 11], 12, (26, 29), projection=0)
         order = ['dispatch', 'quant_dy', 'dw2', 'da', 'swiglu_grad_quant', 'dw1', 'dx', 'combine']
-    if local_compute:
-        order = order[1:-1]
-    if prioritize_routed:
-        order = ['dispatch', 'quant_dy', 'da', 'swiglu_grad_quant', 'dx', 'combine']
-        # Combine owns its fixed, cross-rank credit. Advancing the per-expert
-        # cursor here would let the last dW producer signal that same event.
-        graph.get_op('combine').fill_config.advance = 'vector_only'
-        graph.add_op(OperatorNode(
-            name='join_dx', op_type=OpType.BARRIER, inputs=[], outputs=[], param_positions=[],
-            split_value=1, split_spec=SplitSpec(None, lambda tsv: tsv.single_rank_expert_num),
-            tiling_position=-1, fill_config=_JoinExpertDx(),
-        ))
-        graph.add_edge('dx', 'join_dx')
-        graph.add_edge('join_dx', 'dw2')
-        graph.add_edge('join_dx', 'dw1')
     for left, right in zip(order, order[1:]):
         if activation_first and right == 'da':
             left = 'quant_dy'
         graph.add_edge(left, right)
     graph.propagate_splits(values)
-    projections = ('up', 'swiglu_quant', 'down') if forward else ('da', 'swiglu_grad_quant', 'dx')
-    waves = dict(zip(projections, (0, 1, 2))) if row_waves else {}
-    if split_input:
-        waves['quant_x'] = -1
-    if split_activation:
-        waves = {'quant_dy': -1, 'da': 0, 'swiglu_grad_quant': 1}
-        if split_dx:
-            waves['dx'] = 2
+    waves = {}
+    if guest_bands:
+        order = ('quant_x', 'up', 'swiglu_quant', 'down') if forward else ('quant_dy', 'da', 'swiglu_grad_quant', 'dx')
+        waves = dict(zip(order, range(-1, 3)))
     tasks = 1 + sum(op.task_num * (2 if op.name in waves else 1) for op in graph.topological_sort())
     if guest_bands:
         tasks += 2 * spec.ep_size
-    if early_heads not in (0, 1, 2) or early_heads and (
-            not forward or not home_prefix or early_heads >= spec.local_experts or spec.ep_size < 2):
-        raise ValueError("Early heads require FIFO forward home prefixes and enough home slots")
     tasks += early_heads * (spec.ep_size - 1)
     stripes = {}
-    if local_stripes != 'off':
+    if guest_bands:
         # The two guest transfers are separate messages. A source sends at
         # most seq_size unique tokens to any one expert, including a guest.
         rows = 128 * max(1, (values.seq_size + 1023) // 1024)
         count = (values.seq_size + rows - 1) // rows
         if count > 1:
-            stripes = {name: count for name in ('dispatch', 'combine') if local_stripes in (name, 'both')}
+            stripes = {'combine': count}
             tasks += len(stripes) * (spec.local_experts + 1) * (count - 1)
     event_capacity, _ = expert_event_layout(spec.num_experts, spec.ep_size, 'mxfp8')
     cfg = allocate_runtime_config(tasks, event_capacity, spec.local_experts, num_workers=2 * cubes)
     init_task_split_value(values)
     values.rank_id = spec.rank_id
     dw2_start = 0
+    dy_fences = []
     dw1_start = 0
-    event_bases = {}
-    dx_join_tasks = range(0)
-    dispatch_vectors = 0 if local_compute else graph.get_op('dispatch').task_num
+    dispatch_vectors = graph.get_op('dispatch').task_num
     combine_vector_start = 0
     for op in graph.topological_sort():
         start = values.pre_task_num
         if op.name == 'combine':
             combine_vector_start = values.pre_vector_task_num
-        if prioritize_routed:
-            event_bases[op.name] = values.pre_event_num
-            if op.predecessors and op.name not in ('dw1', 'dw2'):
-                values.pre_pre_event_num = event_bases[op.predecessors[0].name]
         op.fill_config.fill(cfg, op, values)
         if op.name in waves:
             if isinstance(op.fill_config, Mxfp8GmmFillConfig):
@@ -381,13 +269,10 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
                 op.fill_config.diagnostic_waves = 2
             stage = waves[op.name]
             expand_row_waves(cfg, op, values, stage, quants if stage in (-1, 1) else gmms,
-                             split_input=split_input or split_activation, split_activation=split_activation)
-            if split_activation and stage == -1:
+                             backward=backward_bands)
+            if backward_bands and stage == -1:
                 dy_fences = [cfg.all_tasks[start + offset].trigger_event
                              for offset in range(0, op.task_num, vectors)]
-        if local_compute and op.name in ('quant_x', 'quant_dy'):
-            for index in range(start, values.pre_task_num):
-                cfg.all_tasks[index].dependent_event = EVENT_INVALID_ID
         if stride and (op.name == 'dispatch' or (op.name == 'combine' and not forward)):
             payload = (MegaMoeTransportPayload.TOKENS_WITH_PROBABILITIES if op.name == 'dispatch'
                        else MegaMoeTransportPayload.TOKENS_WITH_PROBABILITY_GRADIENTS)
@@ -403,31 +288,18 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
                 task.outputs[1] = descriptor
                 task.num_outputs = 2
                 task.extra_value_1 |= int(payload)
-        if put == 'stripe' and op.name in ('dispatch', 'combine'):
+        if stripe and op.name in ('dispatch', 'combine'):
             for index in range(start, values.pre_task_num):
                 cfg.all_tasks[index].extra_value_1 |= put_flags
         if packet_options and op.name == 'dispatch':
             for index in range(start, values.pre_task_num):
                 cfg.all_tasks[index].extra_value_1 |= packet_options
-        if local_empty and op.name == 'dispatch':
-            # The reverse transfer sizes are the counts received from each source.
-            # The self task accounts for skipped remote credits on its own event.
-            if op.task_num != spec.num_experts:
-                raise ValueError("Local empty Dispatch requires a single fragment")
-            for index in range(start, values.pre_task_num):
-                cfg.all_tasks[index].extra_value_0 = 15 if forward else 16
         if guest_bands:
-            bind_guest_bands(cfg, op, values, split_output=forward or split_dx,
-                             home_prefix=home_prefix, home_output=home_output)
+            bind_guest_bands(cfg, op, values, home_output=home_output)
         if early_heads and op.name == 'dispatch':
             add_dispatch_tails(cfg, op, values, early_heads)
         if op.name in stripes:
             stripe_local_bands(cfg, op, values, rows, stripes[op.name])
-        if prioritize_routed and op.name in ('dw1', 'dw2'):
-            for index in range(start, values.pre_task_num):
-                cfg.all_tasks[index].dependent_event = _dx_join_event(values)
-        if op.name == 'join_dx':
-            dx_join_tasks = range(start, values.pre_task_num)
         if activation_first and op.name == 'dw2':
             dw2_start = start
         if independent_dx and op.name == 'dw1':
@@ -438,15 +310,15 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
             # feeds dW1. Only the gradient return needs all TN producers.
             for offset in range(op.task_num):
                 dx = cfg.all_tasks[start + offset]
-                expert = offset // (cubes * (1 + split_dx))
+                expert = offset // (cubes * (1 + backward_bands))
                 dw1 = cfg.all_tasks[dw1_start + expert * cubes + offset % cubes]
                 if not dw1_start or dx.dependent_event != dw1.trigger_event:
                     raise ValueError('Independent dX requires a matching TN producer per expert')
                 dx.dependent_event = dw1.dependent_event
-        if split_activation and op.name == 'dw2' and activation_first:
+        if backward_bands and op.name == 'dw2' and activation_first:
             for offset in range(op.task_num):
                 cfg.all_tasks[start + offset].dependent_event = dy_fences[2 * (offset // cubes) + 1]
-        if split_activation and op.name == 'da':
+        if backward_bands and op.name == 'da':
             # Each dA consumes its own quantized rows, independently of dW2.
             for offset in range(op.task_num):
                 cfg.all_tasks[start + offset].dependent_event = dy_fences[offset // cubes]
@@ -455,73 +327,57 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
             # on dW2 for return helpers while SwiGLU can start as dW2 runs.
             for offset in range(op.task_num):
                 cfg.all_tasks[start + offset].dependent_event = cfg.all_tasks[dw2_start + offset].dependent_event
-    if prioritize_routed:
-        values.pre_pre_event_num = values.all_event_num - 1
-        values.pre_event_num = values.all_event_num
-    if not local_compute:
-        combine = graph.get_op('combine')
-        add_terminate(cfg, values, combine.task_num)
-        # RATR reorders only the original rectangular peer table. Appended
-        # guest pieces have already been ordered by bind_guest_bands.
-        base_combine = spec.num_experts if guest_bands else combine.task_num
-        revise_task_queue(cfg, values, dispatch_vectors, combine_vector_start - dispatch_vectors, base_combine)
-        if early_heads:
-            order_dispatch_tails(cfg, spec, early_heads)
+    combine = graph.get_op('combine')
+    add_terminate(cfg, values, combine.task_num)
+    # RATR reorders only the original rectangular peer table. Appended
+    # guest pieces have already been ordered by bind_guest_bands.
+    base_combine = spec.num_experts if guest_bands else combine.task_num
+    revise_task_queue(cfg, values, dispatch_vectors, combine_vector_start - dispatch_vectors, base_combine)
+    if early_heads:
+        order_dispatch_tails(cfg, spec, early_heads)
     add_dynamic_data(cfg, values, glist)
     cfg.task_num = sum(op.task_num for op in graph.topological_sort())
     cfg.atomic_add_values[0] = 1
     configure_ready_handshake(cfg, values)
     validate_runtime_config(cfg, values, cubes)
-    cfg = configure_expert_queues(cfg, graph, spec, forward=forward, mx_gradient_helpers=gradient_helpers,
-                                  mx_activation_first=activation_first, dx_join_tasks=dx_join_tasks,
-                                  local_compute=local_compute, row_waves=row_waves, wave_lookahead=wave_lookahead,
-                                  direct_workers=direct_workers, interleave_guest=interleave_guest,
-                                  local_stripes=bool(stripes), reserve_return=reserve_return)
-    if put == 'stripe':
-        cfg.schedule_info.update(mx_put=put, mx_second_qp=5 if home_experts is not None else 1)
+    cfg = configure_expert_queues(cfg, graph, spec, forward=forward, activation_first=activation_first,
+                                  guest_bands=guest_bands, local_stripes=bool(stripes))
+    if stripe:
+        cfg.schedule_info.update(mx_put='stripe', mx_second_qp=5)
     if peer_drain:
         group_combine_credits(cfg, spec, forward=forward)
     if stripes:
         cfg.schedule_info['mx_local_stripes'] = stripes
-    if local_empty:
-        cfg.schedule_info['mx_local_empty_dispatch'] = True
     if guest_bands:
-        cfg.schedule_info['mx_guest_bands'] = True
+        cfg.schedule_info.update(mx_guest_bands=True, mx_home_prefix=True)
     if early_heads:
         cfg.schedule_info['mx_early_heads'] = early_heads
-    if home_prefix:
-        cfg.schedule_info['mx_home_prefix'] = True
     if home_output:
         cfg.schedule_info['mx_home_output'] = True
-    if split_dx:
+    if backward_bands:
         cfg.schedule_info['mx_guest_dx_bands'] = True
     if independent_dx:
         cfg.schedule_info['mx_dx_from_activation'] = True
-    if ready_head:
-        if (spec.architecture != 3510 or spec.dispatch_mode != 'push' or spec.transport_engine != 'udma'
-                or local_compute or not cfg.ready_event or any(q.ready_depth for q in cfg.worker_queues)):
-            raise ValueError('MX admission interval requires A5 UDMA Push FIFO queues')
+    if not spec.ready_depth:
+        if not cfg.ready_event or any(q.ready_depth for q in cfg.worker_queues):
+            raise ValueError('MX admission interval requires FIFO queues')
         for queue in cfg.worker_queues:
             queue.wait_mode = WAIT_HEAD
             queue.poll_interval_us = 5
         cfg.schedule_info['mx_ready_head_us'] = 5
-    if rotate_cubes:
-        if spec.architecture != 3510:
-            raise ValueError('MX Cube rotation requires A5')
-        # Blaze starts each independent matrix at logical lane zero. Vary
-        # the physical holder of that lane without changing a tile or the
-        # ordering of any worker queue. TN already rotates on the device.
-        for record in gmms:
-            if record.layout != MX_GMM_LAYOUTS['TN']:
-                expert = record.group_list_offset // 8
-                second = (record.flags >> 2) == 2
-                shift = (2 * expert + int(record.n == h) + 4 * second) * record.cube_count // 8
-                record.cube_index = (record.cube_index - shift) % record.cube_count
-        cfg.schedule_info['mx_rotate_cubes'] = True
+    # Blaze starts each independent matrix at logical lane zero. Vary
+    # the physical holder of that lane without changing a tile or the
+    # ordering of any worker queue. TN already rotates on the device.
+    for record in gmms:
+        if record.layout != MX_GMM_LAYOUTS['TN']:
+            expert = record.group_list_offset // 8
+            second = (record.flags >> 2) == 2
+            shift = (2 * expert + int(record.n == h) + 4 * second) * record.cube_count // 8
+            record.cube_index = (record.cube_index - shift) % record.cube_count
+    cfg.schedule_info['mx_rotate_cubes'] = True
     gradient_ready = _mx_gradient_ready_events(cfg, spec.local_experts, cubes) if gradient_helpers else ()
     native_operator = 'HyperMegaMoeMxfp8' if forward else 'HyperMegaMoeMxfp8Grad'
-    extra = (2 + int(local_compute and not forward)) if probability_port else 0
-    schedule = 'local' if local_compute else 'QP1'
+    extra = 2 if probability_port else 0
     return MXFP8Runtime(graph, cfg, serialize_mx_gmm_descriptors(gmms),
                         serialize_mx_quant_descriptors(quants), len(specs) + extra,
-                        f'{spec.schedule_policy}/{schedule}', native_operator, gradient_ready)
+                        f'{spec.schedule_policy}/QP1', native_operator, gradient_ready)

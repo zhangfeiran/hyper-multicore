@@ -292,7 +292,7 @@ __aicore__ inline void WaitMxProjectionWeight(const Task& task, const MxGmmDescr
     AscendC::Trap();
   }
   const uint64_t bytes = launch->buffer_bytes[port];
-  if (bytes != sizeof(MxWeightReady) && !IsMxDeviceWeight(bytes, port)) AscendC::Trap();
+  if (!IsMxDeviceWeight(bytes, port)) AscendC::Trap();
   const auto info = reinterpret_cast<const __gm__ MxWeightReady *>(inputs[port]);
   const uint64_t epoch = info->epoch, home = info->home, slots = info->slots;
   const uint64_t expert = r.group_list_offset / sizeof(int64_t);
@@ -303,7 +303,7 @@ __aicore__ inline void WaitMxProjectionWeight(const Task& task, const MxGmmDescr
   }
   const uint64_t base = info->ready[(weight - first) / 2];
   if (base == 0 || base % 64) AscendC::Trap();
-  const uint32_t parts = bytes == sizeof(MxWeightReady) ? 1 : kMxReplicaHelpers;
+  const uint32_t parts = kMxReplicaHelpers;
   for (uint32_t part = 0; part < parts; ++part) {
     const uint64_t address = base + ((expert - home) * parts + part) * 64;
     auto value = reinterpret_cast<__gm__ volatile int32_t*>(address);

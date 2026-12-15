@@ -9,10 +9,9 @@ from unittest.mock import patch
 import pytest
 
 from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions
-from hyper_multicore.experimental import HotReplicaPlanner, MegaMoeSchedulerOptions, MegaMoeTuningOptions
+from hyper_multicore.experimental import HotReplicaPlanner, MegaMoeTuningOptions
 from hyper_multicore.modules.mega_moe import module
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import launch_contract
-from hyper_multicore.modules.mega_moe.module import _MXRouteReplayOptions
 from hyper_multicore.modules.mega_moe.spec import _initial_receive_capacity
 from tests.common.native_sources import native_source
 
@@ -43,16 +42,12 @@ def test_device_replica_test_controls_are_not_public(name):
         MegaMoeTuningOptions(**{name: 1})
 
 
-@pytest.mark.parametrize("placement", [None, HotReplicaPlanner(), HotReplicaPlanner(receive_capacity_percent=200)])
-def test_exact_push_keeps_dynamic_storage_with_or_without_placement(placement):
-    """A host planner can still use an explicit percentage with dynamic storage."""
-    with closing(_mx_experts(MegaMoeTuningOptions(dispatch_mode="push", expert_placement=placement))) as layer:
+def test_mx_host_placement_is_rejected_before_resource_binding():
+    with closing(_mx_experts(MegaMoeTuningOptions(dispatch_mode="push"))) as layer:
         spec, replica = _resolved(layer)
-        assert spec["route_mode"] == "exact" and spec["auto_tokens"]
-        assert spec["hot_replica"] == (placement is not None)
-        assert not spec["device_replica_planner"]
-        assert spec["max_receive_rows"] is None and spec["max_local_num_tokens"] is None
-        assert replica == (placement is not None)
+        assert not replica and spec["max_receive_rows"] is None
+    with pytest.raises(ValueError, match="bounded_device"):
+        _mx_experts(MegaMoeTuningOptions(dispatch_mode="push", expert_placement=HotReplicaPlanner()))
 
 
 @pytest.mark.parametrize("bound, planner, error", [
@@ -107,20 +102,6 @@ def test_bounded_mx_does_not_plan_against_padded_storage():
         assert _initial_receive_capacity(spec) == 1408
 
 
-@pytest.mark.parametrize("copies", [None, (-1, -1, -1, 0)])
-def test_internal_route_replay_keeps_its_absolute_limit(copies):
-    """Preserve the internal fixed and home-only replay modes."""
-    tuning = _MXRouteReplayOptions(
-        device_route_token_bound=128, max_receive_rows=2400, fixed_replica_experts=copies,
-    )
-    with closing(_mx_experts(tuning)) as layer:
-        spec, replica = _resolved(layer)
-        assert spec["fixed_replica_experts"] == copies
-        assert spec["hot_replica"] == (copies is not None)
-        assert spec["max_receive_rows"] == 2400 and not spec["device_replica_planner"]
-        assert replica
-
-
 def test_bounded_replica_push_keeps_fifo():
     """Explicit replica workers must not inherit indexed transport or priority lookahead."""
     with patch.object(module, "_resolve_ep_size", return_value=48):
@@ -130,8 +111,7 @@ def test_bounded_replica_push_keeps_fifo():
                 apply_probs_before_fc2=True, partial_weight_grad_dtype="float32"),
             tuning_options=MegaMoeTuningOptions(
                 route_mode="bounded_device", device_route_token_bound=4096,
-                expert_placement=HotReplicaPlanner(replica_slots_per_rank=1, receive_capacity_percent=200),
-                scheduler=MegaMoeSchedulerOptions(prioritize_routed_backward=True)),
+                expert_placement=HotReplicaPlanner(replica_slots_per_rank=1, receive_capacity_percent=200)),
         )
     try:
         spec, replica = _resolved(experts)
@@ -172,24 +152,16 @@ def test_replica_launch_selects_a_separate_worker_from_host_visible_bounds():
     assert int.from_bytes(replica[680:], "little") == launch_contract.RUNTIME_INPUT_COUNT
 
 
-def test_local_compute_and_replica_bind_the_same_native_submitter():
-    """Check imports of the local-only adapter as well as the normal placement backend."""
-    from hyper_multicore.modules.mega_moe.backends.mxfp8 import launch, local, replica_execution
-
-    assert local.launch_mxfp8_experts is launch.launch_mxfp8_experts
-    assert replica_execution.launch_mxfp8_experts is launch.launch_mxfp8_experts
-
-
 def test_packed_source_checks_the_replica_provider_before_quantizing(monkeypatch):
     """The lazy import must resolve even if an EP source contributes no rows."""
     import torch
-    from hyper_multicore.modules.mega_moe import route
+    from hyper_multicore.modules.mega_moe.hot_replica import mx_adapter
     from hyper_multicore.modules.mega_moe.backends.mxfp8 import replica_launch
 
     calls = []
     monkeypatch.setattr(replica_launch, "require_mxfp8_source_packet", lambda: calls.append(True))
     hidden = torch.empty((0, 5120), dtype=torch.bfloat16)
-    result = route._bounded_permutation_input(hidden, route._SOURCE_FP8_PACKET_MASK)
+    result = mx_adapter._bounded_permutation_input(hidden, mx_adapter._SOURCE_FP8_PACKET_MASK)
     assert calls == [True] and result.shape == (0, 5280) and result.dtype == torch.int8
 
 
