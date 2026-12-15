@@ -65,7 +65,6 @@ def test_exact_push_keeps_dynamic_storage_with_or_without_placement(placement):
     (4096, HotReplicaPlanner(receive_capacity_percent=None), "receive_capacity_percent"),
     (4096, HotReplicaPlanner(receive_capacity_percent=2**31), "receive_capacity_percent"),
     (4096, HotReplicaPlanner(receive_capacity_percent=2**30), "receive capacity"),
-    (4096, HotReplicaPlanner(replica_slots_per_rank=2, receive_capacity_percent=200), "replica_slots_per_rank"),
     (4096, HotReplicaPlanner(cross_node_cost=2, receive_capacity_percent=200), "cross_node_cost"),
 ])
 def test_bounded_mx_rejects_unsupported_configuration_before_allocation(bound, planner, error):
@@ -76,6 +75,24 @@ def test_bounded_mx_rejects_unsupported_configuration_before_allocation(bound, p
         _mx_experts(tuning)
 
 
+@pytest.mark.parametrize("requested, percent, slots, resolved", [
+    (None, 267, 1, 267), (None, 200, 2, 200), (None, 150, 3, 150),
+    (None, 125, 5, 125), (1, "auto", 1, 267), (2, "auto", 2, 169),
+    (1, 200, 1, 200), (3, 200, 3, 200),
+])
+def test_bounded_replica_slot_budget(requested, percent, slots, resolved):
+    """Resolve the missing limit without changing explicit budgets."""
+    tuning = MegaMoeTuningOptions(
+        route_mode="bounded_device", device_route_token_bound=4096,
+        expert_placement=HotReplicaPlanner(replica_slots_per_rank=requested, receive_capacity_percent=percent),
+    )
+    with closing(_mx_experts(tuning)) as layer:
+        spec, _ = _resolved(layer)
+        assert spec["replica_slots_per_rank"] == slots
+        assert spec["receive_capacity_percent"] == resolved
+        assert spec["max_receive_rows"] == (32768 * resolved + 99) // 100
+
+
 def test_bounded_mx_does_not_plan_against_padded_storage():
     """Only the allocation rounds up to the tile size."""
     tuning = MegaMoeTuningOptions(
@@ -84,7 +101,7 @@ def test_bounded_mx_does_not_plan_against_padded_storage():
     )
     with closing(_mx_experts(tuning)) as layer:
         spec, replica = _resolved(layer)
-        assert replica and spec["replica_slots_per_rank"] == 1
+        assert replica and spec["replica_slots_per_rank"] == 4
         assert spec["max_local_num_tokens"] == 127 and spec["local_num_tokens"] == 128
         assert spec["max_receive_rows"] == 1352  # ceil(127 * 8 * 1.33)
         assert _initial_receive_capacity(spec) == 1408

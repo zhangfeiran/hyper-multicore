@@ -56,13 +56,23 @@ def test_skip_empty_preserves_dependencies(mode):
     assert skip == base[:88] + struct.pack("<Q", 1) + base[96:]
 
 
-@pytest.mark.parametrize("device,slots", [(False, 1), (True, 2)])
-def test_skip_empty_rejects_incompatible_routes(device, slots):
-    """Explicit records and multi-slot graphs cannot opt into the short cut."""
-    args = _inputs()
-    args[0].borrowed_capacity = slots
-    with pytest.raises(ValueError, match="single-slot"):
-        pack_mx_gradient_return(*args, device_edges=device, skip_empty=True)
+def test_skip_empty_rejects_host_routes():
+    """Host-planned edges do not guarantee prezeroed TN output."""
+    with pytest.raises(ValueError, match="prezeroed device"):
+        pack_mx_gradient_return(*_inputs(), device_edges=False, skip_empty=True)
+
+
+def test_multi_slot_return_preserves_each_guest_event_and_peer_qps():
+    placement, rank, home, events, *rest = _inputs()
+    placement.borrowed_capacity = 2
+    placement.copies = torch.full((8, 2), -1, dtype=torch.int32)
+    placement.copies[0] = torch.tensor([12, 13])
+    raw = pack_mx_gradient_return(placement, rank, home, events + (67,), *rest,
+                                  device_edges=True, read_mode="grouped", skip_empty=True)
+    words = struct.unpack(f"<{len(raw) // 8}Q", raw)
+    assert words[2] == 2 and words[10] == placement.copies.data_ptr()
+    assert words[15] == 24 and words[16:24] == tuple(range(60, 68))
+    assert words[24:] == (1, 2, 3, 4) * 8
 
 
 @pytest.mark.parametrize("mode,teams,version", [

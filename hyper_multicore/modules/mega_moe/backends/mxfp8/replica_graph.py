@@ -258,11 +258,11 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool,
         raise ValueError("Home prefixes require a single unstriped FIFO Dispatch with guest bands")
     if home_output and (not forward or not guest_bands or interleave_guest or spec.combine_split < spec.local_num_tokens):
         raise ValueError("Home output waves require unsplit forward Combine with ordered guest bands")
-    if peer_drain and (not guest_bands or spec.local_experts != 7 or spec.combine_split < spec.local_num_tokens
+    if peer_drain and (not guest_bands or spec.combine_split < spec.local_num_tokens
                        or spec.local_num_tokens * max(4, 2 * spec.hidden_size) > (1 << 28)
                        or interleave_guest or local_empty
                        or not spec.apply_probs_before_fc2 or (forward and not home_output)):
-        raise ValueError("Peer drain requires unsplit ordered MX Combine with six homes and two guest bands")
+        raise ValueError("Peer drain requires unsplit ordered MX Combine with two final guest bands")
     if split_dx and (forward or not guest_bands or not activation_first):
         raise ValueError("Two dX deliveries require the activation-first backward with guest bands")
     if interleave_guest and (not forward or not guest_bands or spec.local_experts < 4):

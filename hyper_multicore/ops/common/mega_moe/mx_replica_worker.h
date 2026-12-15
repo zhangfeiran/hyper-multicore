@@ -171,7 +171,11 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
 
   __aicore__ inline void IssueCombine(TaskDesc &task, __gm__ MulticoreMx::MxLaunchDescriptor *launch) {
     namespace plane = hyper_multicore::shmem::data_plane;
-    constexpr uint32_t slots = 7;
+    if (launch->ep <= 0 || launch->experts < launch->ep) {
+      AscendC::Trap();
+      return;
+    }
+    const uint32_t slots = launch->experts / launch->ep;
     const uint32_t peer = task.task_index / slots;
     const uint32_t experts = launch->experts;
     const uint32_t size_port = task.inputs[3].input_position;
@@ -179,7 +183,7 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
     const bool final = offset >= experts;
     const bool home = !final && task.task_index % slots != slots - 1;
     task.extra_value_0 ^= kPeerDrain;
-    if (launch->ep <= 0 || experts != slots * launch->ep || peer >= launch->ep || peer == launch->rank ||
+    if (experts != slots * launch->ep || peer >= launch->ep || peer == launch->rank ||
         !MulticoreMx::MxUdmaPeer(peer) || task.task_type != TaskType::TASK_SHMEM_PUT_MEM_SIGNAL ||
         task.num_inputs != 4 || task.num_outputs < 1 || task.task_split_num != experts ||
         task.inputs[1].data_type != 2 || (size_port != 15 && size_port != 16) ||
@@ -201,7 +205,7 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
     if (task.extra_value_0 != 0) AscendC::Trap();
     MulticoreMoE::replica::ExecuteTransfer<bfloat16_t, false, CombinePost>(
         task, input_list, input_list[TILING_IDX], input_list[EVENT_IDX]);
-    // The last guest record owes all eight credits even if its own range is
+    // The last guest record owes all slot and band credits even if its own range is
     // empty. The receiver does not consume any part before termination.
     if (final) {
       aclshmemx_udma_qp_quiet(peer, 0);

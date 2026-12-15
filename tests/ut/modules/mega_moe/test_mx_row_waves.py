@@ -900,12 +900,12 @@ def test_early_dispatch_heads_keep_peer_owner_and_original_credits(ep, rank, ear
         build_mxfp8_runtime(spec, **dict(opts, early_heads=3))
 
 
-@pytest.mark.parametrize('ep', [8, 16, 48, 64])
+@pytest.mark.parametrize('ep,local', [(8, 7), (16, 7), (48, 7), (64, 7), (8, 9), (32, 8)])
 @pytest.mark.parametrize('phase', ['F', 'R', 'B', 'splitB', 'earlyF', 'earlyR'])
 @pytest.mark.parametrize('put', ['off', 'stripe'])
-def test_remote_combine_drains_only_after_final_guest_band(ep, phase, put):
+def test_remote_combine_drains_only_after_final_guest_band(ep, local, phase, put):
     rank = ep // 2
-    spec = replace(_spec(True, rank, 0), ep_size=ep, num_experts=ep * 7, apply_probs_before_fc2=True)
+    spec = replace(_spec(True, rank, 0), ep_size=ep, num_experts=ep * local, apply_probs_before_fc2=True)
     early = phase.startswith('early')
     phase = phase.removeprefix('early')
     forward = phase in ('F', 'R')
@@ -935,9 +935,9 @@ def test_remote_combine_drains_only_after_final_guest_band(ep, phase, put):
                 t.extra_value_0 ^= 1 << 26
             assert bytes(t) == bytes(src)
     for peer, records in seen.items():
-        assert len(records) == 8 and len({v[0] for v in records}) == 1
-        assert records[-1][1] == ep * 7 + peer
-        assert sorted(v[1] for v in records[:-1]) == list(range(peer * 7, peer * 7 + 7))
+        assert len(records) == local + 1 and len({v[0] for v in records}) == 1
+        assert records[-1][1] == ep * local + peer
+        assert sorted(v[1] for v in records[:-1]) == list(range(peer * local, peer * local + local))
         assert len({v[2] for v in records}) == 1
     with pytest.raises(ValueError, match='Peer drain'):
         build_mxfp8_runtime(replace(spec, apply_probs_before_fc2=False), peer_drain=True, **opts)
