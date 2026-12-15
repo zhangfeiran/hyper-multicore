@@ -69,11 +69,13 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
     offsetof(TCubeTiling, singleCoreK) + sizeof(int32_t) - offsetof(TCubeTiling, Ka);
 
   __aicore__ inline void RunBackward() {
-#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201 || __NPU_ARCH__ == 3510)
     CycleTraceRecorder recorder;
     if constexpr (AscendC::IsSameType<DTYPE_DISPATCH_TARGET, bfloat16_t>::value) {
       replica_launch_ = MulticoreMoE::GetReplicaLaunch(this->runtimeConfigPtr, input_list[TILING_IDX]);
+#if __NPU_ARCH__ == 2201
       replica_bf16_partials_ = MulticoreMoE::UsesBf16ReplicaPartials(replica_launch_);
+#endif
       gradient_bands_[0] = MulticoreMoE::GetReplicaGradientBands(replica_launch_, 0);
       gradient_bands_[1] = MulticoreMoE::GetReplicaGradientBands(replica_launch_, 1);
       if (replica_launch_ != nullptr &&
@@ -86,7 +88,7 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
 #else
     this->Process();
 #endif
-#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201 && !defined(__DAV_C220_CUBE__) && !defined(__DAV_CUBE__)
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201 || __NPU_ARCH__ == 3510) && !defined(__DAV_C220_CUBE__) && !defined(__DAV_CUBE__)
     const auto first = gradient_bands_[0];
     if (first == nullptr || worker_id_ % VECTOR_WORKER_STRIDE != 0) return;
     const uint32_t worker = worker_id_ / VECTOR_WORKER_STRIDE;
@@ -102,10 +104,13 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
 #pragma unroll 1
       for (uint32_t projection = 0; projection < 2; ++projection) {
         MulticoreMoE::ReplicaGradientTrace trace{replica_trace_, 1 - projection, physical_base};
+#if __NPU_ARCH__ == 2201
         if (replica_bf16_partials_) {
           MulticoreMoE::ReturnBf16ReplicaGradientBands(
               gradient_bands_[projection], input_list[19], worker, core_num, ep, trace);
-        } else {
+        } else
+#endif
+        {
           MulticoreMoE::ReturnReplicaGradientBands(
               gradient_bands_[projection], input_list[19], worker, core_num, ep, trace);
         }
@@ -356,7 +361,11 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510 && defined(__DAV_CUBE__)
     if constexpr (AscendC::IsSameType<DTYPE_DISPATCH_TARGET, bfloat16_t>::value) {
       GET_TILING_DATA_MEMBER(GMMTilingData, mmTilingData, task_tiling, input_list[task_desc.tiling_data_position]);
-      MulticoreBf16::ExecuteGmmTask<DTYPE_HIDDEN_DW>(task_desc, input_list, this->core_num, task_tiling);
+      const auto output = task_desc.outputs[0].input_position;
+      const auto gradient = output == 6 ? gradient_bands_[0] : (output == 18 ? gradient_bands_[1] : nullptr);
+      const uint32_t projection = task_desc.inputs[1].input_position == 11 ? 0 : 1;
+      MulticoreBf16::ExecuteGmmTask<DTYPE_HIDDEN_DW>(
+          task_desc, input_list, this->core_num, task_tiling, replica_launch_, projection, gradient, replica_trace_);
       return;
     }
 #endif

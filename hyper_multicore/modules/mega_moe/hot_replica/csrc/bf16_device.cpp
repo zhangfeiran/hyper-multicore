@@ -197,6 +197,7 @@ __global__ __aicore__ void CommitReplicaWeights(__gm__ int *role, __gm__ uint64_
   }
 }
 __aicore__ inline void ClearPartial(__gm__ uint64_t *header, int slot, LocalTensor<uint64_t> local) {
+  if (!header[12]) return;  // Ascend950 clears the public FP32 gradient directly.
   const int words = header[3] * header[4];
   GlobalTensor<float> target;
   target.SetGlobalBuffer((__gm__ float *)header[12] + slot * words);

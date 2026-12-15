@@ -75,7 +75,7 @@ constexpr uint32_t kReplicaLaunchVersion = 1;
 static_assert(sizeof(ReplicaLaunch) == 80);
 
 __aicore__ inline const __gm__ ReplicaLaunch *GetReplicaLaunch(GM_ADDR runtime, GM_ADDR tiling) {
-#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201 || __NPU_ARCH__ == 3510)
   using MulticoreRuntime::ATOMIC_ADD_VALUE_LEN;
   using MulticoreRuntime::RuntimeHeader;
   using MulticoreRuntime::WorkerQueue;

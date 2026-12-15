@@ -98,7 +98,7 @@ __aicore__ inline void AddReplicaGradient(GM_ADDR output, GM_ADDR source, int64_
 
 }  // namespace MulticoreRuntime
 
-#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201 || __NPU_ARCH__ == 3510)
 #define HMC_REPLICA_BANDS_ENABLED 1
 #else
 #define HMC_REPLICA_BANDS_ENABLED 0
@@ -227,10 +227,16 @@ __aicore__ inline void ReduceFp32ReplicaEdge(const __gm__ ReplicaGradientBandRec
   const uint64_t signal = static_cast<uint64_t>(band) * cubes * kReplicaFlagLineBytes;
   WaitBandCubeFlags(local, reinterpret_cast<uint64_t>(mapped), owner_produces, signal, cubes, record->epoch);
   trace.ObserveReadyWait(wait_start, band, edge.owner);
+  auto src = reinterpret_cast<GM_ADDR>(record->guest + (edge.slot * matrix_elements + offset) * sizeof(float));
+#if __NPU_ARCH__ == 3510
+  // Blaze TN and the public owner allocation are both FP32. Empty owners
+  // were cleared before launch. No Cube will touch their destination.
+  auto dst = reinterpret_cast<GM_ADDR>(record->owner + (edge.owner * matrix_elements + offset) * sizeof(float));
+  AddReplicaGradient(dst, src, elements, edge.peer, lane, lanes);
+#else
   const uint64_t scratch = GradientBandOwnerScratch(record, edge.owner);
   if (scratch == 0 || record->scratch == 0) AscendC::Trap();
   auto dst = reinterpret_cast<GM_ADDR>(record->scratch + ((scratch - 1) * matrix_elements + offset) * sizeof(float));
-  auto src = reinterpret_cast<GM_ADDR>(record->guest + (edge.slot * matrix_elements + offset) * sizeof(float));
   if (edge.last != 0) {
     auto final =
       reinterpret_cast<GM_ADDR>(record->owner + (edge.owner * matrix_elements + offset) * sizeof(bfloat16_t));
@@ -238,6 +244,7 @@ __aicore__ inline void ReduceFp32ReplicaEdge(const __gm__ ReplicaGradientBandRec
   } else {
     AddReplicaGradient(dst, src, elements, edge.peer, lane, lanes);
   }
+#endif
 }
 #endif
 
@@ -247,9 +254,17 @@ __aicore__ inline void ReturnReplicaGradientBands(const __gm__ ReplicaGradientBa
 #if HMC_REPLICA_BANDS_ENABLED && !defined(__DAV_CUBE__) && !defined(__DAV_C220_CUBE__)
   if (record == nullptr || record->owned == 0) return;
   ValidateReplicaBandGeometry(record, worker, cubes, ep);
+#if __NPU_ARCH__ == 3510
+  // schedule.py reserves the first four even vector lanes. All Cube lanes
+  // still publish completion, independently of this consumer count.
+  constexpr uint32_t readers = 4;
+  if (worker >= readers) return;
+#else
+  const uint32_t readers = cubes;
+#endif
   const auto edges = reinterpret_cast<const __gm__ ReplicaGradientBandEdge *>(record + 1);
   const auto expert_groups = reinterpret_cast<const __gm__ int64_t *>(groups_address);
-  const auto assignment = AssignReplicaBands(worker, cubes, record->bands);
+  const auto assignment = AssignReplicaBands(worker, readers, record->bands);
   const uint64_t matrix_elements = record->rows * record->columns;
   const auto reduce_start = trace.Now();
   for (uint32_t band = assignment.band; band < record->bands; band += assignment.groups) {
@@ -262,7 +277,7 @@ __aicore__ inline void ReturnReplicaGradientBands(const __gm__ ReplicaGradientBa
     }
   }
   const auto reduce_end = trace.Now();
-  FinishReplicaBandReads(record, edges, worker, cubes, trace);
+  FinishReplicaBandReads(record, edges, worker, readers, trace);
   trace.RecordReduction(reduce_start, reduce_end);
 #endif
 }
