@@ -110,12 +110,16 @@ Outputs ZeroEmptyNpu(at::Tensor& first, at::Tensor& second, const at::Tensor& gr
   // RunOpApi submits this launch after the preceding Torch operations on the
   // same task queue. No host synchronization or group-list readback is needed.
   auto stream = c10_npu::getCurrentNPUStream(device).stream(false);
-  auto run = [=]() -> int {
+  // FSDP can resize the gradient storage after enqueueing its last reader.
+  // Capture addresses on the caller's stream before handing work to the queue.
+  auto* first_ptr = static_cast<uint8_t*>(first.data_ptr());
+  auto* second_ptr = static_cast<uint8_t*>(second.data_ptr());
+  auto* group_ptr = static_cast<uint8_t*>(groups.data_ptr());
+  auto* guest_ptr = guest_experts ? static_cast<uint8_t*>(guest_experts->data_ptr()) : nullptr;
+  auto run = [=, tensors = std::make_tuple(first, second, groups, guest_experts)]() -> int {
+    (void)tensors;  // Keep ordinary tensor owners alive through submission.
     auto launch = SelectUtility(device, HMC_UTILITY_ARCH22(HmcLaunchZeroCold), HMC_UTILITY_ARCH35(HmcLaunchZeroCold));
-    launch(cores, stream, static_cast<uint8_t*>(first.data_ptr()), static_cast<uint8_t*>(second.data_ptr()),
-           static_cast<uint8_t*>(groups.data_ptr()),
-           guest_experts ? static_cast<uint8_t*>(guest_experts->data_ptr()) : nullptr,
-           first_bytes, second_bytes, experts);
+    launch(cores, stream, first_ptr, second_ptr, group_ptr, guest_ptr, first_bytes, second_bytes, experts);
     return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
   };
   at_npu::native::OpCommand::RunOpApi("HmcZeroEmptyExpertGrad", run);

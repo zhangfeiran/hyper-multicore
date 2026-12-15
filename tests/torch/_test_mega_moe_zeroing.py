@@ -25,6 +25,7 @@ import torch.distributed as dist
 from hyper_multicore.modules.mega_moe import route as route_module
 from hyper_multicore.modules.mega_moe.backends.bf16 import autograd as function_module
 from hyper_multicore.modules.mega_moe.workspace import MegaMoeWorkspace
+from hyper_multicore.torch.ops import zero_empty_expert_gradients, zero_empty_replica_gradients
 from tests.torch import _test_mega_moe as baseline
 from tests.common.multicore._mega_moe_utils import start_shmem_lifetime, write_evidence
 
@@ -102,8 +103,33 @@ def _check_empty_gradients(shape: baseline.MoeShape, counts: torch.Tensor, resul
             )
 
 
+def _check_queued_gradient_release(device: torch.device) -> None:
+    """Release dW storage after enqueueing its last reader, as a sharding hook can do."""
+    groups = torch.tensor([0, 0, 4, 4, 7, 11, 11], dtype=torch.int64, device=device)
+    guests = torch.tensor([1, 2, -1, 4, 5, 6], dtype=torch.int32, device=device)
+    for dtype in (torch.float32, torch.bfloat16):
+        snapshots = []
+        for step in range(8):
+            first = torch.full((6, 128, 512), 1 + step, dtype=dtype, device=device)
+            second = torch.full((6, 128, 256), -11 + step, dtype=dtype, device=device)
+            if step % 2:
+                zero_empty_replica_gradients(first, second, groups, guests)
+                cold = [0, 5]  # Unassigned guest 2 must remain untouched.
+            else:
+                zero_empty_expert_gradients(first, second, groups[1:])
+                cold = [0, 2, 5]
+            for grad, value in ((first, 1 + step), (second, -11 + step)):
+                snapshots.append((grad.clone(), value, cold))
+                grad.untyped_storage().resize_(0)
+        for actual, value, cold in snapshots:
+            expected = torch.full(actual.shape, value, dtype=dtype, device="cpu")
+            expected[cold] = 0
+            assert torch.equal(actual.cpu().view(torch.uint8), expected.view(torch.uint8))
+
+
 def test_mega_moe_poisoned_buffers() -> None:
     """Compare F+B and updates across poisoned reuse, empty ranks and odd tails."""
+    _check_queued_gradient_release(baseline.DEVICE)
     shape = baseline.MoeShape(local_num_tokens=128, num_experts=8)
     source, upstream = baseline.make_data(shape)
     stream = torch.npu.Stream(device=baseline.DEVICE)
