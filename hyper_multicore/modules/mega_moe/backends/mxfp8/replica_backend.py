@@ -30,6 +30,7 @@ class _DeviceRuntime:
     event_capacity: int
     host: object
     spec: object
+    wave = None  # Replica row bands have no indexed Token Wave annotation.
 
     @cached_property
     def diagnostics(self):
