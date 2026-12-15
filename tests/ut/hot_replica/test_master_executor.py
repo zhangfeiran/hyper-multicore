@@ -137,3 +137,29 @@ def test_fused_bank_rebuilds_flags_and_restores_a_retained_binding(home, layout)
         publish.assert_called_once()
         assert binding.weight_epoch == 1 and binding.gradient_epoch == 2
         assert pool.statistics["fused_backward_resident_hits"] == 1
+
+
+@pytest.mark.parametrize(("backward", "fresh_cast", "record"), [
+    (False, False, True),
+    (False, True, False),
+    (True, False, True),
+])
+def test_weight_publication_tracks_external_and_replayed_storage(backward, fresh_cast, record):
+    """Only a fresh forward conversion is guaranteed to use this exact stream."""
+    pool = Mock(local_experts=1, ranks=2, rank=0, blocks=2, generation=0, statistics={})
+    pool.leased_banks = (torch.empty(2), torch.empty(2))
+    pipeline = ReplicaPipeline(pool)
+    pipeline.storage = torch.zeros(256, dtype=torch.int32)
+    pipeline.peer_bases = Mock()
+    weights = (Mock(), Mock())
+    binding = Mock()
+    binding.placement.borrowed_capacity = 1
+    with (patch("torch.npu.current_stream") as stream,
+          patch("hyper_multicore.modules.mega_moe.hot_replica.bf16.pipeline.load_bridge") as bridge):
+        pipeline.begin(weights, binding, backward, fresh_cast=fresh_cast)
+        bridge.return_value.publish_weights.assert_called_once()
+        for weight in weights:
+            if record:
+                weight.record_stream.assert_called_once_with(stream.return_value)
+            else:
+                weight.record_stream.assert_not_called()

@@ -114,7 +114,9 @@ class ReplicaPipeline:
         self.resident = None
         self.peer_bases = None
 
-    def begin(self, weights: tuple[torch.Tensor, ...], binding: Any, backward: bool) -> tuple[torch.Tensor, ...]:
+    def begin(
+        self, weights: tuple[torch.Tensor, ...], binding: Any, backward: bool, *, fresh_cast: bool = False,
+    ) -> tuple[torch.Tensor, ...]:
         """Publish projection epochs directly to their current guest consumers."""
         pool = self.pool
         self.epoch += 1
@@ -128,7 +130,7 @@ class ReplicaPipeline:
         bank = pool.leased_banks
         if not backward or self.resident is not binding.token:
             self.resident = None
-            self._publish_device_weights(weights, binding)
+            self._publish_device_weights(weights, binding, record_weights=backward or not fresh_cast)
             binding.weight_epoch = self.epoch
             self.resident = binding.token
         else:
@@ -142,7 +144,7 @@ class ReplicaPipeline:
         # have no weight reads or gradient producers.
         return tuple(w[:pool.local_experts + binding.placement.borrowed_capacity] for w in bank)
 
-    def _publish_device_weights(self, weights, binding):
+    def _publish_device_weights(self, weights, binding, *, record_weights):
         """Use direct peer mappings for this heap and the current materialized weights."""
         pool = self.pool
         bridge = load_bridge()
@@ -152,6 +154,11 @@ class ReplicaPipeline:
         stream = torch.npu.current_stream(pool.device)
         self.peer_bases.record_stream(stream)
         binding.device_role.record_stream(stream)
+        # External and unpacked weights can come from a different stream.
+        # A new FP32-to-BF16 cast is already ordered on this launch stream.
+        if record_weights:
+            for weight in weights:
+                weight.record_stream(stream)
         bridge.publish_weights(binding.device_role, self.peer_bases, *weights, pool.rank, self.epoch,
                                2 * pool.blocks)
         stats = pool.statistics

@@ -323,13 +323,13 @@ class ExpertWeightBinding:
     full_projection: bool = False
 
     def acquire(
-        self, weights: tuple[torch.Tensor, ...], *, backward: bool = False,
+        self, weights: tuple[torch.Tensor, ...], *, backward: bool = False, fresh_cast: bool = False,
     ) -> tuple[torch.Tensor, ...]:
         """Lease reusable banks and publish this graph's saved owner weights."""
         self.pool.claim(self.layout)
         try:
             with _ordered_transfers(self.pool):
-                result = self.pool.pipeline.begin(weights, self, backward)
+                result = self.pool.pipeline.begin(weights, self, backward, fresh_cast=fresh_cast)
             stats = self.pool.statistics
             stats["fused_prefetches"] = stats.get("fused_prefetches", 0) + 1
             return result

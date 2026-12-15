@@ -164,14 +164,21 @@ void CheckBackwardAllocations() {
   auto like = at::empty({7, 4}, options);
   auto first = at::empty({2, 16, 4}, options), second = at::empty({2, 4, 8}, options);
   using Backward = std::vector<at::Tensor>(const at::Tensor&, const at::Tensor&, const at::Tensor&,
-      int64_t, int64_t, bool, bool, std::optional<at::ScalarType>);
+      int64_t, int64_t, bool, bool, std::optional<at::ScalarType>, const std::optional<at::Tensor>&);
   auto backward = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::bf16_backward_buffers", "")
                       .typed<Backward>();
-  const auto gradients = backward.call(like, first, second, 3, 8, true, true, at::kFloat);
+  const auto gradients = backward.call(like, first, second, 3, 8, true, true, at::kFloat, std::nullopt);
   TORCH_CHECK(gradients.size() == 5 && gradients[0].scalar_type() == at::kFloat &&
               gradients[0].eq(0).all().item<bool>() && gradients[1].eq(0).all().item<bool>() &&
               gradients[2].size(0) == 3 && gradients[3].size(0) == 3 && gradients[4].size(0) == 3,
               "backward allocation or zero-initialization mismatch");
+  const auto meta = options.device(at::kMeta);
+  auto groups = at::empty({2}, meta.dtype(at::kLong));
+  const auto selective = backward.call(at::empty({7, 4}, meta), at::empty({2, 16, 4}, meta),
+      at::empty({2, 4, 8}, meta), 3, 8, false, false, at::kFloat, groups);
+  TORCH_CHECK(selective.size() == 4 && selective[0].scalar_type() == at::kFloat &&
+              selective[0].sizes() == first.sizes() && selective[1].sizes() == second.sizes(),
+              "selective backward allocation must preserve expert geometry");
 }
 
 extern "C" void HmcLaunchZeroCold_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, int64_t, int64_t, int64_t) {

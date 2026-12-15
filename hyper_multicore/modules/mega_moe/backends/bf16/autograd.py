@@ -202,10 +202,9 @@ def _allocate_backward_intermediates(
     if grad_output.device.type == "npu":
         buffers = multicore_ops.bf16_backward_buffers(
             grad_output, weight1, weight2, capacity, spec.intermediate_size,
-            reusable_dispatch is None, group_list is None, weight_grad_dtype)
+            reusable_dispatch is None, group_list is None, weight_grad_dtype,
+            None if all_experts_active else group_list)
         grad_weight1, grad_weight2, act_grad, swiglu_grad = buffers[:4]
-        if group_list is not None and not all_experts_active:
-            multicore_ops.zero_empty_expert_gradients(grad_weight1, grad_weight2, group_list)
         gate_dx = buffers[4] if reusable_dispatch is None else reusable_dispatch
         return _BackwardIntermediates(grad_weight1, grad_weight2, act_grad, swiglu_grad, gate_dx)
     if group_list is None:
@@ -698,9 +697,11 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
         launched = False
         try:
             owner_weights = _native_weight_operand(weight1, plan), _native_weight_operand(weight2, plan)
-            weight1, weight2 = owner_weights
-            if weight_binding is not None:
-                weight1, weight2 = weight_binding.acquire(owner_weights)
+            if weight_binding is None:
+                weight1, weight2 = owner_weights
+            else:
+                fresh_cast = weight1.dtype == weight2.dtype == torch.float32
+                weight1, weight2 = weight_binding.acquire(owner_weights, fresh_cast=fresh_cast)
                 acquired = True
             # Dispatch and combine overwrite disjoint route ranges before consumers run.
             capacity = metadata.expert_capacity
@@ -945,9 +946,11 @@ def _execute_mega_moe_without_autograd(
         # The fused descriptor still reads owner storage after acquire returns
         # guest bank views. Retain any contiguous copies through the launch.
         owner_weights = _native_weight_operand(weight1, plan), _native_weight_operand(weight2, plan)
-        weight1, weight2 = owner_weights
-        if weight_binding is not None:
-            weight1, weight2 = weight_binding.acquire(owner_weights)
+        if weight_binding is None:
+            weight1, weight2 = owner_weights
+        else:
+            fresh_cast = weight1.dtype == weight2.dtype == torch.float32
+            weight1, weight2 = weight_binding.acquire(owner_weights, fresh_cast=fresh_cast)
             acquired = True
         execution = (route.forward_preparation[1] if route.forward_preparation is not None else
                      _prepare_forward_execution(workspace, plan, route.routed_tokens, route.metadata.expert_capacity))

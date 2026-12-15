@@ -5,7 +5,6 @@
 #include <torch/extension.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 #include <torch_npu/csrc/framework/OpCommand.h>
-#include <torch_npu/csrc/core/npu/NPUCachingAllocator.h>
 #include "shmem.h"   // NOLINT(build/include_subdir)
 #include "csrc/launch.h"
 
@@ -113,11 +112,9 @@ void Publish(Tensor role, Tensor bases, Tensor first, Tensor second, int rank, i
     const auto stream = c10_npu::getCurrentNPUStream();
     const auto handle = stream.stream(false);
     // FSDP may resize the unsharded storage before the queued callback.
-    // Capture its live addresses now and keep their reuse stream ordered.
+    // The caller records external weights on this stream before publication.
     auto *w13 = first.data_ptr();
     auto *w2 = second.data_ptr();
-    c10_npu::NPUCachingAllocator::recordStream(first.storage().data_ptr(), stream);
-    c10_npu::NPUCachingAllocator::recordStream(second.storage().data_ptr(), stream);
     at_npu::native::OpCommand::RunOpApi("HmcBF16PublishWeights", [=]() -> int {
         return hmc_bf16_publish(handle, role.data_ptr(), bases.data_ptr(), w13, w2, rank, epoch, area, lanes);
     });
