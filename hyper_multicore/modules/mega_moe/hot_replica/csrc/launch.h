@@ -16,7 +16,7 @@ extern "C" ASCEND_HOT_REPLICA_EXPORT int hmc_hot_replica_mte_peers(void* stream,
 namespace ReplicaRole {
 constexpr int kHeader = 8;
 constexpr int kBandHeader = 16;
-constexpr int kMaxHome = 32;  // one bit per empty local gradient
+constexpr int kMaxHome = 64;  // two masks in header words 4 and 6
 constexpr int kMaxWords = 8192;  // both 64-bit band records fit in UB
 }
 

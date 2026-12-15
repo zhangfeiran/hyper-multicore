@@ -78,7 +78,7 @@ __global__ __aicore__ void MakeReplicaRole(__gm__ int *guests, __gm__ int64_t *g
     if (last[i] < 0) continue;
     edges[4 * last[i] + 3] = 1;
     const bool empty = groups[i] == (i ? groups[i - 1] : 0);
-    if (empty) role[4] |= 1u << touched;
+    if (empty) role[touched < 32 ? 4 : 6] |= 1u << (touched % 32);
     map[i] = ++touched;
   }
   for (int s = 0; s < slots; ++s) {
@@ -117,15 +117,17 @@ __aicore__ inline void Signal(LocalTensor<int> local, __gm__ int *dest, int epoc
 
 __global__ __aicore__ void CreditReplicaBank(__gm__ int *role, __gm__ uint64_t *bases, int rank, int epoch) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-  const int slot = GetBlockIdx(), home = role[2];
-  if (slot >= role[3]) return;
-  const int owner = role[kHeader + 4 * role[0] + home + slot];
-  if (owner < 0) return;
+  const int home = role[2];
+  if (GetBlockIdx() >= role[3]) return;
   TPipe pipe;
   TBuf<TPosition::VECCALC> storage;
   pipe.InitBuffer(storage, kLine * sizeof(int));
-  auto credit = (__gm__ int *)bases[3 * owner];
-  Signal(storage.Get<int>(), credit + (rank * home + slot) * kLine, epoch);
+  for (int slot = GetBlockIdx(); slot < role[3]; slot += GetBlockNum()) {
+    const int owner = role[kHeader + 4 * role[0] + home + slot];
+    if (owner < 0) continue;
+    auto credit = (__gm__ int *)bases[3 * owner];
+    Signal(storage.Get<int>(), credit + (rank * home + slot) * kLine, epoch);
+  }
 }
 
 __aicore__ inline void CopyStripe(LocalTensor<int> local, __gm__ int *src, __gm__ int *dest,
@@ -215,13 +217,14 @@ __global__ __aicore__ void ReplicaBands(__gm__ int *role, __gm__ uint64_t *heade
   const int b = GetBlockIdx();
   const int record_words = kBandHeader + words - kHeader;
   const int length64 = 4 + 2 * record_words;
-  if (b && !(role[4] & (1u << ((b - 1) % home)))) return;
+  const int slot = b ? (b - 1) % home : 0;
+  if (b && !(role[slot < 32 ? 4 : 6] & (1u << (slot % 32)))) return;
   TPipe pipe;
   TBuf<TPosition::VECCALC> storage;
   pipe.InitBuffer(storage, b ? kTile * sizeof(float) : length64 * sizeof(uint64_t));
   auto local = storage.Get<uint64_t>();
   if (b) {
-    ClearPartial(headers + ((b - 1) / home) * kBandHeader, (b - 1) % home, local);
+    ClearPartial(headers + ((b - 1) / home) * kBandHeader, slot, local);
     return;
   }
   auto out = (__ubuf__ uint64_t *)local.GetPhyAddr();
@@ -262,7 +265,7 @@ extern "C" int hmc_bf16_publish(void *stream, void *role, void *peers, void *fir
                                   int rank, int epoch, int area, int lanes) {
   auto layout = static_cast<int *>(role);
   auto bases = static_cast<uint64_t *>(peers);
-  CreditReplicaBank<<<ReplicaRole::kMaxHome, nullptr, stream>>>(layout, bases, rank, epoch);
+  CreditReplicaBank<<<32, nullptr, stream>>>(layout, bases, rank, epoch);
   auto status = aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
   if (status != ACL_SUCCESS) return status;
   PublishReplicaStripes<<<lanes, nullptr, stream>>>(layout, bases, (int *)first, (int *)second, rank, epoch, area);
