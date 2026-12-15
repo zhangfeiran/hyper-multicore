@@ -86,7 +86,8 @@ __aicore__ inline void ExecuteMxSwiGLU(const MxQuantDescriptor& r, AscendC::TPip
     TPL_NO_GROUP_INDEX, Clamp, Clamp>
     op(&tiling, &pipe, r.clamp_limit, 1.0f, 0.0f, flags, 2U, r.worker_index);
   op.Init(source, probs.weights, nullptr, row, row_scale, column, column_scale, probs.origin);
-  op.Process();
+  // The full dual-axis replica uses the original queue handoffs, without indexed replay.
+  op.template Process<false>();
 }
 
 template <bool Clamp, bool Weighted>
@@ -117,7 +118,7 @@ __aicore__ inline void ExecuteMxSwiGLUGrad(const MxQuantDescriptor& r, AscendC::
     op(&tiling, &pipe, r.worker_index);
   op.Init(source, gradient, probs.weights, probs.origin, nullptr, nullptr, probs.gradient,
           row, row_scale, column, column_scale);
-  op.Process();
+  op.template Process<false>();
 }
 
 __aicore__ inline void ExecuteMxQuantRange(const MxQuantDescriptor& r, GM_ADDR source, GM_ADDR gradient,
