@@ -191,8 +191,8 @@ class MXGradientPool(SharedExpertPool):
             guests = tuple(bank.view(torch.float32).view(self.guest_slots, *owner.shape[1:])[:slots]
                            for bank, owner in zip((first, second), owners))
             if device_groups is not None:
-                guest_groups = device_groups[home:] - device_groups[home - 1]
-                multicore_ops.zero_empty_expert_gradients(*guests, guest_groups)
+                multicore_ops.zero_empty_replica_gradients(
+                    *guests, device_groups[home - 1:], placement.copies[self.rank])
             else:
                 for slot, expert in enumerate(placement.copies_by_rank[self.rank]):
                     if expert >= 0 and placement.owner_rows[home + slot] == 0:

@@ -481,6 +481,27 @@ def _check_mxfp8_phase_schedules(options, tuning, fixtures, invoke, gradients):
     return {'phase_schedules': 'bitwise', 'dispatch': tuning.dispatch_mode, 'vector_tasks_moved': moved}
 
 
+def _check_private_guest_gradients(device):
+    """Poison adjacent guest slots and retain only assigned zero-row publications."""
+    views = [torch.full((4, 128, n), float("nan"), device=device) for n in (64, 32)]
+    # Exercise nonzero storage offsets for both the prefix and the local rank.
+    groups = torch.tensor([3, 5, 5, 5, 13, 13], dtype=torch.int64, device=device)[1:]
+    ids = torch.tensor([[-1] * 4, [-1, 0, 2, -1]], dtype=torch.int32, device=device)[1]
+    ops.zero_empty_replica_gradients(*views, groups, ids)
+    for view in views:
+        actual = view.cpu()
+        assert torch.isnan(actual[[0, 2, 3]]).all()
+        assert torch.count_nonzero(actual[1]) == 0
+    # Reuse the banks with a different copy table and no live rows.
+    ids = torch.tensor([1, -1, -1, 3], dtype=torch.int32, device=device)
+    groups.fill_(5)
+    ops.zero_empty_replica_gradients(*views, groups, ids)
+    for view in views:
+        actual = view.cpu()
+        assert torch.isnan(actual[2]).all()
+        assert torch.count_nonzero(actual[[0, 1, 3]]) == 0
+
+
 def test_mxfp8_bounded_training():
     """Compare exact and bounded routing with changing counts and fresh weight axes."""
     torch.npu.set_device(int(os.environ['LOCAL_RANK']))
@@ -491,6 +512,7 @@ def test_mxfp8_bounded_training():
     rank, world = dist.get_rank(), dist.get_world_size()
     device = torch.device('npu', torch.npu.current_device())
     start_shmem_lifetime()
+    _check_private_guest_gradients(device)
     h, intermediate, local, topk = 512, 128, 6, 2
     experts = local * world
     generator = torch.Generator().manual_seed(2971 + rank)

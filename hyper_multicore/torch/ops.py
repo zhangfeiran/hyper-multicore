@@ -1064,6 +1064,14 @@ def zero_empty_expert_gradients(
     torch.ops.hyper_multicore.zero_empty_expert_grad_(first, second, cumulative_groups)
 
 
+def zero_empty_replica_gradients(
+    first: torch.Tensor, second: torch.Tensor, groups_with_prefix: torch.Tensor, guest_experts: torch.Tensor,
+) -> None:
+    """Clear assigned zero-row slots using the last home endpoint and all guest endpoints."""
+    _load_native()
+    torch.ops.hyper_multicore.zero_empty_expert_grad_(first, second, groups_with_prefix, guest_experts)
+
+
 def route_offsets(counts: torch.Tensor, rank: int, ub_bytes: int,
                   hidden_size: int = 1) -> tuple[torch.Tensor, torch.Tensor]:
     """Build row and element descriptors through the normal framework adapter."""

@@ -15,9 +15,11 @@
 #include "ATen/ATen.h"
 #include "ATen/MemoryOverlap.h"
 extern "C" void HmcLaunchZeroCold_arch2201(unsigned blocks, void* stream, uint8_t* first, uint8_t* second,
-                                  uint8_t* cumulative, int64_t first_bytes, int64_t second_bytes, int64_t experts);
+                                  uint8_t* cumulative, uint8_t* guest_experts, int64_t first_bytes,
+                                  int64_t second_bytes, int64_t experts);
 extern "C" void HmcLaunchZeroCold_arch3510(unsigned blocks, void* stream, uint8_t* first, uint8_t* second,
-                                  uint8_t* cumulative, int64_t first_bytes, int64_t second_bytes, int64_t experts);
+                                  uint8_t* cumulative, uint8_t* guest_experts, int64_t first_bytes,
+                                  int64_t second_bytes, int64_t experts);
 #if HMC_UTILITY_ARCH2201
 #define HMC_UTILITY_ARCH22(name) (&name##_arch2201)
 #else
@@ -63,10 +65,17 @@ template <typename Fn> Fn SelectUtility(int32_t device, Fn arch22, Fn arch35) {
 }
 using Outputs = std::tuple<at::Tensor&, at::Tensor&>;
 
-void Check(const at::Tensor& first, const at::Tensor& second, const at::Tensor& groups) {
+void Check(const at::Tensor& first, const at::Tensor& second, const at::Tensor& groups,
+           const std::optional<at::Tensor>& guest_experts) {
   TORCH_CHECK(first.dim() == 3 && second.dim() == 3 && groups.dim() == 1,
-              "expert gradients must be [E,*,*] and cumulative groups must be [E]");
-  TORCH_CHECK(first.size(0) == groups.numel() && second.size(0) == groups.numel(),
+              "expert gradients must be [E,*,*] and cumulative groups must be one-dimensional");
+  if (guest_experts) {
+    const auto& ids = *guest_experts;
+    TORCH_CHECK(ids.device() == first.device() && ids.scalar_type() == at::kInt &&
+                    ids.dim() == 1 && ids.numel() == first.size(0) && ids.is_contiguous(),
+                "guest expert IDs must be a contiguous local INT32 vector on the gradient device");
+  }
+  TORCH_CHECK(first.size(0) == second.size(0) && groups.numel() == first.size(0) + guest_experts.has_value(),
               "gradient expert count must match cumulative groups");
   TORCH_CHECK(first.scalar_type() == second.scalar_type() &&
                   (first.scalar_type() == at::kBFloat16 || first.scalar_type() == at::kFloat),
@@ -78,19 +87,24 @@ void Check(const at::Tensor& first, const at::Tensor& second, const at::Tensor& 
               "expert gradient outputs and cumulative groups must be contiguous");
 }
 
-Outputs ZeroEmptyNpu(at::Tensor& first, at::Tensor& second, const at::Tensor& groups) {
-  Check(first, second, groups);
+Outputs ZeroEmptyNpu(at::Tensor& first, at::Tensor& second, const at::Tensor& groups,
+                     const std::optional<at::Tensor>& guest_experts) {
+  Check(first, second, groups, guest_experts);
   TORCH_CHECK(first.device().type() == c10::DeviceType::PrivateUse1, "expert gradients must be on NPU");
   at::assert_no_overlap(first, second);
   at::assert_no_overlap(first, groups);
   at::assert_no_overlap(second, groups);
-  if (groups.numel() == 0 || (first.numel() == 0 && second.numel() == 0)) {
+  if (guest_experts) {
+    at::assert_no_overlap(first, *guest_experts);
+    at::assert_no_overlap(second, *guest_experts);
+  }
+  if (first.size(0) == 0 || (first.numel() == 0 && second.numel() == 0)) {
     return {first, second};
   }
   const c10::DeviceGuard guard(first.device());
   const int32_t device = first.get_device();
   const auto cores = UtilityDeviceAttribute<ACL_DEV_ATTR_VECTOR_CORE_NUM>(device, "vector-core count");
-  const int64_t experts = groups.numel();
+  const int64_t experts = first.size(0);
   const int64_t first_bytes = first.numel() * first.element_size() / experts;
   const int64_t second_bytes = second.numel() * second.element_size() / experts;
   // RunOpApi submits this launch after the preceding Torch operations on the
@@ -99,21 +113,25 @@ Outputs ZeroEmptyNpu(at::Tensor& first, at::Tensor& second, const at::Tensor& gr
   auto run = [=]() -> int {
     auto launch = SelectUtility(device, HMC_UTILITY_ARCH22(HmcLaunchZeroCold), HMC_UTILITY_ARCH35(HmcLaunchZeroCold));
     launch(cores, stream, static_cast<uint8_t*>(first.data_ptr()), static_cast<uint8_t*>(second.data_ptr()),
-           static_cast<uint8_t*>(groups.data_ptr()), first_bytes, second_bytes, experts);
+           static_cast<uint8_t*>(groups.data_ptr()),
+           guest_experts ? static_cast<uint8_t*>(guest_experts->data_ptr()) : nullptr,
+           first_bytes, second_bytes, experts);
     return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
   };
   at_npu::native::OpCommand::RunOpApi("HmcZeroEmptyExpertGrad", run);
   return {first, second};
 }
 
-Outputs ZeroEmptyMeta(at::Tensor& first, at::Tensor& second, const at::Tensor& groups) {
-  Check(first, second, groups);
+Outputs ZeroEmptyMeta(at::Tensor& first, at::Tensor& second, const at::Tensor& groups,
+                     const std::optional<at::Tensor>& guest_experts) {
+  Check(first, second, groups, guest_experts);
   return {first, second};
 }
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
-  m.def("zero_empty_expert_grad_(Tensor(a!) first, Tensor(b!) second, Tensor groups) -> (Tensor(a!), Tensor(b!))");
+  m.def("zero_empty_expert_grad_(Tensor(a!) first, Tensor(b!) second, Tensor groups, "
+        "Tensor? guest_experts=None) -> (Tensor(a!), Tensor(b!))");
 }
 TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) { m.impl("zero_empty_expert_grad_", &ZeroEmptyNpu); }
 TORCH_LIBRARY_IMPL(hyper_multicore, Meta, m) { m.impl("zero_empty_expert_grad_", &ZeroEmptyMeta); }
