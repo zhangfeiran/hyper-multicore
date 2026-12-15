@@ -355,37 +355,43 @@ def _check_wide_binding(op, rank, home, peak, dtype):
     return geometry, protocol
 
 
+def _device_replica_batches(rank, device, hidden, intermediate, home, top_k):
+    """Include empty sources that must still serve as guests and an all-empty step."""
+    def _sample(*shape):
+        return (torch.randn(shape, device=device, dtype=torch.bfloat16) * .02).requires_grad_()
+
+    for owner, length in ((rank, 512), (0, (511, 0, 65, 127)[rank]), (2, 1),
+                          (3, (0, 191, 512, 0)[rank]), (0, 0), (rank, 512)):
+        ids = torch.arange(owner * home, owner * home + top_k, dtype=torch.int32, device=device)
+        x = _sample(length, hidden)
+        probs = torch.rand(length, top_k, device=device).softmax(-1).requires_grad_()
+        inputs = x, probs, _sample(home, hidden, 2 * intermediate), _sample(home, intermediate, hidden)
+        yield ids.expand(length, top_k).contiguous(), inputs, torch.randn_like(x) * .2
+
+
 def test_device_replica_training():
-    """Keep logical rows and gradients through idle, multi-slot and reversed placements."""
-    tokens, hidden, intermediate, home, top_k = 512, 512, 256, 8, 8
+    """Each backward must retain its own plan when later forwards reverse the placement."""
+    shape = 512, 256, 8, 8
     with _ep() as (rank, device):
-        torch.manual_seed(471 + rank)
-
-        def _sample(*shape):
-            return (torch.randn(shape, device=device, dtype=torch.bfloat16) * .02).requires_grad_()
-
-        x = _sample(tokens, hidden)
-        probs = torch.rand(tokens, top_k, device=device).softmax(-1).requires_grad_()
-        upstream = torch.randn_like(x) * .2
-        routes = [torch.arange(i * home, i * home + top_k, dtype=torch.int32, device=device)
-                  .expand(tokens, top_k).contiguous() for i in (rank, 0, 3, rank)]
+        torch.manual_seed(1847 + rank)
         for dtype in (None, "float32"):
-            inputs = x, probs, _sample(home, hidden, 2 * intermediate), _sample(home, intermediate, hidden)
-            options = MegaMoeNumericsOptions(partial_weight_grad_dtype=dtype, apply_probs_before_fc2=True)
-            shape = hidden, intermediate, home, top_k
+            batches = list(_device_replica_batches(rank, device, *shape))
+            options = MegaMoeNumericsOptions(partial_weight_grad_dtype=dtype, apply_probs_before_fc2=dtype is None)
             with closing(_expert(*shape, numerics=options, dispatch_mode="push")) as ordinary:
-                expected = [_train(ordinary, ids, inputs, upstream) for ids in routes]
+                expected = [_train(ordinary, *batch) for batch in batches]
             planner = HotReplicaPlanner(receive_capacity_percent=160)
-            with closing(_expert(*shape, planner, numerics=options, route_mode="bounded_device",
-                                 device_route_token_bound=tokens)) as op:
+            with closing(_expert(*shape, planner, numerics=options, dispatch_mode="push",
+                                 route_mode="bounded_device", device_route_token_bound=512)) as op:
                 with patch.object(HotReplicaPlanner, "_search", side_effect=AssertionError("Host search")):
-                    for ids, reference in zip(routes, expected):
-                        actual = _train(op, ids, inputs, upstream)
+                    outputs = [op(x, ids, p, expert_weights=(w1, w2)) for ids, (x, p, w1, w2), _ in batches]
+                    calls = zip(outputs, batches, expected, strict=True)
+                    for output, (_, inputs, dy), reference in reversed(list(calls)):
+                        actual = (output, *torch.autograd.grad(output, inputs, dy))
                         _compare(actual, reference, rtol=.02, atol=.002)
                 owner = op._resource_group.resources.placement  # pylint: disable=protected-access
                 assert owner.bounded is None and owner.replica_slots_per_rank == 3
-                assert owner.pool.statistics["device_gradient_tables"] == len(routes)
-                assert owner.pool.statistics["device_publications"] >= len(routes)
+                assert owner.pool.statistics["device_gradient_tables"] == len(batches)
+                assert owner.pool.statistics["device_publications"] >= len(batches)
         _receipt(rank)
 
 
