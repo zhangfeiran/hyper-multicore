@@ -317,8 +317,8 @@ def _prepare_backward_execution(
             grad_output,
             *weights,
             dispatch[:saved.dispatch.shape[0]] if plan.reuse_backward_dispatch else None,
-            weight_grad_dtype=(plan.weight_grad_dtype if owner_weights is None
-                               else weights[0].dtype),
+            weight_grad_dtype=(weights[0].dtype if owner_weights is not None and plan.spec.architecture == 2201
+                               else plan.weight_grad_dtype),
             group_list=groups,
             all_experts_active=bool(saved.all_experts_active.item()),
         ),
@@ -690,6 +690,10 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
             workspace.claim()
         execution = None
         ctx.weight_binding = weight_binding
+        if weight1.dtype == torch.float32:
+            # Convert inside the Function so autograd retains the FP32 inputs
+            # as gradient targets. Save only the operands actually consumed.
+            weight1, weight2 = weight1.bfloat16(), weight2.bfloat16()
         owner_weights = weight1, weight2
         acquired = False
         launched = False
@@ -940,6 +944,8 @@ def _execute_mega_moe_without_autograd(
     try:
         # The fused descriptor still reads owner storage after acquire returns
         # guest bank views. Retain any contiguous copies through the launch.
+        if weight1.dtype == torch.float32:
+            weight1, weight2 = weight1.bfloat16(), weight2.bfloat16()
         owner_weights = _native_weight_operand(weight1, plan), _native_weight_operand(weight2, plan)
         weight1, weight2 = owner_weights
         if weight_binding is not None:

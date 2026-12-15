@@ -241,7 +241,7 @@ def _build_runtime_artifacts(
         forward_data = configure_expert_queues(
             forward_data, forward_graph, spec, forward=True)
         backward_data = configure_expert_queues(
-            backward_data, backward_graph, spec, forward=False)
+            backward_data, backward_graph, spec, forward=False, bf16_replica_helpers=replica_pipeline)
     else:
         _schedule_arch22(
             spec, task_values, forward_graph, forward_data, backward_graph, backward_data,
@@ -339,10 +339,12 @@ def build_mega_moe_plan(
     """
     if weight_grad_dtype not in (None, torch.float32):
         raise ValueError("Partial expert gradients support only the native dtype or FP32")
-    if replica_pipeline and (spec.architecture != 2201 or spec.batch_experts):
+    if replica_pipeline and (spec.architecture not in (2201, 3510) or spec.batch_experts):
         raise ValueError("BF16 replica pipeline requires per-expert GMMs")
+    if replica_pipeline and spec.architecture == 3510 and weight_grad_dtype != torch.float32:
+        raise ValueError("Ascend950 BF16 replica TN requires FP32 weight gradients")
     if reserve_merge_workers and not replica_pipeline:
-        raise ValueError("ascend910_93 replica merge workers require a split-weight plan")
+        raise ValueError("Replica merge workers require a split-weight plan")
     forward_graph, forward_config, backward_graph, backward_config = _build_runtime_artifacts(
         spec, weight_grad_dtype, replica_pipeline=replica_pipeline, reserve_merge_workers=reserve_merge_workers)
     fwd_diagnostics, bwd_diagnostics = _prepare_diagnostics(

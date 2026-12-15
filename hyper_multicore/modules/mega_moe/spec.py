@@ -329,10 +329,9 @@ def bind_mega_moe_spec(
     top_k = specification["top_k"]
     dispatch_mode = specification.get("dispatch_mode", "push")
     max_receive_rows = specification.get("max_receive_rows")
-    bf16_device = (specification.get("precision") == "bf16" and specification.get("hot_replica")
-                   and architecture == 2201 and dispatch_mode == "push")
-    if max_receive_rows is not None and architecture != 3510 and not bf16_device:
-        raise ValueError("Bounded device routing requires Ascend950")
+    partial_dtype = specification.get("partial_weight_grad_dtype")
+    if architecture == 3510 and specification.get("hot_replica") and partial_dtype is None:
+        partial_dtype = "float32"
     return MegaMoeSpec(
         local_num_tokens=local_num_tokens,
         hidden_size=specification["hidden_size"],
@@ -346,7 +345,7 @@ def bind_mega_moe_spec(
         rank_id=rank_id,
         num_cube_cores=core_spec.num_cube_cores,
         activation_parameters=activation,
-        partial_weight_grad_dtype=specification.get("partial_weight_grad_dtype"),
+        partial_weight_grad_dtype=partial_dtype,
         dispatch_mode=dispatch_mode,
         expert_weight_layout=specification.get("expert_weight_layout", "EIO"),
         capacity_growth_factor=specification.get("capacity_growth_factor", _DEFAULT_CAPACITY_FACTOR),

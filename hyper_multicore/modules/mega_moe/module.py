@@ -34,6 +34,7 @@ from hyper_multicore.modules.mega_moe.numerics import (
 from hyper_multicore.experimental import MegaMoeTuningOptions
 
 from ..module import MulticoreModule
+from hyper_multicore._loader import query_npu_arch
 from .backends import get_backend
 from .backends.bf16.graph import forward_fx as _forward_fx
 from .backends.bf16.graph import register_executor as _register_fx_executor
@@ -534,8 +535,7 @@ class MegaMoeExperts(MulticoreModule):
             f"expert_weights must have EIO shapes {self._weight_shapes['EIO']} or "
             f"EOI shapes {self._weight_shapes['EOI']}, got {actual}.")
 
-    @staticmethod
-    def _validate_weight_storage(hidden_states, weight1, weight2, layout):
+    def _validate_weight_storage(self, hidden_states, weight1, weight2, layout):
         """Validate device, dtype and layout without reading device values."""
         if (
             weight1.device != hidden_states.device
@@ -545,7 +545,11 @@ class MegaMoeExperts(MulticoreModule):
                 "expert weights and hidden states must be on the same NPU."
             )
         if weight1.dtype != hidden_states.dtype or weight2.dtype != hidden_states.dtype:
-            raise _InvalidExpertWeightType("expert weights and hidden states must all use BF16.")
+            partial = self._resource_group.specification["partial_weight_grad_dtype"]
+            fp32 = partial == "float32" or (self._replica_runtime and partial is None)
+            if (not fp32 or weight1.dtype != torch.float32 or weight2.dtype != torch.float32
+                    or query_npu_arch(hidden_states.device.index) != 3510):
+                raise _InvalidExpertWeightType("BF16 experts require BF16 weights or Ascend950 FP32 roots with FP32 dW.")
         if layout == "EOI" and (
             not weight1.is_contiguous() or not weight2.is_contiguous()
         ):

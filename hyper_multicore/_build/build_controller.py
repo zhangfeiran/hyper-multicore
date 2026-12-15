@@ -591,6 +591,8 @@ def assemble_payload(
     }
     if "ascend910_93" in backends.get("arch22", {}).get("soc_list", ()):
         backends["arch22"]["capabilities"] = {"bf16_replica_partials": True, "bf16_pull_runtime_rows": True}
+    if "ascend950" in backends.get("arch35", {}).get("soc_list", ()):
+        backends["arch35"]["capabilities"] = {"bf16_replica_fp32_return": True}
     manifest = {
         "schema_version": 2,
         "architectures": backends,

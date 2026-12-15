@@ -34,19 +34,21 @@ from .spec import MegaMoeSpec, bind_mega_moe_spec
 from .workspace import MegaMoeWorkspace, _workspace_event_experts
 
 
-def _require_a3(tensor) -> bool:
-    """Require ascend910_93 within NPU_ARCH=2201 for HotReplica."""
+def _require_bf16(tensor) -> bool:
+    """Require the device-specific BF16 bridge before allocating symmetric banks."""
     if tensor.device.type != "npu" or tensor.dtype != torch.bfloat16:
-        raise ValueError("HotReplica requires BF16 input on ascend910_93 (NPU_ARCH=2201)")
+        raise ValueError("HotReplica requires BF16 input on Ascend910_93 or Ascend950")
     load_torch_npu()
     index = torch.npu.current_device() if tensor.device.index is None else tensor.device.index
     name, arch = torch.npu.get_device_name(index).lower(), query_npu_arch(index)
-    if arch != 2201 or not any(part in name for part in ("910_93", "910c")):
+    if arch != 3510 and (arch != 2201 or not any(part in name for part in ("910_93", "910c"))):
         raise ValueError(
-            f"HotReplica requires ascend910_93 (NPU_ARCH=2201); "
+            f"HotReplica requires ascend910_93 (NPU_ARCH=2201) or Ascend950, "
             f"device {index} reports {name} and NPU_ARCH={arch}"
         )
     capabilities = load_replica_capabilities(arch)
+    if arch == 3510 and not capabilities.get("bf16_replica_fp32_return"):
+        raise RuntimeError("The loaded Ascend950 artifact lacks BF16 device gradient return")
     return bool(capabilities.get("bf16_replica_partials", False))
 
 
@@ -61,7 +63,9 @@ def _require_device_replica(spec, bf16_partials, slots):
         if edges_op is None or not edges_op():
             raise RuntimeError("The loaded A5 MXFP8 artifact lacks device replica edge support")
         return
-    if spec.transport_engine != "mte" or spec.hidden_size * spec.intermediate_size % 16:
+    if spec.architecture == 3510 and spec.partial_weight_grad_dtype != "float32":
+        raise ValueError("Ascend950 BF16 HotReplica requires float32 partial weight gradients")
+    if (spec.architecture == 2201 and spec.transport_engine != "mte") or spec.hidden_size * spec.intermediate_size % 16:
         raise ValueError("Device BF16 HotReplica requires MTE and aligned BF16 projections")
     if spec.partial_weight_grad_dtype != "float32" and not bf16_partials:
         raise RuntimeError("The loaded artifact lacks BF16 partial-gradient bands")
@@ -100,7 +104,7 @@ def require_capability(
         if mx_cube_cores is not None:
             _require_mx(tensor, mx_cube_cores)
         else:
-            fused_support = _require_a3(tensor)
+            fused_support = _require_bf16(tensor)
     except Exception as error:  # pylint: disable=broad-exception-caught
         local_error = error
     try:

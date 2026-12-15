@@ -193,7 +193,9 @@ class ReplicaPipeline:
         local_address = local_flags[matrix * flags[0]:].data_ptr()
         done_address = local_flags[sum(flags) + matrix * done_words:].data_ptr()
         # Owners never borrow. Their unused bank suffix holds FP32 TN partials.
-        scratch_address = 0 if bf16_partials else bank[matrix][pool.local_experts:].data_ptr()
+        scratch_address = 0
+        if not bf16_partials and grad.dtype == torch.bfloat16:
+            scratch_address = bank[matrix][pool.local_experts:].data_ptr()
         ack = self.storage[(1 + matrix) * rank_lines:]
         return (pool.local_experts, slots, binding.gradient_epoch, rows, columns, per_band, bands,
                 grad.data_ptr(), guest_address, local_address,
@@ -206,7 +208,9 @@ class ReplicaPipeline:
         home, cubes = pool.local_experts, pool.blocks
         rank_lines = pool.ranks * home * _LINE_WORDS
         bands_start = 3 * rank_lines + 2 * home * _LINE_WORDS
-        band_layouts = tuple(_band_layout(grad.shape[1:]) for grad in gradients)
+        # Ascend950 Blaze publishes one completion per Cube after the full TN.
+        band_layouts = tuple((grad.shape[1], 1) if grad.dtype == torch.float32 else _band_layout(grad.shape[1:])
+                             for grad in gradients)
         flags = tuple(home * bands * cubes * _LINE_WORDS for _, bands in band_layouts)
         offsets = (bands_start, bands_start + flags[0])
         done_words = cubes * _LINE_WORDS
