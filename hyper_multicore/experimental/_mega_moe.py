@@ -171,11 +171,13 @@ class MegaMoeTuningOptions:
         device_route_token_bound: Positive per-rank source token ceiling for bounded_device
             indexed MXFP8 Push or Ascend950 MXFP8 HotReplica. Indexed Push reserves the
             ceiling times Top-K, aligned to 128 rows. HotReplica also applies its receive
-            percentage and checks each placement against the current group load.
+            percentage to the reservation. It targets the current group load first and
+            can raise the target for K64 cuts without exceeding the reservation.
         expert_placement: None keeps experts on their home ranks. MXFP8 Push accepts the
             built-in HotReplicaPlanner with FP32 weight gradients. With bounded_device it
-            requires an explicit token ceiling, an integer receive_capacity_percent and
-            one guest slot per rank. Device placement uses FIFO replica queues.
+            requires an explicit token ceiling. Set receive_capacity_percent to infer the
+            guest slots per rank, or replica_slots_per_rank to infer the percentage.
+            Setting both fixes both budgets. Device placement uses FIFO replica queues.
         replica_bank: "shared" leases one compatible bank across serial layers.
             "dedicated" reserves a separate bank for this executor's resource group.
     """

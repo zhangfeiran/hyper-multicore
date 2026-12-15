@@ -62,7 +62,7 @@ class HotReplicaPlanner(BasePlanner):
 
     @property
     def receive_capacity_percent(self) -> int | Literal["auto"]:
-        """Return the configured receive policy relative to the actual routed rows."""
+        """Return the configured percentage for host admission or bounded device reservation."""
         return self._receive_capacity_percent
 
     @property
