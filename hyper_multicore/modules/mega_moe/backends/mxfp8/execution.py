@@ -276,8 +276,8 @@ class MXFP8Execution:
                 ))
         return output, saved
 
-    def _bind_shared_forward(self, buffers, route, shared_weights, hidden, spec, plan, retain_backward):
-        """Bind current shared weight views and preserve any preallocated local preparation."""
+    def _bind_shared_forward(self, buffers, shared_weights, hidden, spec, plan, retain_backward):
+        """Bind shared weight views and scratch buffers for the current forward pass."""
         shared = None
         if shared_weights is not None:
             shared = prepare_shared_forward_buffers(
@@ -413,7 +413,7 @@ class MXFP8Execution:
             origin, probabilities = self._bind_forward_probabilities(
                 buffers, spec, workspace, probs, route, capacity, device, indexed_dispatch,
             )
-            shared = self._bind_shared_forward(buffers, route, shared_weights, hidden, spec, plan, retain_backward)
+            shared = self._bind_shared_forward(buffers, shared_weights, hidden, spec, plan, retain_backward)
             if events is None:
                 events = workspace.prepare_event_counters(forward=True)
             output = None
