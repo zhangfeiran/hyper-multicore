@@ -222,23 +222,24 @@ __aicore__ inline void ReduceFp32ReplicaEdge(const __gm__ ReplicaGradientBandRec
   WaitBandCubeFlags(local, reinterpret_cast<uint64_t>(mapped), owner_produces, signal, cubes, record->epoch);
   trace.ObserveReadyWait(wait_start, band, edge.owner);
   auto src = reinterpret_cast<GM_ADDR>(record->guest + (edge.slot * matrix_elements + offset) * sizeof(float));
-#if __NPU_ARCH__ == 3510
-  // Blaze TN and the public owner allocation are both FP32. Empty owners
-  // were cleared before launch. No Cube will touch their destination.
-  auto dst = reinterpret_cast<GM_ADDR>(record->owner + (edge.owner * matrix_elements + offset) * sizeof(float));
-  AddReplicaGradient(dst, src, elements, edge.peer, lane, lanes);
-#else
-  const uint64_t scratch = GradientBandOwnerScratch(record, edge.owner);
-  if (scratch == 0 || record->scratch == 0) AscendC::Trap();
-  auto dst = reinterpret_cast<GM_ADDR>(record->scratch + ((scratch - 1) * matrix_elements + offset) * sizeof(float));
-  if (edge.last != 0) {
-    auto final =
-      reinterpret_cast<GM_ADDR>(record->owner + (edge.owner * matrix_elements + offset) * sizeof(bfloat16_t));
-    AddReplicaGradient<true>(dst, src, elements, edge.peer, lane, lanes, final);
-  } else {
-    AddReplicaGradient(dst, src, elements, edge.peer, lane, lanes);
+#if __NPU_ARCH__ == 2201
+  // Only BF16 destinations with FP32 partials need the owner's scratch and a final cast.
+  if (record->scratch != 0) {
+    const uint64_t scratch = GradientBandOwnerScratch(record, edge.owner);
+    if (scratch == 0) AscendC::Trap();
+    auto partial = reinterpret_cast<GM_ADDR>(record->scratch + ((scratch - 1) * matrix_elements + offset) * sizeof(float));
+    if (edge.last != 0) {
+      auto final = reinterpret_cast<GM_ADDR>(record->owner + (edge.owner * matrix_elements + offset) * sizeof(bfloat16_t));
+      AddReplicaGradient<true>(partial, src, elements, edge.peer, lane, lanes, final);
+    } else {
+      AddReplicaGradient(partial, src, elements, edge.peer, lane, lanes);
+    }
+    return;
   }
 #endif
+  // FP32 roots receive the sum directly. Empty owners were cleared before launch.
+  auto dst = reinterpret_cast<GM_ADDR>(record->owner + (edge.owner * matrix_elements + offset) * sizeof(float));
+  AddReplicaGradient(dst, src, elements, edge.peer, lane, lanes);
 }
 #endif
 

@@ -160,7 +160,8 @@ class PlacementResources:
                 hidden, self, tokens=spec.local_num_tokens, received=placement.receive_capacity, pipeline=True,
             )
         mode = ReplicaExecutionMode.BF16_BAND if bf16 else ReplicaExecutionMode.FP32_BAND
-        return ExpertWeightBinding(self.pool, placement, spec.expert_weight_layout, mode, role)
+        return ExpertWeightBinding(self.pool, placement, spec.expert_weight_layout, mode, role,
+                                   full_projection=spec.architecture == 3510)
 
     def record_submission(self, mode: ReplicaExecutionMode) -> None:
         """Count a submitted forward using the final execution protocol."""

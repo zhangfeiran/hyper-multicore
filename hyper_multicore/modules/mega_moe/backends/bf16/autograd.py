@@ -297,6 +297,7 @@ def _prepare_backward_execution(
     saved: _SavedBackwardState,
     grad_output: Any,
     *, owner_weights: tuple[torch.Tensor, ...] | None = None,
+    root_dtype: torch.dtype | None = None,
 ) -> _BackwardExecution:
     """Resolve workspace, event counters, and intermediate tensors for backward."""
     dispatch = (torch.empty_like(saved.dispatch) if plan.spec.dispatch_mode == "pull"
@@ -319,7 +320,7 @@ def _prepare_backward_execution(
             grad_output,
             *weights,
             dispatch[:saved.dispatch.shape[0]] if plan.reuse_backward_dispatch else None,
-            weight_grad_dtype=(weights[0].dtype if owner_weights is not None and plan.spec.architecture == 2201
+            weight_grad_dtype=(root_dtype if owner_weights is not None and plan.spec.architecture == 2201
                                else plan.weight_grad_dtype),
             group_list=groups,
             all_experts_active=bool(saved.all_experts_active.item()),
@@ -692,6 +693,7 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
             workspace.claim()
         execution = None
         ctx.weight_binding = weight_binding
+        ctx.root_dtype = weight1.dtype
         acquired = False
         launched = False
         try:
@@ -777,6 +779,7 @@ def _backward_with_state(ctx, grad_output, saved, permutation_inputs):
             saved,
             grad_output,
             owner_weights=fused_owner_weights,
+            root_dtype=ctx.root_dtype if acquired else None,
         )
         grad_weight1 = execution.intermediates.grad_weight1
         grad_weight2 = execution.intermediates.grad_weight2

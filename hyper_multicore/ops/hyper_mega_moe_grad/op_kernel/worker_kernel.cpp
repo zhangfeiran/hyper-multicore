@@ -323,13 +323,13 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
       band.flags = reinterpret_cast<GM_ADDR>(MulticoreMoE::GradientBandExpertFlags(bands, index, core_num));
     } else {
       const uint64_t scratch = MulticoreMoE::GradientBandOwnerScratch(bands, index);
-      if (replica_bf16_partials_) {
-        offset = index * elements * sizeof(bfloat16_t);
+      if (replica_bf16_partials_ || bands->scratch == 0) {
+        // When the public tensor matches the TN output, even a split owner writes it directly.
+        offset = index * elements * (replica_bf16_partials_ ? sizeof(bfloat16_t) : sizeof(float));
         if (scratch != 0) {
           band.flags = reinterpret_cast<GM_ADDR>(MulticoreMoE::GradientBandExpertFlags(bands, index, core_num));
         }
       } else if (scratch != 0) {
-        if (bands->scratch == 0) AscendC::Trap();
         base = reinterpret_cast<GM_ADDR>(bands->scratch);
         offset = (scratch - 1) * elements * sizeof(float);
         band.flags = reinterpret_cast<GM_ADDR>(MulticoreMoE::GradientBandExpertFlags(bands, index, core_num));

@@ -320,6 +320,7 @@ class ExpertWeightBinding:
     device_role: torch.Tensor
     token: object = field(default_factory=object)
     gradient_storage: tuple = ()
+    full_projection: bool = False
 
     def acquire(
         self, weights: tuple[torch.Tensor, ...], *, backward: bool = False,

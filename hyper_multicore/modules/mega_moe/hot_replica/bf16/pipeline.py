@@ -208,8 +208,8 @@ class ReplicaPipeline:
         home, cubes = pool.local_experts, pool.blocks
         rank_lines = pool.ranks * home * _LINE_WORDS
         bands_start = 3 * rank_lines + 2 * home * _LINE_WORDS
-        # Ascend950 Blaze publishes one completion per Cube after the full TN.
-        band_layouts = tuple((grad.shape[1], 1) if grad.dtype == torch.float32 else _band_layout(grad.shape[1:])
+        # Peer flag offsets must depend on the producer, even when roots have different dtypes.
+        band_layouts = tuple((grad.shape[1], 1) if binding.full_projection else _band_layout(grad.shape[1:])
                              for grad in gradients)
         flags = tuple(home * bands * cubes * _LINE_WORDS for _, bands in band_layouts)
         offsets = (bands_start, bands_start + flags[0])

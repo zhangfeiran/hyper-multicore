@@ -23,7 +23,6 @@ import torch.distributed as dist
 from torch.utils.checkpoint import checkpoint
 
 from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions
-from hyper_multicore._loader import query_npu_arch
 from hyper_multicore.experimental import HotReplicaPlanner, MegaMoeSchedulerOptions, MegaMoeTuningOptions
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.native import load_bridge
 from tests.torch._test_mega_moe_device_route import _reject_route_readback
@@ -130,7 +129,6 @@ def test_placement_checkpoint_and_close():
     tokens, hidden, intermediate, home, top_k = 512, 512, 256, 4, 2
     with _ep() as (rank, device):
         torch.manual_seed(437 + rank)
-        dtype = torch.float32 if query_npu_arch(device.index) == 3510 else torch.bfloat16
         hidden_states = torch.randn((tokens, hidden), device=device, dtype=torch.bfloat16).requires_grad_()
         upstream = torch.randn_like(hidden_states) * .02
         ids = torch.arange(top_k, device=device, dtype=torch.int32).expand(tokens, -1).contiguous()
@@ -141,7 +139,7 @@ def test_placement_checkpoint_and_close():
         for transpose in (False, True):
             def _weight(rows, columns, eoi=transpose):
                 shape = (home, columns, rows) if eoi else (home, rows, columns)
-                return (torch.randn(shape, device=device, dtype=dtype) * .02).requires_grad_()
+                return (torch.randn(shape, device=device, dtype=torch.float32) * .02).requires_grad_()
 
             inputs = hidden_states, probs, _weight(hidden, 2 * intermediate), _weight(intermediate, hidden)
             with closing(_expert(*geometry, numerics=opts, dispatch_mode="push")) as reference:
@@ -152,7 +150,12 @@ def test_placement_checkpoint_and_close():
                     return executor(x, ids, p, expert_weights=(first, second), tokens_per_expert=counts)
 
                 output = checkpoint(_call, *inputs, use_reentrant=False)
-                _compare((output, *torch.autograd.grad(output, inputs, upstream)), expected, rtol=.02, atol=.002)
+                actual = (output, *torch.autograd.grad(output, inputs, upstream))
+                _compare(actual, expected, rtol=.02, atol=.002)
+                for grad, ref in zip(actual[-2:], expected[-2:], strict=True):
+                    # Casting BF16 back to FP32 would pass the dtype check alone.
+                    assert grad.dtype == ref.dtype == torch.float32
+                    assert torch.linalg.vector_norm(grad - ref) <= 1e-5 * torch.linalg.vector_norm(ref)
                 pool = op._resource_group.resources.placement.pool  # pylint: disable=protected-access
                 assert pool.statistics["device_publications"] >= 2
             assert pool.closed
