@@ -91,7 +91,7 @@ output = experts(
 
 BF16 权重支持 EIO `([e,H,2I], [e,I,H])` 和 EOI `([e,2I,H], [e,H,I])`。
 布局在首次使用时确定，后续须一致。EOI 权重须连续。
-Ascend 950PR&950DT系列产品的 BF16 路径在使用 FP32 partial dW 时也接受两组 FP32 原属权重，
+BF16 路径在使用 FP32 partial dW 时也接受两组 FP32 原属权重，
 在计算前转换为 BF16，并为 FP32 叶子参数返回 FP32 梯度。
 FSDP 等参数管理机制应在专家模块的 forward 中传入本次已 unshard 的权重。MXFP8 权重见[下节](#mxfp8-权重约定)。
 

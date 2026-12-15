@@ -548,11 +548,11 @@ class MegaMoeExperts(MulticoreModule):
             )
         if weight1.dtype != hidden_states.dtype or weight2.dtype != hidden_states.dtype:
             grad_dtype = self._resource_group.specification["partial_weight_grad_dtype"]
-            fp32 = grad_dtype == "float32" or (self._replica_runtime and grad_dtype is None)
-            if (not fp32 or weight1.dtype != torch.float32 or weight2.dtype != torch.float32
-                    or query_npu_arch(hidden_states.device.index) != 3510):
+            fp32 = grad_dtype == "float32" or (
+                self._replica_runtime and grad_dtype is None and query_npu_arch(hidden_states.device.index) == 3510)
+            if not fp32 or weight1.dtype != torch.float32 or weight2.dtype != torch.float32:
                 raise _InvalidExpertWeightType(
-                    "BF16 experts require BF16 weights or Ascend950 FP32 roots with FP32 dW.")
+                    "BF16 experts require BF16 weights or two FP32 roots with FP32 dW.")
         if layout == "EOI" and (
             not weight1.is_contiguous() or not weight2.is_contiguous()
         ):

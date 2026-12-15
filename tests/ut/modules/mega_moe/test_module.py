@@ -968,6 +968,30 @@ class TestMegaMoeExperts(unittest.TestCase):
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
+    def test_bf16_fp32_roots_require_fp32_partials(self) -> None:
+        """Both platforms accept paired roots only with effective FP32 partials."""
+        x, w = torch.empty(4, 8, dtype=torch.bfloat16), torch.empty(2, 8, 8)
+        for arch, hot, dtype, valid in (
+            (2201, False, "float32", True), (2201, True, "float32", True),
+            (2201, True, None, False), (3510, True, None, True),
+            (3510, False, None, False), (3510, True, "native", False),
+        ):
+            group = SimpleNamespace(specification={"partial_weight_grad_dtype": dtype})
+            module = SimpleNamespace(_resource_group=group, _replica_runtime=hot)
+            validate = partial(MegaMoeExperts._validate_weight_storage, module, x, w)
+            with self.subTest(arch=arch, hot=hot, dtype=dtype), patch.object(
+                mega_moe_module, "query_npu_arch", return_value=arch,
+            ):
+                if valid:
+                    validate(w, "EIO")
+                else:
+                    with self.assertRaisesRegex(TypeError, "FP32 dW"):
+                        validate(w, "EIO")
+                with self.assertRaisesRegex(TypeError, "two FP32"):
+                    validate(w.bfloat16(), "EOI")
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
     def test_forward_rejects_invalid_weights_before_resource_creation(self) -> None:
         """Feature: MegaMoe public API and resource lifecycle.
 

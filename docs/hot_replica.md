@@ -38,7 +38,7 @@ experts = MegaMoeExperts(
 所有成员须使用兼容的原生制品和一致的有效配置。HotReplica 需要显式 EP 组、至少两个 rank 和 Push。
 BF16 要求全组可直接访问对称堆，每卡最多 64 个原属专家，投影面积 H × I 为 16 的倍数，投影偏移适配 INT32。
 Ascend 950PR&950DT系列产品的 BF16 HotReplica 在省略 partial 精度时使用 FP32，拒绝显式的 `"native"`。
-需要公开 FP32 权重梯度时，在该系列产品上同时提供两组 FP32 原属参数并选用 FP32 partial。
+需要公开 FP32 权重梯度时，两代产品都可同时提供两组 FP32 原属参数并选用 FP32 partial。
 计算使用 BF16 权重。叶子参数为 BF16 时，最终梯度仍按叶子类型返回。
 
 MXFP8 使用 FP32 原属参数、FP32 TN 和 FP32 权重梯度。设置

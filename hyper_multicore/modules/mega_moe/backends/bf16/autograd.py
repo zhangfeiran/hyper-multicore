@@ -237,7 +237,9 @@ def _allocate_backward_intermediates(
 
 
 def _native_weight_operand(weight: torch.Tensor, plan: MegaMoePlan) -> torch.Tensor:
-    """Prepare one expert operand without copying native EOI storage."""
+    """Cast inside the autograd boundary so FP32 roots retain FP32 gradients."""
+    if weight.dtype == torch.float32:
+        weight = weight.bfloat16()
     if plan.spec.expert_weight_layout == "EOI":
         return weight
     return weight.contiguous()
@@ -690,14 +692,11 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
             workspace.claim()
         execution = None
         ctx.weight_binding = weight_binding
-        if weight1.dtype == torch.float32:
-            # Convert inside the Function so autograd retains the FP32 inputs
-            # as gradient targets. Save only the operands actually consumed.
-            weight1, weight2 = weight1.bfloat16(), weight2.bfloat16()
-        owner_weights = weight1, weight2
         acquired = False
         launched = False
         try:
+            owner_weights = _native_weight_operand(weight1, plan), _native_weight_operand(weight2, plan)
+            weight1, weight2 = owner_weights
             if weight_binding is not None:
                 weight1, weight2 = weight_binding.acquire(owner_weights)
                 acquired = True
@@ -833,12 +832,10 @@ def execute_mega_moe(
     Returns:
         Expert-major output rows with independent storage.
     """
-    # Input-output weight views are materialized outside Function.forward so
-    # gradients reach the caller's original weights. Output-input storage is native.
     return _MegaMoeFunction.apply(
         routed_tokens,
-        _native_weight_operand(weight1, plan),
-        _native_weight_operand(weight2, plan),
+        weight1,
+        weight2,
         route,
         plan,
         workspace,
@@ -881,8 +878,8 @@ def execute_mega_moe_with_permutation(
     """
     return _MegaMoeFunction.apply(
         hidden_states,
-        _native_weight_operand(weight1, plan),
-        _native_weight_operand(weight2, plan),
+        weight1,
+        weight2,
         route.metadata,
         plan,
         workspace,
@@ -944,8 +941,6 @@ def _execute_mega_moe_without_autograd(
     try:
         # The fused descriptor still reads owner storage after acquire returns
         # guest bank views. Retain any contiguous copies through the launch.
-        if weight1.dtype == torch.float32:
-            weight1, weight2 = weight1.bfloat16(), weight2.bfloat16()
         owner_weights = _native_weight_operand(weight1, plan), _native_weight_operand(weight2, plan)
         weight1, weight2 = owner_weights
         if weight_binding is not None:
