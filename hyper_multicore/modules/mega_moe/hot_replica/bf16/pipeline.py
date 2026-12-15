@@ -28,6 +28,8 @@ from hyper_multicore.modules.mega_moe.route import _upload_route_tensor
 from hyper_multicore.scheduler.config import RuntimeConfigC
 from hyper_multicore.shmem._api import _put_sdma
 
+from .native import load_bridge
+
 _LINE_WORDS = 16
 _LAUNCH_MAGIC = 0x4D4F4F4E45505752
 _LAUNCH_EXTENSION_VERSION = 1
@@ -124,6 +126,7 @@ class ReplicaPipeline:
         self.epoch = 0
         self.resident = None
         self.streams = []
+        self.peer_bases = None
 
     @property
     def signal_words(self) -> int:
@@ -147,6 +150,7 @@ class ReplicaPipeline:
     def bind(self, storage: torch.Tensor) -> None:
         """Start a fresh epoch sequence on the current symmetric allocation."""
         self.storage = storage
+        self.peer_bases = None
         self.epoch = 0
         self.resident = None
         self.storage.zero_()
@@ -160,6 +164,7 @@ class ReplicaPipeline:
         self.epoch = 0
         self.resident = None
         self.streams.clear()
+        self.peer_bases = None
 
     def plan(
         self, placement: Any, slots: int | None = None,
@@ -190,7 +195,9 @@ class ReplicaPipeline:
         if not backward or self.resident is not binding.token:
             self.resident = None
             snapshot = binding.snapshot
-            if snapshot is None:
+            if snapshot is None and binding.device_role is not None:
+                self._publish_device_weights(weights, binding)
+            elif snapshot is None:
                 self._publish_weights(weights, binding, ready, rank_lines, backward)
             else:
                 pool.restore_snapshot(snapshot)
@@ -220,6 +227,21 @@ class ReplicaPipeline:
             if len(copies) <= self.pool.local_experts:
                 copies[peer].wait_event(credit_ready)
         return copies[peer]
+
+    def _publish_device_weights(self, weights, binding):
+        """Use direct peer mappings for this heap and the current materialized weights."""
+        pool = self.pool
+        bridge = load_bridge()
+        if self.peer_bases is None:
+            bases = bridge.replica_bases(self.storage, *pool.leased_banks, pool.rank)
+            self.peer_bases = _words_tensor(bases, pool.device).view(torch.int64)
+        stream = torch.npu.current_stream(pool.device)
+        self.peer_bases.record_stream(stream)
+        binding.device_role.record_stream(stream)
+        bridge.publish_weights(binding.device_role, self.peer_bases, *weights, pool.rank, self.epoch,
+                               2 * pool.blocks)
+        stats = pool.statistics
+        stats["device_publications"] = stats.get("device_publications", 0) + 1
 
     def _publish_weights(self, weights, binding, ready, rank_lines, backward):
         """Transfer live owner projections after the guest credits arrive."""
@@ -320,7 +342,12 @@ class ReplicaPipeline:
             done_words = pool.blocks * _LINE_WORDS
             local_address = local_flags[matrix * flags[0]:].data_ptr()
             done_address = local_flags[sum(flags) + matrix * done_words:].data_ptr()
-            if not bf16_partials:
+            if binding.device_role is not None:
+                # Monotone moves make owners and guests disjoint. The bank
+                # lease already covers the last remote gradient reader.
+                if not bf16_partials:
+                    scratch_address = bank[matrix][pool.local_experts:].data_ptr()
+            elif not bf16_partials:
                 scratch = _gradient_owner_scratch(grad, touched, binding.placement.owner_rows)
                 scratch_address = scratch.data_ptr()
                 retained.append(scratch)
@@ -352,7 +379,7 @@ class ReplicaPipeline:
         done_words = cubes * _LINE_WORDS
         retained: list[torch.Tensor] = []
         local_flags = (torch.zeros(sum(flags) + 2 * done_words, dtype=torch.int32, device=pool.device)
-                       if owned else None)
+                       if owned or binding.device_role is not None else None)
         if local_flags is not None:
             retained.append(local_flags)
         records = [
@@ -362,8 +389,15 @@ class ReplicaPipeline:
             )
             for matrix in (1, 0)
         ]
-        protocol = 3 if bf16_partials else 2
-        metadata = _words_tensor((protocol, 3, 3 + len(records[0]), *records[0], *records[1]), pool.device)
+        if binding.device_role is None:
+            protocol = 3 if bf16_partials else 2
+            metadata = _words_tensor((protocol, 3, 3 + len(records[0]), *records[0], *records[1]), pool.device)
+        else:
+            headers = _words_tensor((*records[0][:16], *records[1][:16]), pool.device)
+            binding.device_role.record_stream(torch.npu.current_stream(pool.device))
+            metadata = load_bridge().replica_bands(binding.device_role, headers, home, bf16_partials)
+            stats = pool.statistics
+            stats["device_gradient_tables"] = stats.get("device_gradient_tables", 0) + 1
         stream = torch.npu.current_stream(pool.device)
         for tensor in (*retained, metadata):
             tensor.record_stream(stream)

@@ -28,7 +28,7 @@ from hyper_multicore import _collective
 
 from hyper_multicore.modules.mega_moe.heap_manager import _HeapCapacityError, _WorkspaceLayout
 from hyper_multicore.modules.mega_moe.route import (
-    PlacementWire, PlacementWireCache, RouteMetadata, _host_count_metadata, _upload_route_tensor,
+    PlacementWire, PlacementWireCache, PreparedTopKRoute, RouteMetadata, _host_count_metadata, _upload_route_tensor,
 )
 from hyper_multicore.modules.mega_moe.spec import (
     MegaMoeSpec, _COMMUNICATION_SPLIT, _align_capacity, _resolve_receive_capacity,
@@ -41,6 +41,8 @@ from ..planner.hot_replica import HotReplicaPlanner, replica_slot_budget
 from ..planner.plan import ExpertExecutionPlan, ExpertReplicaConfig
 from ..planner.receive import ReplicaCost, receive_limit
 from ..mx_gradient import MXGradientPool
+from ..device_route import prepare_device_route
+from .native import load_bridge
 from .bank import ExpertWeightBinding, ReplicaExecutionMode, SharedExpertPool
 from .pipeline import ReplicaPipeline, fused_replica_slots, supports_bounded_placement, supports_pipeline
 
@@ -240,7 +242,7 @@ class PlacementResources:
         spec = parent.spec
         can_split_weights = supports_bounded_placement(spec)
         self.requires_fused_return = can_split_weights and spec.expert_weight_layout == "EIO"
-        supported = built_in and can_split_weights
+        supported = built_in and can_split_weights and not specification.get("device_replica_planner")
         self.bounded = (BoundedPlacement(spec, replica_slots_per_rank=self.replica_slots_per_rank,
                                         nodes=rank_nodes)
                         if supported else None)
@@ -251,11 +253,32 @@ class PlacementResources:
             fp32_partials = self._uses_fp32_partials()
             self.pipeline_enabled = (fp32_partials or bf16_partials) and supports_pipeline(
                 spec, 1, bank_experts=self.bank_extent, bf16_partials=not fp32_partials)
+        self.device_route = None
+        self.mte_edges = ()
         self.statistics = {
             "invocations": 0, "placement_candidates": 0, "placements": 0,
             "heap_rejections": 0, "protocol_rejections": 0,
             "route_replays": 0, "route_replay_misses": 0, "skipped_recomputes": 0,
         }
+
+    def prepare_route(
+        self, hidden: torch.Tensor, ids: torch.Tensor, probs: torch.Tensor,
+        supplied_counts: torch.Tensor | None, mask: int,
+    ) -> PreparedTopKRoute:
+        """Use logical source permutation for the device plan, including empty plans."""
+        return prepare_device_route(self, hidden, ids, probs, supplied_counts, mask)
+
+    def bind_device(
+        self, hidden: torch.Tensor, placement: _LoweredPlacement, bands: bool,
+    ) -> ExpertWeightBinding:
+        """Keep the same device edge table through publication and gradient return."""
+        del bands  # BF16 always uses contiguous source intervals.
+        spec = self.parent.spec
+        role = load_bridge().replica_role(
+            placement.copies, placement.route_metadata.group_list, spec.rank_id, not self._uses_fp32_partials(),
+        )
+        return self.bind(hidden, placement, tokens=spec.local_num_tokens, mandatory=True,
+                         training=True, device_role=role)
 
     def select(
         self,
@@ -377,7 +400,7 @@ class PlacementResources:
 
     def bind(
         self, hidden: torch.Tensor, placement: _LoweredPlacement | None, *, tokens: int,
-        mandatory: bool = False, training: bool = False,
+        mandatory: bool = False, training: bool = False, device_role: torch.Tensor | None = None,
     ) -> ExpertWeightBinding | None:
         """Use a prepared placement to bind the existing BF16 runtime."""
         if placement is None:
@@ -387,7 +410,7 @@ class PlacementResources:
         if tuple(placement.counts_by_source.shape) != (spec.ep_size, experts):
             raise ValueError("Expert placement counts must match the EP group and borrowed capacity")
         self.statistics["placement_candidates"] += 1
-        mode, slots = self._execution_mode(placement)
+        mode, slots = self._execution_mode(placement, device_role)
         if training and mode is ReplicaExecutionMode.STAGED:
             self.statistics["protocol_rejections"] += 1
             if not mandatory:
@@ -403,7 +426,7 @@ class PlacementResources:
             raise RuntimeError("The selected HotReplica protocol does not match its bank")
         return ExpertWeightBinding(
             self.pool, placement, spec.expert_weight_layout, mandatory=mandatory,
-            execution_mode=mode, fused_slots=slots,
+            execution_mode=mode, fused_slots=slots, device_role=device_role,
         )
 
     def record_submission(self, mode: ReplicaExecutionMode) -> None:
@@ -412,9 +435,9 @@ class PlacementResources:
         mode_key = mode.value + "_bindings"
         self.statistics[mode_key] = self.statistics.get(mode_key, 0) + 1
 
-    def _execution_mode(self, placement):
+    def _execution_mode(self, placement, device_role=None):
         """Check whether the configured partial dtype fits the active slots."""
-        if self.pipeline_enabled and placement.copies_by_rank:
+        if self.pipeline_enabled and (placement.copies_by_rank or device_role is not None):
             fp32_partials = self._uses_fp32_partials()
             slots = fused_replica_slots(
                 self.parent.spec, placement, bank_experts=self.bank_extent, bf16_partials=not fp32_partials)

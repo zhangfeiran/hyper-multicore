@@ -203,7 +203,7 @@ def _resolve_recompute_options(recompute_options, precision, shared_intermediate
 
 
 def _resolve_route_options(tuning, precision, options):
-    """Resolve indexed routing or MX device placement once per executor."""
+    """Resolve indexed routing or device placement once per executor."""
     mode, bound = tuning.route_mode, tuning.device_route_token_bound
     options.update(route_mode=mode, device_route_token_bound=bound, local_num_tokens=_COMMUNICATION_SPLIT,
                    max_local_num_tokens=None, max_receive_rows=None,
@@ -230,12 +230,14 @@ def _resolve_route_options(tuning, precision, options):
 
 
 def _resolve_bounded_placement(tuning, precision, options):
-    """Bind MXFP8 placement to its source bound and live receive policy."""
+    """Bind device placement to its source bound and live receive policy."""
     bound = tuning.device_route_token_bound
-    if precision != "mxfp8":
-        raise ValueError("Bounded HotReplica requires Ascend950 MXFP8 Push")
+    # pylint: disable-next=unidiomatic-typecheck
+    if precision == "bf16" and (type(tuning.expert_placement) is not HotReplicaPlanner or
+                                tuning.dispatch_mode != "push"):
+        raise ValueError("Bounded BF16 HotReplica requires Push and the built-in planner")
     if bound is None:
-        raise ValueError("Bounded MXFP8 HotReplica requires device_route_token_bound")
+        raise ValueError(f"Bounded {precision.upper()} HotReplica requires device_route_token_bound")
     options.update(local_num_tokens=_align_capacity(bound), max_local_num_tokens=bound)
     if options["cross_node_cost"] is not None:
         raise ValueError("Bounded HotReplica does not support cross_node_cost")
@@ -255,7 +257,7 @@ def _minimum_replica_percent(home, slots):
     return max(100 * (slots + 1) // slots + 1, (25 * (home + slots + 1)**2 + area - 1) // area)
 
 
-def _resolve_mx_receive_bound(specification):
+def _resolve_receive_bound(specification):
     """Reserve the full input ceiling. The device enforces the unpadded limit on live counts."""
     tokens = specification["device_route_token_bound"]
     top_k = specification["top_k"]
@@ -276,7 +278,7 @@ def _resolve_mx_receive_bound(specification):
         specification["max_receive_rows"] = receive_limit(percent, tokens * top_k, 1)
     rows = specification["max_receive_rows"]
     if not isinstance(rows, int) or isinstance(rows, bool) or not 0 < rows <= 2**31 - _COMMUNICATION_SPLIT:
-        raise ValueError("MXFP8 receive capacity must fit INT32 after tile alignment")
+        raise ValueError("Device receive capacity must fit INT32 after tile alignment")
 
 
 def _resolve_dispatch_options(tuning, precision, numerics, recompute, indexed_push):
@@ -531,7 +533,7 @@ class MegaMoeExperts(MulticoreModule):
             raise ValueError("MXFP8 FC2 preweighting requires top_k <= 512 for output restoration")
         local_num_tokens = specification["local_num_tokens"]
         if specification["max_local_num_tokens"] is not None:
-            _resolve_mx_receive_bound(specification)
+            _resolve_receive_bound(specification)
         if specification["dispatch_mode"] == "pull" and initial_capacity_factor > 1.0:
             local_num_tokens = _grow_source_capacity(
                 local_num_tokens, local_num_tokens, initial_capacity_factor,

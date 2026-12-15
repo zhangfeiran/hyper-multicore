@@ -437,7 +437,8 @@ def _replica_trace_tags(plan, binding):
         "replica_ep_rank": str(ep_rank),
         "replica_home_slots": str(binding.pool.local_experts),
         "replica_physical_slots": str(plan.spec.local_experts),
-        "replica_guest_experts": ",".join(map(str, binding.placement.copies_by_rank[ep_rank])),
+        "replica_guest_experts": (",".join(map(str, binding.placement.copies_by_rank[ep_rank]))
+                                  if binding.placement.copies_by_rank else "device"),
     }
 
 

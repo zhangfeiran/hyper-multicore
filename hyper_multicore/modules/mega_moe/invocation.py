@@ -103,8 +103,7 @@ def prepare_expert_invocation(
         if pull:
             leased_workspace = resources.workspace
 
-    mx_placement = placement is not None and getattr(resources.spec, "precision", "bf16") == "mxfp8"
-    if mx_placement:
+    if placement is not None and getattr(resources.spec, "device_replica_planner", False):
         with torch.inference_mode(False), torch.no_grad():
             route = placement.prepare_route(hidden, ids, probs, counts, mask)
         if tensor_dump:

@@ -341,7 +341,9 @@ def bind_mega_moe_spec(
     top_k = specification["top_k"]
     dispatch_mode = specification.get("dispatch_mode", "push")
     max_receive_rows = specification.get("max_receive_rows")
-    if max_receive_rows is not None and architecture != 3510:
+    bf16_device = (specification.get("precision") == "bf16" and specification.get("device_replica_planner")
+                   and architecture == 2201 and dispatch_mode == "push")
+    if max_receive_rows is not None and architecture != 3510 and not bf16_device:
         raise ValueError("Bounded device routing requires Ascend950")
     return MegaMoeSpec(
         local_num_tokens=local_num_tokens,

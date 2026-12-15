@@ -32,7 +32,7 @@ from hyper_multicore.experimental import (
 from hyper_multicore._loader import query_npu_arch
 from hyper_multicore._device import device_ub_bytes
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import backend as mx_backend
-from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import HOME_PREFIX
+from hyper_multicore.modules.mega_moe.hot_replica.device_route import HOME_PREFIX
 from hyper_multicore.modules.mega_moe.route import (
     RouteMetadata,
     _INVALID_WEIGHT_MASK,

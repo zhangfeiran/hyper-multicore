@@ -1,17 +1,32 @@
-# Copyright 2026 Huawei Technologies Co., Ltd. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
 """Bind aligned Ascend950 routes to the shared MegaMoe MXFP8 executor."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 
 from hyper_multicore._loader import load_torch_npu
-from .. import route
+from ..route import PreparedTopKRoute, _permute_topk_input
 from ..backends.mxfp8 import replica_launch
 from ..spec import MegaMoeSpec
 from .bf16.resources import _get_mega_bank, _release_mega_bank
-from .mx_fixed_route import HOME_PREFIX, MXDeviceReplicaRoute, use_home_prefix
+from .device_route import prepare_device_route, use_home_prefix
 from .mx_gradient import MXGradientPool
 from .mx_prefetch import MXDeviceWeightPrefetch
 from .placement import _LoweredPlacement
@@ -57,7 +72,7 @@ def _bounded_permutation_input(hidden: torch.Tensor, mask: int) -> torch.Tensor:
 
 def _permute_packet_words(packet, ids):
     """Use the native 16-bit copy path for the whole aligned data-and-scale packet."""
-    rows, inverse = route._permute_topk_input(packet.view(torch.bfloat16), ids)
+    rows, inverse = _permute_topk_input(packet.view(torch.bfloat16), ids)
     return rows.view(torch.int8), inverse
 
 
@@ -68,7 +83,7 @@ def _permute_bounded_input(hidden, ids, spec, mask):
             and hidden.is_contiguous() and 0 < hidden.shape[1] <= 5120 and not hidden.shape[1] % 64
             and ids.numel() * hidden.shape[1] < 1 << 32):
         return _permute_packet_words(source, ids)
-    return route._permute_topk_input(source, ids)
+    return _permute_topk_input(source, ids)
 
 
 @dataclass(frozen=True)
@@ -85,7 +100,7 @@ class MXPlacementResources:
     """Select MXFP8 routes and own their lazy prefetch and FP32 return banks."""
 
     @staticmethod
-    def initial_bank_bytes(parent, tensor, requested):
+    def initial_bank_bytes(parent: Any, tensor: torch.Tensor, requested: int) -> int:
         """Size the mandatory first bank without allocating or binding it."""
         spec = parent.spec
         manager = parent.heap_manager
@@ -96,94 +111,45 @@ class MXPlacementResources:
         )
         return pool.allocation_bytes
 
-    def __init__(self, parent, *, replica_slots_per_rank, dedicated_bank, receive_capacity_percent,
-                 rank_nodes, mte_edges):
+    def __init__(
+        self, parent: Any, *, replica_slots_per_rank: int, dedicated_bank: bool, receive_capacity_percent: int,
+        rank_nodes: tuple[int, ...], mte_edges: tuple[tuple[bool, ...], ...],
+    ) -> None:
+        """Bind MXFP8 storage and topology to one execution resource."""
         self.parent = parent
         self.pool = None
         self.dedicated_bank = dedicated_bank
         self.replica_slots_per_rank = replica_slots_per_rank
         self.receive_capacity_percent = receive_capacity_percent
-        self.nodes = rank_nodes
+        self.rank_nodes = rank_nodes
         self.mte_edges = mte_edges
-        self._bounded_route = None
-        self.statistics = dict(invocations=0, placements=0)
+        self.device_route = None
+        self.statistics = {"invocations": 0, "placements": 0}
 
-    def prepare_route(self, hidden, ids, probs, supplied_counts, mask):
+    def prepare_route(
+        self, hidden: torch.Tensor, ids: torch.Tensor, probs: torch.Tensor,
+        supplied_counts: torch.Tensor | None, mask: int,
+    ) -> PreparedTopKRoute:
         """Gather logical counts once and materialize only the route selected for this invocation."""
-        parent = self.parent
-        spec, workspace = parent.spec, parent.workspace
-        flat_ids = route._validate_topk_inputs(hidden, ids, probs)
-        if supplied_counts is not None:
-            try:
-                route._validate_supplied_counts(supplied_counts, spec.num_experts, flat_ids.device)
-            except (TypeError, ValueError):
-                if spec.ep_size == 1:
-                    raise
-                mask |= route._INVALID_COUNTS_MASK
-        stream = torch.npu.current_stream(hidden.device)
+        spec = self.parent.spec
         mask = _source_packet_mask(spec, mask)
-        bands = use_home_prefix(spec)
-        if bands:
-            mask |= HOME_PREFIX
-        if self._bounded_route is None:
-            self._bounded_route = MXDeviceReplicaRoute(
-                spec, self.nodes, hidden.device, mte_edges=self.mte_edges,
-                receive_percent=self.receive_capacity_percent, slots=self.replica_slots_per_rank,
-            )
-        planner = self._bounded_route
-        tokens = hidden.shape[0]
-        valid = tokens <= spec.max_local_num_tokens and not mask & route._INVALID_ROUTE_INPUT_MASK
-        permuted = None
-        if valid and not mask & _SOURCE_FP8_PACKET_MASK and route._can_fuse_count(hidden, spec, supplied_counts):
-            permuted, supplied_counts = route._permute_and_count(hidden, ids, spec)
-        counts, payload, invalid = route._dynamic_route_payload(
-            hidden, flat_ids, spec, supplied_counts, mask, workspace, stream=stream,
-        )
-        workspace.wait_for_reuse(stream=stream)
-        gathered, work = route._start_dynamic_gather(payload, spec)
-        try:
-            # A logical source needs only local IDs, so its permutation can overlap the gather.
-            if not invalid and permuted is None:
-                permuted = _permute_bounded_input(hidden, ids, spec, mask)
-        finally:
-            if work is not None:
-                work.wait()
-        active_spec = parent._route_spec(spec.ep_size * planner.width)
-        virtual_wire, copies, offsets, sizes = planner.prepare(gathered, spec.rank_id, spec.hidden_size, bands)
-        metadata = route._unpack_route_offsets(
-            offsets, sizes, active_spec, active_spec.receive_capacity, guest_bands=bands, home_prefix=bands)
-        metadata = metadata.with_active_experts(False, tokens, active_spec.local_num_tokens)
-        if invalid:
-            stream.synchronize()
-            raise RuntimeError("Input exceeds device_route_token_bound or has invalid MegaMoe route participation")
-        cap = spec.max_receive_rows
-        placement = _LoweredPlacement(
-            virtual_ids=None, copies_by_rank=None,
-            counts_by_source=virtual_wire[:, 3:], copies=copies,
-            borrowed_capacity=copies.shape[1], receive_capacity=cap, local_receive_capacity=cap,
-            published_slots=copies.shape[1],
-            owner_rows=None, route_metadata=metadata,
-        )
-        if self.pool is None:
-            self._allocate_banks(hidden, spec.local_num_tokens, cap)
-        parent.prepare_auto_workspace(spec.local_num_tokens, cap, hidden)
-        routed, mapping = permuted
-        self.statistics["invocations"] += 1
-        self.statistics["placements"] += 1
-        start = 3 + spec.rank_id * planner.width
-        received = (virtual_wire[:, start:start + planner.width] if bands else
-                    metadata.combine_size.reshape(spec.ep_size, planner.width))
-        return route.PreparedTopKRoute(
-            routed, mapping, counts, received, metadata,
-            maximum_received_slots=cap,
-            weight_binding=MXBindings(placement, self.pool.prefetch, self.pool, bands),
+        return prepare_device_route(
+            self, hidden, ids, probs, supplied_counts, mask, bands=use_home_prefix(spec),
+            packet_permute=_permute_bounded_input if mask & _SOURCE_FP8_PACKET_MASK else None,
         )
 
-    def can_close(self):
+    def bind_device(self, hidden: torch.Tensor, placement: _LoweredPlacement, bands: bool) -> MXBindings:
+        """Lease the MXFP8 projections and FP32 return buffers for the device plan."""
+        if self.pool is None:
+            self._allocate_banks(hidden, self.parent.spec.local_num_tokens, placement.receive_capacity)
+        self.statistics["placements"] += 1
+        return MXBindings(placement, self.pool.prefetch, self.pool, bands)
+
+    def can_close(self) -> bool:
         """Check whether saved graphs still reference the FP32 return bank."""
         return self.pool is None or self.pool.can_close()
 
-    def close(self):
+    def close(self) -> None:
         """Release the bank and cached route metadata."""
         _release_mega_bank(self)
 

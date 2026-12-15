@@ -167,7 +167,7 @@ FP32 梯度归并到原属参数。模型继续传入原始专家参数和逻辑
 | SiTUGLU、SiLU 后裁剪 | 支持 | 支持 | 支持 | — |
 | FC2 前后加权、FP32 partial dW | 支持 | 支持 | 支持 | 支持 |
 | PyTorch FX 前反向，使用 FC2 前加权 | 支持 | 支持 | 支持 | — |
-| [有界设备路由](#设备路由) | Pull | Pull | Pull | Pull、MXFP8 索引 Push、HotReplica Push |
+| [有界设备路由](#设备路由) | Pull | Pull、HotReplica Push | Pull | Pull、MXFP8 索引 Push、HotReplica Push |
 | HotReplica 专家放置 | — | MTE，默认 Push，可选 Pull¹ | — | 有界 Push，FP32 partial dW |
 | [共享专家融合](#mxfp8-共享专家) | — | — | — | 支持 |
 | [选择性重算](#选择性重算) | — | — | — | 支持路由输入重放、路由激活重算和共享专家重算 |
@@ -394,14 +394,14 @@ return self.experts.forward_fx(
 | --- | --- | --- |
 | 关闭 | Pull，等长输入 | 本轮每卡输入 token 数 × Top-K，向上对齐到 128 行，最少 128 行 |
 | 关闭 | MXFP8 索引 Push | 等长时同 Pull。指定 `device_route_token_bound` 后允许不等长，改用该上界 × Top-K 对齐 |
-| 内置 `HotReplicaPlanner` | Ascend 950 MXFP8 整专家 Push | 按 `device_route_token_bound × top_k × 百分比` 向上取整预留。本轮按实际平均行数规划，必要时使用 K64 修复预算 |
+| 内置 `HotReplicaPlanner` | A3 BF16 Push、Ascend 950 MXFP8 Push | 按 `device_route_token_bound × top_k × 百分比` 向上取整预留。本轮按实际平均行数规划，必要时使用 K64 修复预算 |
 
 关闭 HotReplica 时，如需按本轮实际接收量管理空间，使用 `MegaMoeTuningOptions(dispatch_mode="push")`，
 同时移除设备路由模式和源 token 上界。无副本的有界路径要求调用方保证最忙目标卡的接收量也在上限内。
 MXFP8 索引 Push 要求
 `forward_dispatch_dtype="mxfp8"`、UDMA、FC2 前加权和 `MegaMoeRecomputeOptions(permute=True)`。
 
-配置 HotReplica 时，A3 BF16 使用精确路由和 Host 规划，Ascend 950 MXFP8 使用上表第三行的设备规划。
+配置 HotReplica 时，A3 BF16 Push 可按[设备规划配置](hot_replica.md)启用上表第三行，也支持原有的精确路由和 Host 规划。Ascend 950 MXFP8 仅支持设备规划。
 配置和切换方法见[分段传输示例](#ascend950-mxfp8-分段传输示例)。
 
 ## 执行调优
@@ -418,7 +418,7 @@ MXFP8 索引 Push 要求
 | `capacity_growth_factor` | `None` | 容量增长倍数，默认 1.25。两个倍数均支持有限且不小于 1 的数值 |
 | `dispatch_split`、`combine_split` | `4096` | 通信分片行数，须为 128 的正整数倍。Ascend 950PR&950DT系列产品上符合自动编排条件的 BF16 MTE Pull 会按容量调整值为 128 的分片设置 |
 | `route_mode` | `"exact"` | 路由计数策略。可选 `"bounded_device"`，适用范围见[设备路由](#设备路由) |
-| `device_route_token_bound` | `None` | 有界模式下每个源 rank 的 token 数上界，须为正整数。MXFP8 索引 Push 可选，MXFP8 设备 HotReplica 必填 |
+| `device_route_token_bound` | `None` | 有界模式下每个源 rank 的 token 数上界，须为正整数。MXFP8 索引 Push 可选，设备 HotReplica 必填 |
 | `expert_placement` | `None` | 传入 [HotReplica Planner](hot_replica.md) 启用自适应专家放置 |
 | `replica_bank` | `"shared"` | HotReplica 缓冲区共享策略，可选 `"dedicated"` |
 | `forward_dispatch_dtype` | `"bf16"` | 可选 `"mxfp8"`。要求 Ascend 950PR&950DT系列产品的 MXFP8 路径、UDMA、FC2 前加权和 `permute=True` |

@@ -106,11 +106,11 @@ def test_a5_mte_peers_require_both_directions_and_refresh_after_restart():
         patch.object(native, "_local_mte_peers", return_value=rows[0]) as probe,
         patch.object(native._collective, "exchange", return_value=[(row, None) for row in rows]) as agree,
     ):
-        edges = native.a5_mte_edges(None, manager)
+        edges = native.replica_mte_edges(None, manager)
         assert edges == ((True, True, False), (True, True, True), (False, True, True))
-        assert native.a5_mte_edges(None, manager) is edges
+        assert native.replica_mte_edges(None, manager) is edges
         probe.assert_called_once_with(None, 0, 3)
         manager.epoch += 1
         agree.return_value = [((True, True, True), None)] * 3
-        assert native.a5_mte_edges(None, manager) == ()
+        assert native.replica_mte_edges(None, manager) == ()
         assert probe.call_count == 2

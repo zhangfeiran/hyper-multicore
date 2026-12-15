@@ -34,6 +34,13 @@ def _run(monkeypatch, tmp_path, case, *, ranks=2, timeout=420, edge=False):
 
 
 @arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="essential")
+def test_device_replica_training(monkeypatch, tmp_path):
+    """Exercise the on-device BF16 route and both return protocols on four A3 ranks."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte")
+    _run(monkeypatch, tmp_path, "test_device_replica_training", ranks=4)
+
+
+@arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="essential")
 def test_compact_replica_backward(monkeypatch, tmp_path):
     """Run the compact HotReplica backward regression on eight A3 devices."""
     monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte")

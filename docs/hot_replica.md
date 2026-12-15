@@ -56,8 +56,24 @@ A5 MXFP8 在设备上规划并按投影预取权重。启用方式见 [Ascend950
 | `receive_capacity_percent` | `"auto"` | `"auto"` / `None` 在 Host 上按成本自动决策，`>= 100` 整数作为每 rank 接收行数的硬上限 `ceil(T * p / (100 * P))`（按 Top-K 展开总行数 T 计，与 SHMEM 字节上限不同）。 |
 | `cross_node_cost` | `None` | 跨节点副本传输相对成本倍率（`None` 等同 1.0，须为有限正数，非带宽限制）。 |
 
-A3 BF16 使用默认的 `route_mode="exact"` 和 Host 规划。Ascend 950 MXFP8 Push 要求
-`route_mode="bounded_device"`、内置 `HotReplicaPlanner` 和 FP32 权重梯度。
+A3 BF16 默认使用 `route_mode="exact"` 和 Host 规划。配置有界 Push 后，A3 BF16 和 Ascend 950 MXFP8
+共用设备规划器。Ascend 950 MXFP8 只支持有界 Push 和 FP32 权重梯度。
+
+以下配置可用于 A3 BF16，每卡输入最多 4096 个 token。执行器根据实际计数选择副本。
+
+```python
+tuning = MegaMoeTuningOptions(
+    dispatch_mode="push",
+    route_mode="bounded_device",
+    device_route_token_bound=4096,
+    expert_placement=HotReplicaPlanner(receive_capacity_percent=160),
+)
+```
+
+A3 BF16 设备规划要求 EP 组内各卡两两 MTE 可达，使用支持设备副本表的制品和内置规划器。
+每卡最多 32 个原属专家，H × I 必须是 16 的倍数。副本表超过设备存储上限时，执行器在初始化阶段报错。
+首次资源绑定包含能力探测和堆分配。之后的前向、重算和反向直接使用设备上的路由和副本表，即使本轮没有借入专家也保留预留空间。
+
 设备规划有以下约束。
 
 - 建议只写 `HotReplicaPlanner(receive_capacity_percent=200)`。设备模式至少提供百分比或槽数之一。`cross_node_cost` 仅接受默认值或 1.0。
@@ -94,16 +110,16 @@ ExpertPlacement(copies_by_rank=((-1,), (0,)), dispatch_counts=((3, 0, 0, 1, 0, 3
 
 ## 训练与资源管理
 
-A5 MXFP8 在每次调用时重新规划。重算使用相同的有界路由和槽位预算，原属参数及优化器状态仍留在原属 rank。
+设备模式在每次调用时重新规划。重算使用相同的有界路由和槽位预算，原属参数及优化器状态仍留在原属 rank。
 所有 rank 必须满足预留空间和可达性约束。训练中使用固定顺序归并 FP32 权重梯度，切分可能改变浮点累加顺序。
 
 ### A3 BF16 的资源与重算
 
 - **梯度精度与参数归属**：各物理槽完成本地 token 归约后写出 BF16 或 FP32 partial，由原属 rank 以 FP32 固定顺序归并并转回参数梯度 dtype；两种配置物理 guest 上限均为 L。FP32 partial 避免归并前 BF16 舍入但增加缓冲区开销；不同分片/精度不承诺与普通路径逐位一致。
-- **内存与回退**：普通与副本路径共用物理 workspace，兼容串行层可[共享执行资源](mega_moe.md#资源共享与关闭)。
+- **Host 规划的内存与回退**：普通与副本路径共用物理 workspace，兼容串行层可[共享执行资源](mega_moe.md#资源共享与关闭)。
   `replica_bank` 控制副本缓冲区策略。可选副本布局超出 `HYPER_MULTICORE_SHMEM_HEAP_SIZE`，或缺少本次训练所需的融合梯度回传协议时，
   可回退到原属布局。原属布局仍须满足堆预算和接收硬约束。强制布局失败、设备或输入校验失败会报错。
-- **激活重算**：重算需与原前向协调布局（当前内部适配，尚未在 `experimental` 导出）：
+- **Host 规划的激活重算**：重算需与原前向协调布局（当前内部适配，尚未在 `experimental` 导出）：
 
 ```python
 from torch.utils.checkpoint import checkpoint

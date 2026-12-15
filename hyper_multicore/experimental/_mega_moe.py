@@ -168,7 +168,7 @@ class MegaMoeTuningOptions:
         route_mode: Exact routing uses the actual receive counts. Experimental
             bounded_device routing uses a receive bound and validates counts on Device.
         device_route_token_bound: Positive per-rank source token ceiling for bounded_device
-            indexed MXFP8 Push or Ascend950 MXFP8 HotReplica. Indexed Push reserves the
+            indexed MXFP8 Push or BF16/MXFP8 HotReplica Push. Indexed Push reserves the
             ceiling times Top-K, aligned to 128 rows. HotReplica also applies its receive
             percentage to the reservation. It targets the current group load first and
             can raise the target for K64 cuts without exceeding the reservation.
