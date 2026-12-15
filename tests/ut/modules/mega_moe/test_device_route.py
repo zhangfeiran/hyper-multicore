@@ -16,7 +16,7 @@
 from contextlib import closing, nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -33,13 +33,11 @@ def test_ordinary_route_reads_exact_counts(mode):
     """The unplaced executor must accept real skew without a configured ceiling."""
     kwargs = {"hidden_size": 512, "intermediate_size": 128, "num_experts": 8, "top_k": 2}
     with closing(MegaMoeExperts(**kwargs, tuning_options=MegaMoeTuningOptions(dispatch_mode=mode))) as op:
-        spec = op._resource_group.specification
+        spec = op._resource_group.specification  # pylint: disable=protected-access
         assert not spec["hot_replica"]
         assert spec["max_receive_rows"] is None and spec["max_local_num_tokens"] is None
     with pytest.raises(ValueError, match="expert_placement"):
         MegaMoeExperts(**kwargs, tuning_options=MegaMoeTuningOptions(dispatch_mode=mode, device_route_token_bound=8))
-    with pytest.raises(TypeError, match="route_mode"):
-        MegaMoeTuningOptions(route_mode="bounded_device")
 
 
 @pytest.mark.parametrize("dispatch_mode", ["pull", "push"])

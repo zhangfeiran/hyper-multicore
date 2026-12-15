@@ -118,3 +118,47 @@ def test_configuration_mismatch_fails_before_optional_capability_collective():
         cls(local, torch.empty(1, 1), expert_weight_layout="EIO", shared=False, active_specifications=(local,))
     gate.assert_not_called()
     heap.assert_not_called()
+
+
+def test_ascend950_requires_fp32_gradient_return_artifact():
+    """Do not substitute partial BF16 bands for the A5 FP32 return protocol."""
+    tensor = SimpleNamespace(device=SimpleNamespace(type="npu", index=0), dtype=torch.bfloat16)
+    with (
+        patch.object(resource_module, "load_torch_npu"),
+        patch.object(resource_module, "query_npu_arch", return_value=3510),
+        patch.object(torch.npu, "get_device_name", return_value="Ascend950"),
+        patch.object(resource_module, "load_replica_capabilities", return_value={}) as capabilities,
+    ):
+        with pytest.raises(RuntimeError, match="device gradient return"):
+            resource_module._require_bf16(tensor)
+        capabilities.return_value = {"bf16_replica_fp32_return": True}
+        assert not resource_module._require_bf16(tensor)
+
+
+@pytest.mark.parametrize("arch,engine", [(2201, "mte"), (3510, "udma")])
+def test_first_bf16_placement_loads_capacity_repair_before_checking_ops(arch, engine):
+    """Cold starts without a previous B0 launch must register the planner first."""
+    spec = SimpleNamespace(precision="bf16", architecture=arch, transport_engine=engine,
+                           hidden_size=3584, intermediate_size=1792, ep_size=16, local_experts=8,
+                           partial_weight_grad_dtype="float32")
+    ops = SimpleNamespace()
+    bridge = Mock()
+    with (
+        patch.object(torch.ops, "hyper_multicore", ops),
+        patch.object(resource_module.multicore_ops, "_load_native",
+                     side_effect=lambda: setattr(ops, "capacity_replica_route_k64", Mock())),
+        patch.object(resource_module, "load_bridge", return_value=bridge),
+    ):
+        resource_module._require_device_replica(spec, False, 2)
+        bridge.replica_role_words.assert_called_once_with(16, 8, 2)
+        spec.partial_weight_grad_dtype = "bfloat16"
+        if arch == 3510:
+            with pytest.raises(ValueError, match="float32 partial"):
+                resource_module._require_device_replica(spec, True, 2)
+        else:
+            with pytest.raises(RuntimeError, match="partial-gradient bands"):
+                resource_module._require_device_replica(spec, False, 2)
+            spec.transport_engine = "udma"
+            with pytest.raises(ValueError, match="MTE"):
+                resource_module._require_device_replica(spec, True, 2)
+        bridge.replica_role_words.assert_called_once()

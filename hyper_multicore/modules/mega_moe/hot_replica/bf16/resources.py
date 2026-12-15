@@ -113,7 +113,7 @@ class PlacementResources:
     """Own BF16 weight and gradient storage for a device-planned route."""
 
     @staticmethod
-    def initial_bank_bytes(parent, tensor, *, dedicated):
+    def initial_bank_bytes(parent: Any, tensor: torch.Tensor, *, dedicated: bool) -> int:
         """Include the mandatory bank in the first adaptive heap reservation."""
         spec = parent.spec
         manager = parent.heap_manager
@@ -126,6 +126,7 @@ class PlacementResources:
         return pool.allocation_bytes
 
     def __init__(self, parent: Any, specification: dict[str, Any], *, rank_nodes: tuple[int, ...]) -> None:
+        """Retain a fixed guest budget and acquire the bank on first use."""
         self.parent = parent
         self.pool = None
         self.replica_slots_per_rank = specification["replica_slots_per_rank"]

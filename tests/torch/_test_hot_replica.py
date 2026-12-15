@@ -139,19 +139,19 @@ def test_placement_checkpoint_and_close():
         geometry = hidden, intermediate, home, top_k
         opts = MegaMoeNumericsOptions(partial_weight_grad_dtype="float32")
         for transpose in (False, True):
-            def weight(rows, columns, eoi=transpose):
+            def _weight(rows, columns, eoi=transpose):
                 shape = (home, columns, rows) if eoi else (home, rows, columns)
                 return (torch.randn(shape, device=device, dtype=dtype) * .02).requires_grad_()
 
-            inputs = hidden_states, probs, weight(hidden, 2 * intermediate), weight(intermediate, hidden)
+            inputs = hidden_states, probs, _weight(hidden, 2 * intermediate), _weight(intermediate, hidden)
             with closing(_expert(*geometry, numerics=opts, dispatch_mode="push")) as reference:
                 expected = _train(reference, ids, inputs, upstream, counts=counts)
             with closing(_expert(*geometry, HotReplicaPlanner(receive_capacity_percent=160),
                                  numerics=opts, dispatch_mode="push", device_route_token_bound=tokens)) as op:
-                def call(x, p, first, second, executor=op):
+                def _call(x, p, first, second, executor=op):
                     return executor(x, ids, p, expert_weights=(first, second), tokens_per_expert=counts)
 
-                output = checkpoint(call, *inputs, use_reentrant=False)
+                output = checkpoint(_call, *inputs, use_reentrant=False)
                 _compare((output, *torch.autograd.grad(output, inputs, upstream)), expected, rtol=.02, atol=.002)
                 pool = op._resource_group.resources.placement.pool  # pylint: disable=protected-access
                 assert pool.statistics["device_publications"] >= 2
@@ -173,13 +173,13 @@ def test_compact_replica_backward():
         ids[:hot_rows, 0] = 3 * home + (rows[:hot_rows] + 1) % 4
         ids = ids.to(device, dtype=torch.int32)
 
-        def sample(*shape):
+        def _sample(*shape):
             return (torch.randn(shape, device=device, dtype=torch.bfloat16) * .02).requires_grad_()
 
-        x = sample(tokens, hidden)
+        x = _sample(tokens, hidden)
         upstream = torch.randn_like(x) * .02
-        w13 = sample(home, hidden, 2 * intermediate)
-        w2 = sample(home, intermediate, hidden)
+        w13 = _sample(home, hidden, 2 * intermediate)
+        w2 = _sample(home, intermediate, hidden)
         probs = torch.rand(tokens, top_k, device=device).softmax(-1).requires_grad_()
         inputs = x, probs, w13, w2
 

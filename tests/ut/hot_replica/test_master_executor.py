@@ -14,13 +14,12 @@
 # ============================================================================
 """Master binds the borrowed expert layout from the parent's current weights."""
 
-from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 import torch
-from hyper_multicore.modules.mega_moe.hot_replica.bf16 import pipeline as pipeline_module, resources as mega_moe_adapter
+from hyper_multicore.modules.mega_moe.hot_replica.bf16 import resources as mega_moe_adapter
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.resources import _get_mega_bank
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.pipeline import (
     ReplicaPipeline, _band_layout,

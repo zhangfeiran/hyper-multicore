@@ -1240,8 +1240,7 @@ def _prepare_device_metadata_route(hidden: torch.Tensor, ids: torch.Tensor, flat
         workspace, caller, hidden.device, (hidden, ids, flat_ids, supplied_counts, probabilities),
     ) as stream:
         with torch.npu.stream(stream):
-            if not pull:
-                mapping = torch.empty_like(flat_ids, dtype=torch.int32)
+            mapping = None if pull else torch.empty_like(flat_ids, dtype=torch.int32)
             flags = autograd_mask | _INDEXED_SOURCE_MASK | (_MXFP8_SOURCE_MASK if quantize_source else 0)
             counts, payload, _ = _dynamic_route_payload(
                 hidden, flat_ids, spec, supplied_counts, flags, workspace, stream=stream)

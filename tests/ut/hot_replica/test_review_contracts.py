@@ -15,7 +15,6 @@
 """Exercise the placement and resource cleanup without starting a device runtime."""
 
 from contextlib import nullcontext
-from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -23,10 +22,12 @@ import pytest
 import torch
 
 from hyper_multicore.modules.mega_moe.hot_replica.bf16 import bank
+from hyper_multicore.modules.mega_moe.hot_replica.bf16.bank import _ordered_transfers
 from hyper_multicore.modules.mega_moe import invocation, route
 
 
 def test_reject_replica_dump_before_launch(monkeypatch):
+    """All ranks must see the unsupported dump request before execution."""
     hidden = torch.ones((1, 64))
     result = SimpleNamespace(weight_binding=Mock(), tensor_dump=True)
     placement = Mock()
@@ -36,7 +37,7 @@ def test_reject_replica_dump_before_launch(monkeypatch):
     with pytest.raises(RuntimeError, match="Tensor Dump"):
         with invocation.prepare_expert_invocation(hidden, hidden, hidden, None, (hidden, hidden), resources):
             pytest.fail("cannot launch the replica worker with tensor dump")
-    assert placement.prepare_route.call_args.args[-1] & route._TENSOR_DUMP_MASK
+    assert placement.prepare_route.call_args.args[-1] & route._TENSOR_DUMP_MASK  # pylint: disable=protected-access
 
 
 def test_retry_free_skips_an_already_released_symmetric_allocation(monkeypatch):
@@ -58,7 +59,7 @@ def test_root_serializes_copy_lanes_before_another_bank_submits(monkeypatch):
     root_done = Mock()
     npu = SimpleNamespace(current_stream=Mock(return_value=current), Event=Mock(return_value=root_done))
     monkeypatch.setattr(torch, "npu", npu, raising=False)
-    with bank._ordered_transfers(first):
+    with _ordered_transfers(first):
         pass
-    with bank._ordered_transfers(second):
+    with _ordered_transfers(second):
         assert [call.args[0] for call in current.wait_event.call_args_list] == [root_done]

@@ -27,7 +27,8 @@ import torch_npu  # pylint: disable=unused-import
 
 from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions
 from hyper_multicore.experimental import (
-    CubeScheduleOptions, HotReplicaPlanner, MegaMoeSchedulerOptions, MegaMoeTuningOptions, PhaseScheduleOptions, VectorScheduleOptions,
+    CubeScheduleOptions, HotReplicaPlanner, MegaMoeSchedulerOptions, MegaMoeTuningOptions, PhaseScheduleOptions,
+    VectorScheduleOptions,
 )
 from hyper_multicore._loader import query_npu_arch
 from hyper_multicore._device import device_ub_bytes

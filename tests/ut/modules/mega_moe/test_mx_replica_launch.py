@@ -34,7 +34,8 @@ def _experts(tuning, precision="mxfp8"):
 
 
 @pytest.mark.parametrize("name", [
-    "max_source_tokens", "max_receive_rows", "device_replica_planner", "fixed_replica_experts", "fix_router",
+    "route_mode", "max_source_tokens", "max_receive_rows", "device_replica_planner",
+    "fixed_replica_experts", "fix_router",
 ])
 def test_device_replica_test_controls_are_not_public(name):
     """Keep internal replay settings out of the experimental API."""
@@ -43,11 +44,13 @@ def test_device_replica_test_controls_are_not_public(name):
 
 
 def test_mx_host_placement_is_rejected_before_resource_binding():
+    """An explicit input bound is required only for placement."""
     with closing(_experts(MegaMoeTuningOptions(dispatch_mode="push"))) as layer:
         spec, replica = _resolved(layer)
         assert not replica and spec["max_receive_rows"] is None
     with pytest.raises(ValueError, match="device_route_token_bound"):
-        _experts(MegaMoeTuningOptions(dispatch_mode="push", expert_placement=HotReplicaPlanner(replica_slots_per_rank=1)))
+        planner = HotReplicaPlanner(replica_slots_per_rank=1)
+        _experts(MegaMoeTuningOptions(dispatch_mode="push", expert_placement=planner))
 
 
 @pytest.mark.parametrize("bound, planner, error", [

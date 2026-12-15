@@ -28,13 +28,13 @@ import torch
 import torch.distributed as dist
 
 from hyper_multicore import shmem
+from hyper_multicore._loader import query_npu_arch
 from hyper_multicore.modules.mega_moe.numerics import (
     MegaMoeNumericsOptions, SiTUGLUParameters, SwiGLUParameters, validate_mxfp8_activation,
 )
 from hyper_multicore.experimental import MegaMoeTuningOptions
 
 from ..module import MulticoreModule
-from hyper_multicore._loader import query_npu_arch
 from .backends import get_backend
 from .backends.bf16.graph import forward_fx as _forward_fx
 from .backends.bf16.graph import register_executor as _register_fx_executor
@@ -146,10 +146,12 @@ def _resolve_replica_options(tuning, precision, ep_group, numerics):
     ep_size = _resolve_ep_size(ep_group)
     if tuning.replica_bank not in ("shared", "dedicated"):
         raise ValueError("replica_bank must be shared or dedicated")
-    options = dict(hot_replica=planner is not None, replica_bank=tuning.replica_bank,
-                   replica_slots_per_rank=None, receive_capacity_percent=None,
-                   device_route_token_bound=bound, local_num_tokens=_COMMUNICATION_SPLIT,
-                   max_local_num_tokens=bound, max_receive_rows=None)
+    options = {
+        "hot_replica": planner is not None, "replica_bank": tuning.replica_bank,
+        "replica_slots_per_rank": None, "receive_capacity_percent": None,
+        "device_route_token_bound": bound, "local_num_tokens": _COMMUNICATION_SPLIT,
+        "max_local_num_tokens": bound, "max_receive_rows": None,
+    }
     if planner is None:
         if bound is not None or tuning.replica_bank == "dedicated":
             raise ValueError("device_route_token_bound and a dedicated replica bank require expert_placement")
@@ -545,11 +547,12 @@ class MegaMoeExperts(MulticoreModule):
                 "expert weights and hidden states must be on the same NPU."
             )
         if weight1.dtype != hidden_states.dtype or weight2.dtype != hidden_states.dtype:
-            partial = self._resource_group.specification["partial_weight_grad_dtype"]
-            fp32 = partial == "float32" or (self._replica_runtime and partial is None)
+            grad_dtype = self._resource_group.specification["partial_weight_grad_dtype"]
+            fp32 = grad_dtype == "float32" or (self._replica_runtime and grad_dtype is None)
             if (not fp32 or weight1.dtype != torch.float32 or weight2.dtype != torch.float32
                     or query_npu_arch(hidden_states.device.index) != 3510):
-                raise _InvalidExpertWeightType("BF16 experts require BF16 weights or Ascend950 FP32 roots with FP32 dW.")
+                raise _InvalidExpertWeightType(
+                    "BF16 experts require BF16 weights or Ascend950 FP32 roots with FP32 dW.")
         if layout == "EOI" and (
             not weight1.is_contiguous() or not weight2.is_contiguous()
         ):
