@@ -24,6 +24,7 @@ import torch.distributed as dist
 from hyper_multicore import _collective, shmem
 from hyper_multicore._device import device_ub_bytes
 from hyper_multicore._loader import load_torch_npu, query_npu_arch
+from hyper_multicore.torch import ops as multicore_ops
 from . import transport as moe_transport
 from .heap_manager import _get_heap_manager, _workspace_layout
 from .hot_replica.bf16.native import replica_mte_edges, load_bridge, load_replica_capabilities
@@ -51,6 +52,8 @@ def _require_a3(tensor) -> bool:
 
 def _require_device_replica(spec, bf16_partials, slots):
     """Check the common planner and the selected executor before asymmetric publication."""
+    # A first-use HotReplica call can precede every ordinary Torch operator.
+    multicore_ops._load_native()  # pylint: disable=protected-access
     if not hasattr(torch.ops.hyper_multicore, "capacity_replica_route_k64"):
         raise RuntimeError("The loaded artifact lacks K64 replica capacity repair")
     if spec.precision == "mxfp8":
