@@ -73,6 +73,18 @@ class DeviceReplicaRoute:
         )
 
 
+def _count_participation(spec, supplied_counts, device, mask):
+    """Keep a malformed count vector in the collective so all EP ranks reject together."""
+    if supplied_counts is not None:
+        try:
+            _validate_supplied_counts(supplied_counts, spec.num_experts, device)
+        except (TypeError, ValueError):
+            if spec.ep_size == 1:
+                raise
+            mask |= _INVALID_COUNTS_MASK
+    return mask
+
+
 def prepare_device_route(
     backend: Any, hidden: torch.Tensor, ids: torch.Tensor, probs: torch.Tensor, supplied_counts: torch.Tensor | None,
     mask: int, *, bands: bool = False, packet_permute: Callable | None = None,
@@ -81,13 +93,7 @@ def prepare_device_route(
     parent = backend.parent
     spec, workspace = parent.spec, parent.workspace
     flat_ids = _validate_topk_inputs(hidden, ids, probs)
-    if supplied_counts is not None:
-        try:
-            _validate_supplied_counts(supplied_counts, spec.num_experts, flat_ids.device)
-        except (TypeError, ValueError):
-            if spec.ep_size == 1:
-                raise
-            mask |= _INVALID_COUNTS_MASK
+    mask = _count_participation(spec, supplied_counts, flat_ids.device, mask)
     stream = torch.npu.current_stream(hidden.device)
     if bands:
         mask |= HOME_PREFIX

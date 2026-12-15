@@ -51,8 +51,15 @@ def _require_a3(tensor, *, dispatch_mode: str = "push", device_planner: bool = F
     return bool(capabilities.get("bf16_replica_partials", False))
 
 
-def _require_bf16_device(spec, bf16_partials, slots):
-    """Fail collectively before any BF16 device route or asymmetric publication."""
+def _require_device_replica(spec, bf16_partials, slots):
+    """Check the common planner and the selected executor before asymmetric publication."""
+    if not hasattr(torch.ops.hyper_multicore, "capacity_replica_route_k64"):
+        raise RuntimeError("The loaded artifact lacks K64 replica capacity repair")
+    if spec.precision == "mxfp8":
+        edges_op = getattr(torch.ops.hyper_multicore, "mega_moe_mxfp8_device_edges", None)
+        if edges_op is None or not edges_op():
+            raise RuntimeError("The loaded A5 MXFP8 artifact lacks device replica edge support")
+        return
     if spec.transport_engine != "mte" or spec.hidden_size * spec.intermediate_size % 16:
         raise ValueError("Device BF16 HotReplica requires MTE and aligned BF16 projections")
     if spec.partial_weight_grad_dtype != "float32" and not bf16_partials:
@@ -193,14 +200,8 @@ class _MegaMoeExecutionResources:
                     config = shmem.debug_state()["config"]
                     if self.spec.transport_engine != "udma" or config["udma_qp_count"] not in (5, 8, 16, 32):
                         raise ValueError("MXFP8 HotReplica requires mte_udma and 5, 8, 16 or 32 UDMA QPs")
-                if device_replica_planner and not hasattr(torch.ops.hyper_multicore, "capacity_replica_route_k64"):
-                    raise RuntimeError("The loaded artifact lacks K64 replica capacity repair")
-                if device_replica_planner and not mx_placement:
-                    _require_bf16_device(self.spec, fused_support, specification["replica_slots_per_rank"])
-                if device_replica_planner and mx_placement:
-                    edges_op = getattr(torch.ops.hyper_multicore, "mega_moe_mxfp8_device_edges", None)
-                    if edges_op is None or not edges_op():
-                        raise RuntimeError("The loaded A5 MXFP8 artifact lacks device replica edge support")
+                if device_replica_planner:
+                    _require_device_replica(self.spec, fused_support, specification["replica_slots_per_rank"])
                 self.plan = self._initial_plan(tensor)
                 self.workspace = MegaMoeWorkspace(
                     shared=shared, event_experts=_workspace_event_experts(specification) if placement else None,

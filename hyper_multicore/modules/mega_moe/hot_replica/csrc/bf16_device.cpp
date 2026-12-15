@@ -17,28 +17,21 @@ __aicore__ inline void Sync() {
   WaitFlag<Event>(EVENT_ID0);
 }
 
-// Mirror the band ABI directly from the shared planner. No token IDs or
-// count matrix are needed. The last bit marks the final partial per owner.
-__global__ __aicore__ void MakeReplicaRole(__gm__ int *guests, __gm__ int64_t *groups, GM_ADDR result,
-                                           int words, int rank, int peers, int home, int slots, bool bf16) {
-  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-  TPipe pipe;
-  TBuf<TPosition::VECCALC> storage;
-  pipe.InitBuffer(storage, words * sizeof(int));
-  auto local = storage.Get<int>();
-  auto role = (__ubuf__ int *)local.GetPhyAddr();
-  for (int i = 0; i < words; ++i) role[i] = 0;
-  int counts[kMaxHome] = {}, cursor[kMaxHome] = {}, last[kMaxHome];
+// Count each owner's edges, then reuse the counts as stable write cursors.
+__aicore__ inline void MakeOutgoingEdges(__gm__ int *guests, __ubuf__ int *role, int *last, int rank,
+                                         int peers, int home, int slots, bool bf16) {
+  int cursor[kMaxHome] = {};
   for (int peer = 0; peer < peers; ++peer) {
     for (int s = 0; s < slots; ++s) {
       const int e = guests[peer * slots + s];
-      if (e >= 0 && e / home == rank) ++counts[e % home];
+      if (e >= 0 && e / home == rank) ++cursor[e % home];
     }
   }
   int n = 0;
   for (int i = 0; i < home; ++i) {
+    const int count = cursor[i];
     cursor[i] = n;
-    n += counts[i];
+    n += count;
     last[i] = -1;
   }
   role[0] = n;
@@ -60,6 +53,23 @@ __global__ __aicore__ void MakeReplicaRole(__gm__ int *guests, __gm__ int64_t *g
       last[owner] = idx;
     }
   }
+}
+
+// Mirror the band ABI directly from the shared planner. No token IDs or
+// count matrix are needed. The last bit marks the final partial per owner.
+__global__ __aicore__ void MakeReplicaRole(__gm__ int *guests, __gm__ int64_t *groups, GM_ADDR result,
+                                           int words, int rank, int peers, int home, int slots, bool bf16) {
+  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+  TPipe pipe;
+  TBuf<TPosition::VECCALC> storage;
+  pipe.InitBuffer(storage, words * sizeof(int));
+  auto local = storage.Get<int>();
+  auto role = (__ubuf__ int *)local.GetPhyAddr();
+  for (int i = 0; i < words; ++i) role[i] = 0;
+  int last[kMaxHome];
+  MakeOutgoingEdges(guests, role, last, rank, peers, home, slots, bf16);
+  const int n = role[0];
+  auto edges = role + kHeader;
   // The FP32 owner scratch reuses the guest partial span. The shared
   // planner guarantees disjoint sender and receiver roles.
   auto map = edges + 4 * n;
