@@ -1,11 +1,23 @@
-# Copyright 2026 Huawei Technologies Co., Ltd. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
 """Compose forward/backward expert DAGs from standard MX mathematical tasks."""
 from dataclasses import replace
 from typing import Any
 from hyper_multicore.modules.mega_moe.numerics import validate_mxfp8_activation
 from hyper_multicore.scheduler.config import init_task_split_value, configure_ready_handshake, validate_runtime_config
-from hyper_multicore.scheduler.graph import ComputeGraph, OpType, TensorSpec
+from hyper_multicore.scheduler.graph import ComputeGraph, OpType
 from hyper_multicore.scheduler.runtime import allocate_runtime_config
 from hyper_multicore.scheduler.scheduler import revise_task_queue
 from hyper_multicore.scheduler.worker_queues import WAIT_HEAD
@@ -28,11 +40,6 @@ _PACKED_DISPATCH_ROW_OFFSETS = 1 << 5
 _PACKED_DISPATCH_EMPTY_CREDITS = 1 << 6
 _STRIPED_PUT = 1 << 7
 _RESERVE_REPLICA_QPS = 1 << 9
-
-
-def _buffer_specs(spec: MegaMoeSpec, forward: bool) -> dict[int, TensorSpec]:
-    # Five guest weight ports in both phases, three extra return ports in backward.
-    return _base_buffer_specs(spec, forward, count=32 if forward else 41)
 
 
 def _mx_gradient_ready_events(cfg: Any, experts: int, cubes: int) -> tuple:
@@ -83,7 +90,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool, home_experts: int, 
     values = _MXTaskValues(tp=1, ep=spec.ep_size, seq_size=spec.local_num_tokens,
                            all_expert_num=spec.num_experts, top_k=spec.top_k,
                            compute_stages=4 if forward else 6, dispatch_mode=spec.dispatch_mode)
-    specs = _buffer_specs(spec, forward)
+    # Five guest weight ports in both phases, three extra return ports in backward.
+    specs = _base_buffer_specs(spec, forward, count=32 if forward else 41)
     if packed_input:
         specs[0].dtype_size = specs[2].dtype_size = 1
     graph, gmms, quants = ComputeGraph(), [], []
@@ -251,9 +259,9 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool, home_experts: int, 
         cfg.schedule_info.update(mx_put='stripe', mx_second_qp=5)
     if peer_drain:
         group_combine_credits(cfg, spec, forward=forward)
-    options = dict(mx_local_stripes=stripes, mx_guest_bands=guest_bands, mx_home_prefix=guest_bands,
-                   mx_early_heads=early_heads, mx_home_output=home_output, mx_guest_dx_bands=backward_bands,
-                   mx_dx_from_activation=independent_dx)
+    options = {"mx_local_stripes": stripes, "mx_guest_bands": guest_bands, "mx_home_prefix": guest_bands,
+               "mx_early_heads": early_heads, "mx_home_output": home_output, "mx_guest_dx_bands": backward_bands,
+               "mx_dx_from_activation": independent_dx}
     cfg.schedule_info.update((key, value) for key, value in options.items() if value)
     if not spec.ready_depth:
         if not cfg.ready_event or any(q.ready_depth for q in cfg.worker_queues):

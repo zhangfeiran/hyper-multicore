@@ -277,12 +277,16 @@ class TestMegaMoeExperts(unittest.TestCase):
         """
         resources = mega_moe_module._MegaMoeExecutionResources.__new__(mega_moe_module._MegaMoeExecutionResources)
         resources.spec = SimpleNamespace(ep_size=2, ep_group=object(), expert_weight_layout="EOI", architecture=2201)
-        for mismatch in ("configuration", "wire", "layout"):
+        for mismatch in ("configuration", "wire", "layout", "local_route"):
+            resources.spec.architecture = 3510 if mismatch == "local_route" else 2201
             def gather(output: list, value: Any, kind: str = mismatch, **kwargs: Any) -> None:
                 """Change one peer agreement field while preserving all unrelated metadata."""
                 self.assertIs(kwargs["group"], resources.spec.ep_group)
                 manifest, has_ub, failure = value
-                if kind == "layout":
+                if kind == "local_route":
+                    self.assertEqual(manifest[-2], "mesh")
+                    peer = (*manifest[:-2], "auto", manifest[-1])
+                elif kind == "layout":
                     self.assertEqual(manifest[2], "EOI")
                     peer = (*manifest[:2], "EIO", *manifest[3:])
                 else:
@@ -290,6 +294,7 @@ class TestMegaMoeExperts(unittest.TestCase):
                 output[:] = [value, (peer, has_ub, failure)]
 
             with (self.subTest(mismatch=mismatch),
+                  patch.dict("os.environ", HYPER_MULTICORE_SHMEM_UDMA_LOCAL_ROUTE="mesh"),
                   patch.object(mega_moe_module.dist, "all_gather_object", side_effect=gather),
                   self.assertRaisesRegex(ValueError, "configurations differ")):
                 resources._validate_distributed_configuration(
@@ -297,27 +302,9 @@ class TestMegaMoeExperts(unittest.TestCase):
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
-    def test_ascend950_local_route_requires_rank_consensus(self) -> None:
-        """Reject a mixed Mesh and SDK-default group before symmetric allocation."""
-        resources = common_resources._MegaMoeExecutionResources.__new__(common_resources._MegaMoeExecutionResources)
-        resources.spec = SimpleNamespace(ep_size=2, ep_group=object(), expert_weight_layout="EOI", architecture=3510)
-
-        def gather(output: list, value: Any, **_kwargs: Any) -> None:
-            manifest, has_ub, failure = value
-            self.assertEqual(manifest[-2], "mesh")
-            peer = (*manifest[:-2], "auto", manifest[-1])
-            output[:] = [value, (peer, has_ub, failure)]
-
-        with (patch.dict("os.environ", HYPER_MULTICORE_SHMEM_UDMA_LOCAL_ROUTE="mesh"),
-              patch.object(common_resources.dist, "all_gather_object", side_effect=gather),
-              self.assertRaisesRegex(ValueError, "configurations differ")):
-            resources._validate_distributed_configuration(({"local_num_tokens": 128},))
-
-    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
-              card_mark="allcards", essential_mark="essential")
-    def test_mx_replica_budget(self):
+    def test_mx_replica_budget(self) -> None:
         """Size the live receive limit independently of the alignment padding."""
-        def create(bound, slots, percent):
+        def _create(bound, slots, percent):
             tuning = MegaMoeTuningOptions(route_mode="bounded_device", device_route_token_bound=bound,
                                           expert_placement=HotReplicaPlanner(replica_slots_per_rank=slots,
                                                                              receive_capacity_percent=percent))
@@ -329,16 +316,17 @@ class TestMegaMoeExperts(unittest.TestCase):
         for bound, percent, error in [(None, 200, "token_bound"), (0, 200, "positive integer"),
                                       (2**22, 200, "INT32"), (4096, "auto", "receive_capacity_percent")]:
             with self.assertRaisesRegex(ValueError, error):
-                create(bound, None, percent)
+                _create(bound, None, percent)
         for bound, slots, percent, count, resolved in [
             (4096, None, 200, 2, 200), (4096, 1, "auto", 1, 267), (4096, 2, "auto", 2, 169),
             (4096, 1, 200, 1, 200), (127, None, 133, 4, 133),
         ]:
-            with self.subTest(bound=bound, slots=slots, percent=percent), closing(create(bound, slots, percent)) as layer:
+            with self.subTest(slots=slots, percent=percent), closing(_create(bound, slots, percent)) as layer:
                 spec = layer._resource_group.specification
                 self.assertTrue(spec["device_replica_planner"])
                 self.assertFalse(spec["ready_depth"] or spec["udma_dual_qp"] or spec["pair_peer_puts"])
-                self.assertEqual((spec["replica_slots_per_rank"], spec["receive_capacity_percent"]), (count, resolved))
+                self.assertEqual((spec["replica_slots_per_rank"], spec["receive_capacity_percent"]),
+                                 (count, resolved))
                 self.assertEqual(spec["max_receive_rows"], (bound * 8 * resolved + 99) // 100)
                 if bound == 127:
                     self.assertEqual(_initial_receive_capacity(spec), 1408)

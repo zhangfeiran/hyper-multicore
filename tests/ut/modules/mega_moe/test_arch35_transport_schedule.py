@@ -13,13 +13,18 @@
 # limitations under the License.
 # ============================================================================
 """Check complete real expert DAGs and QP0 ownership without device execution."""
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 from hyper_multicore.modules.mega_moe.backends.bf16.plan import _build_runtime_artifacts
+from hyper_multicore.modules.mega_moe.backends.mxfp8 import replica_graph
+from hyper_multicore.modules.mega_moe.schedule import explain_schedule
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
+from hyper_multicore.scheduler.config import TaskType
+from hyper_multicore.tasks.gmm_mxfp8 import MX_GMM_TASK_TYPE
 from hyper_multicore.modules.mega_moe.transport import TRANSPORT_TASKS, validate_transport_owners
 from hyper_multicore.shmem._ordering import SubmissionOrder
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
@@ -78,16 +83,20 @@ def test_qp0_submission_order_reuses_completion_event():
     order.release(other_device, completion)
 
 
-@pytest.mark.parametrize('ep,mode', [(4, 'push'), (8, 'pull'), (64, 'push'), (64, 'pull')])
-@pytest.mark.parametrize('prioritize_routed', [False, True])
-def test_mx_graph_coverage_and_shared_protocol(ep, mode, prioritize_routed):
-    """Verify MX graph task coverage and transport protocol."""
-    spec = MegaMoeSpec(local_num_tokens=4096, hidden_size=5120, intermediate_size=1792,
+def _mx_spec(ep, mode, prioritize_routed=False):
+    return MegaMoeSpec(local_num_tokens=4096, hidden_size=5120, intermediate_size=1792,
                        num_experts=ep * 6, top_k=8, initial_capacity_factor=1.25,
                        receive_capacity=40960, ep_size=ep, ep_group=None, rank_id=0,
                        num_cube_cores=32, dispatch_mode=mode, dispatch_split=4096, combine_split=4096,
                        architecture=3510, transport_engine='udma', ready_depth=8, precision='mxfp8',
                        prioritize_routed=prioritize_routed)
+
+
+@pytest.mark.parametrize('ep,mode', [(4, 'push'), (8, 'pull'), (64, 'push'), (64, 'pull')])
+@pytest.mark.parametrize('prioritize_routed', [False, True])
+def test_mx_graph_coverage_and_shared_protocol(ep, mode, prioritize_routed):
+    """Verify MX graph task coverage and transport protocol."""
+    spec = _mx_spec(ep, mode, prioritize_routed)
     forward = build_mxfp8_runtime(spec, forward=True)
     backward = build_mxfp8_runtime(spec, forward=False)
     assert forward.config.queue_layout == EXPLICIT_QUEUE_LAYOUT
@@ -154,3 +163,85 @@ def test_bf16_communication_tiles_cover_short_and_tail_plans(tokens, mode):
         vectors = [list(config.vector_task_indices[q.begin:q.end]) for q in config.worker_queues[32:]]
         validate_transport_owners(config, spec, vectors)
         assert serialize_runtime_config(config)
+
+
+def _replica_spec(ep):
+    return replace(_mx_spec(ep, "push"), ready_depth=0, partial_weight_grad_dtype="float32", num_experts=ep * 7,
+                   device_replica_planner=True, max_receive_rows=65536, receive_capacity=65536)
+
+
+def _check_gradient_events(runtime, home, local):
+    """Every TN lane must trigger the fence for its own projection and destination bank."""
+    cfg = runtime.config
+    assert len(runtime.gradient_ready_events) == 2
+    for events, ports in zip(runtime.gradient_ready_events, ((6, 38), (18, 39))):
+        assert len(set(events)) == local
+        producers = [task for task in cfg.all_tasks[:cfg.task_num]
+                     if task.task_type == MX_GMM_TASK_TYPE and task.outputs[0].input_position in ports]
+        assert len(producers) == local * 32
+        for task in producers:
+            expert = task.task_index // 32
+            assert task.outputs[0].input_position == ports[expert >= home]
+            assert task.trigger_event == events[expert]
+            assert cfg.all_event_num_triggers[task.trigger_event] == 32
+
+
+@pytest.mark.parametrize("ep,home,slots", [(8, 6, 1), (16, 8, 2), (32, 6, 2), (48, 6, 2), (64, 8, 3)])
+@pytest.mark.parametrize("phase", ["F", "R", "B"])
+@pytest.mark.parametrize("stripe", [False, True])
+def test_replica_fifo_coverage_and_fences(ep, home, slots, phase, stripe):
+    """Check unique peer ownership, ordered return credits and complete TN fences."""
+    rank, local = ep // 2, home + slots
+    spec = replace(_replica_spec(ep), rank_id=rank, num_experts=ep * local, apply_probs_before_fc2=True,
+                   hidden_size=3584 if home == 8 else 5120)
+    forward = phase != "B"
+    runtime = replica_graph.build_mxfp8_runtime(
+        spec, forward=forward, home_experts=home, guest_bands=True, stripe=stripe,
+        row_only_input=phase == "F", packed_input=phase == "F")
+    cfg = runtime.config
+    info = cfg.schedule_info
+    assert info["mx_direct_workers"] == 28 and info["mx_ready_head_us"] == 5
+    assert info["mx_home_prefix"] and info["mx_peer_drain"]
+    assert info.get("mx_second_qp") == (5 if stripe else None)
+    if forward:
+        assert info["mx_early_heads"] == 2 and info["mx_home_output"]
+    else:
+        assert info["mx_guest_dx_bands"] and info["mx_dx_from_activation"]
+        assert info["mx_return_workers"] == (3, 5, 7, 9)
+        _check_gradient_events(runtime, home, local)
+    queues = explain_schedule(cfg)["queues"]
+    assert sorted(tid for queue in queues for tid in queue["tasks"]) == list(range(cfg.task_num + 1))
+    for peer, records in _replica_transfers(cfg, queues, spec, phase, stripe).items():
+        assert len(records) == local + 1 and len({v[0] for v in records}) == 1
+        assert records[-1][1] == ep * local + peer
+        assert sorted(v[1] for v in records[:-1]) == list(range(peer * local, peer * local + local))
+        assert len({v[2] for v in records}) == 1
+
+
+def _replica_transfers(cfg, queues, spec, phase, stripe):
+    """Check packet flags and record ordered per-peer data and credit events."""
+    ep, rank = spec.ep_size, spec.rank_id
+    seen = {peer: [] for peer in range(ep) if peer != rank}
+    for q in queues:
+        for i in q['tasks']:
+            t = cfg.all_tasks[i]
+            if t.task_type == TaskType.TASK_SHMEM_PUT_MEM_SIGNAL and t.inputs[3].input_position == 4:
+                assert not t.extra_value_0 & (1 << 26)
+                assert t.extra_value_1 & 96 == (96 if phase == "F" else 0)
+            peer = t.task_index // max(t.task_split_num // ep, 1)
+            if t.num_inputs == 4 and t.inputs[3].input_position == (16 if phase == "B" else 15) and peer != rank:
+                assert q['kind'] == 'aiv' and q['queue_ready_lookahead'] == 0
+                assert t.extra_value_0 & (1 << 26)
+                assert t.extra_value_1 & 640 == (640 if stripe else 0)
+                seen[peer].append((q['worker'], t.inputs[3].base_ptr_offset, t.trigger_event))
+    return seen
+
+
+@pytest.mark.parametrize("forward", [True, False])
+def test_segmented_dispatch_has_no_prefix_dependencies(forward):
+    """Split transfers cannot publish a single full-prefix credit."""
+    spec = replace(_replica_spec(8), dispatch_split=2048, combine_split=2048)
+    run = replica_graph.build_mxfp8_runtime(spec, forward=forward, home_experts=6, guest_bands=False, stripe=False)
+    assert "mx_guest_bands" not in run.config.schedule_info
+    with pytest.raises(ValueError, match="unsplit"):
+        replica_graph.build_mxfp8_runtime(spec, forward=forward, home_experts=6, guest_bands=True, stripe=False)

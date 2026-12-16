@@ -25,6 +25,7 @@ import torch
 
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import launch
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import execution
+from hyper_multicore.modules.mega_moe.backends.mxfp8.execution import _submit_mx_launch
 from hyper_multicore.modules.mega_moe.backends.mxfp8.launch import prepare_mxfp8_launch
 from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import MxLaunchDescriptor
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
@@ -204,9 +205,15 @@ def test_profiled_execution_reuses_bounds_without_retaining_operands(
         assert record.buffer_bytes[0] == larger.numel() * larger.element_size()
         assert record.source_quant_event == expected_ready
     if dispatch_mode == "push" and not indexed:
-        # Replica profiling replaces runtime and trace buffers and bypasses the indexed cache.
-        execution._submit_mx_launch(runner, [fresh] * 32, runtime, events, direction, launch.prepare_replica_launch)
-        assert calls[-1][:3] == (fresh, profiled, diagnostic) and calls[-1][3].numel() == 688
+        assert calls[0][3].numel() == 680 and MxLaunchDescriptor.from_buffer_copy(bytes(calls[0][3])).version == 1
+        # Replica profiling uploads V17 bounds for each call, independent of the ordinary cache.
+        for _ in range(2):
+            _submit_mx_launch(runner, [fresh] * 32, runtime, events, direction, launch.prepare_replica_launch)
+            raw = bytes(calls[-1][3])
+            assert calls[-1][:3] == (fresh, profiled, diagnostic)
+            assert len(raw) == 688 and MxLaunchDescriptor.from_buffer_copy(raw).version == 17
+            assert int.from_bytes(raw[680:], "little") == 76
+        assert calls[-2][3].data_ptr() != calls[-1][3].data_ptr()
 
 
 @pytest.mark.parametrize(('mode', 'ordinary_version', 'quantized_version'), [('pull', 11, 15), ('push', 14, 16)])
@@ -237,20 +244,3 @@ def test_shared_row_quantization_keeps_the_original_dispatch_version(monkeypatch
     assert record.version == 1
     assert record.source_quant_event == 0
     assert record.source_quant_ub_bytes == 253952
-
-
-def test_replica_bounds_use_separate_upload_and_no_wave(monkeypatch):
-    """The replica suffix is present on every independent upload."""
-    buffers = [torch.empty(128, dtype=torch.uint8)] * 32
-    runtime = torch.empty(1024, dtype=torch.uint8)
-    events = torch.empty(4096, dtype=torch.uint8)
-    spec = replace(specification(), rank_id=0, ep_size=8, num_experts=56)
-    ordinary = launch.serialize_mxfp8_launch(buffers, runtime, events, spec)
-    assert len(ordinary) == 680 and MxLaunchDescriptor.from_buffer_copy(ordinary).version == 1
-    uploads = []
-    monkeypatch.setattr(launch, "_upload_route_tensor", lambda t, dev: uploads.append(t) or t)
-    for _ in range(2):
-        raw = bytes(launch.prepare_replica_launch(buffers, runtime, events, spec))
-        assert len(raw) == 688 and MxLaunchDescriptor.from_buffer_copy(raw).version == 17
-        assert int.from_bytes(raw[680:], "little") == 76
-    assert len(uploads) == 2 and uploads[0].data_ptr() != uploads[1].data_ptr()
