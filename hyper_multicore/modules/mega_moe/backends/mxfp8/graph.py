@@ -71,18 +71,19 @@ class MXFP8Runtime:
     wave_descriptor: bytes = b""
     combine_event: int = 0
     source_quant_event: int = 0
+    gradient_ready_events: tuple[tuple[int, ...], ...] = ()
 
 
 def _add_compute(graph: ComputeGraph, name: str, specs: dict[int, TensorSpec],
                  inputs: list[int], outputs: list[int], fill: Any, workers: int,
-                 op_type: OpType = OpType.GMM) -> None:
+                 op_type: OpType = OpType.GMM, *, diagnostic_parameter_position=None) -> None:
     graph.add_op(OperatorNode(
         name=name, op_type=op_type, inputs=[specs[index] for index in inputs],
         outputs=[specs[index] for index in outputs], param_positions=inputs + outputs,
         split_value=1, split_spec=SplitSpec(
             split_inputs=None, split_output_dims=[0] * len(outputs),
             task_num_fn=lambda tsv: tsv.single_rank_expert_num * workers,
-        ), tiling_position=-1, fill_config=fill,
+        ), tiling_position=-1, fill_config=fill, diagnostic_parameter_position=diagnostic_parameter_position,
     ))
 
 
@@ -108,24 +109,9 @@ def _add_transfer(graph, specs, name, inputs, output, split, kind):
     ))
 
 
-def _set_dynamic_mx_buffers(result, spec, forward):
-    """Bind transport buffer sizes and the payload roles that use dynamic rows."""
-    # Only the transport worker uses dynamic tensor offsets. MX tasks
-    # resolve token and packed-scale ranges directly from the live group list.
-    result[0].is_dynamic = True
-    transport_dtype = spec.forward_dispatch_dtype if forward else spec.backward_dispatch_dtype
-    if transport_dtype == "mxfp8":
-        result[16 if forward else 20].is_dynamic = True
-        result[17 if forward else 21].shape = [spec.receive_capacity, spec.hidden_size // 64, 2]
-        result[2].dtype_size = 1
-    payload = 11 if forward else 12
-    result[payload].is_dynamic, result[payload].tensor_type = True, 1
-
-
-def _buffer_specs(spec: MegaMoeSpec, forward: bool) -> dict[int, TensorSpec]:
-    """Define logical buffer positions for the selected MX graph direction."""
+def _base_buffer_specs(spec: MegaMoeSpec, forward: bool, *, count: int) -> dict[int, TensorSpec]:
+    """Set the common MX ports. Each caller owns its optional operands."""
     h, width, rows, experts = spec.hidden_size, spec.intermediate_size, spec.routed_slots, spec.local_experts
-    count = (27 if forward else 33) + (2 if spec.apply_probs_before_fc2 else 0)
     result = {index: TensorSpec(f'buffer_{index}', [rows, h], index, dtype_size=1) for index in range(count)}
     ordinary = ({0: h, 2: h, 7: 2 * width, 11: h, 12: h} if forward
                 else {0: h, 2: h, 6: h, 8: width, 9: 2 * width, 12: h, 13: h, 18: 2 * width})
@@ -141,11 +127,27 @@ def _buffer_specs(spec: MegaMoeSpec, forward: bool) -> dict[int, TensorSpec]:
         result[index].dtype_size = 4 if index in sizes else 8
     for index in ([6, 10] if forward else [19]):
         result[index].shape, result[index].dtype_size = [experts], 8
-    _set_dynamic_mx_buffers(result, spec, forward)
+    # Only the transport worker uses dynamic tensor offsets. MX tasks
+    # resolve token and packed-scale ranges directly from the live group list.
+    result[0].is_dynamic = True
+    payload = 11 if forward else 12
+    result[payload].is_dynamic, result[payload].tensor_type = True, 1
+    return result
+
+
+def _buffer_specs(spec: MegaMoeSpec, forward: bool) -> dict[int, TensorSpec]:
+    """Define logical buffer positions for the selected MX graph direction."""
+    count = (27 if forward else 33) + (2 if spec.apply_probs_before_fc2 else 0)
+    result = _base_buffer_specs(spec, forward, count=count)
+    transport_dtype = spec.forward_dispatch_dtype if forward else spec.backward_dispatch_dtype
+    if transport_dtype == "mxfp8":
+        result[16 if forward else 20].is_dynamic = True
+        result[17 if forward else 21].shape = [spec.receive_capacity, spec.hidden_size // 64, 2]
+        result[2].dtype_size = 1
     if spec.apply_probs_before_fc2:
         position, origin = probability_positions(forward)
         result[position].shape, result[position].dtype_size = [4, probability_stride(spec)], 4
-        result[origin].shape, result[origin].dtype_size = [rows, width], 2
+        result[origin].shape, result[origin].dtype_size = [spec.routed_slots, spec.intermediate_size], 2
     return result
 
 

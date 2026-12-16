@@ -1,54 +1,15 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
 """MX experts reuse the managed MoE lifecycle and precision-independent transport."""
 from collections import OrderedDict
-from dataclasses import dataclass, replace
-from functools import cached_property
-
-import torch
+from dataclasses import replace
 
 from hyper_multicore import shmem
-from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from ...resources import _MegaMoeExecutionResources
-from .diagnostics import prepare_mx_diagnostics
-from .replica_execution import MXFP8Execution
 from .autograd import execute_mxfp8_experts
+from .backend import _device_runtime, _expert_shapes, _MXFP8Plan, validate_weights as validate_weights
+from .replica_execution import MXFP8Execution
 from .replica_graph import build_mxfp8_runtime
 from .replica_launch import require_mxfp8_before_fc2
-from .weights import MXFP8ExpertWeightBinding
-
-
-def _device_bytes(data, device):
-    return torch.frombuffer(bytearray(data), dtype=torch.uint8).to(device=device)
-
-
-@dataclass
-class _DeviceRuntime:
-    """Hold device copies of an immutable MX runtime and its descriptors."""
-    runtime: torch.Tensor
-    gmm: torch.Tensor
-    quant: torch.Tensor
-    event_capacity: int
-    host: object
-    spec: object
-    wave = None  # Replica row bands have no indexed Token Wave annotation.
-
-    @cached_property
-    def diagnostics(self):
-        """Build the diagnostic binding only on first use."""
-        return prepare_mx_diagnostics(self.host, self.spec, self.runtime.device)
-
-
-def _device_runtime(host, device, spec):
-    return _DeviceRuntime(_device_bytes(serialize_runtime_config(host.config), device),
-                          _device_bytes(host.gmm_descriptors, device),
-                          _device_bytes(host.quant_descriptors, device), host.config.event_capacity, host, spec)
-
-
-@dataclass(frozen=True)
-class _MXFP8Plan:
-    spec: object
-    forward: _DeviceRuntime
-    backward: _DeviceRuntime
 
 
 class Resources(_MegaMoeExecutionResources):
@@ -91,22 +52,10 @@ class Resources(_MegaMoeExecutionResources):
         return self._plans[key]
 
 
-def validate_weights(module, weights, hidden):
-    """Check logical shapes and physical forward inputs."""
-    shapes = ((module.local_experts, module.hidden_size, 2 * module.intermediate_size),
-              (module.local_experts, module.intermediate_size, module.hidden_size))
-    for root, shape in zip(weights, shapes):
-        binding = MXFP8ExpertWeightBinding(root, shape)
-        physical = binding.resolve("forward")
-        if any(t.device != hidden.device for t in (root, physical.col_data, physical.col_scale)):
-            raise ValueError("MX physical weights and hidden states must share a device")
-
-
 def forward(module, hidden_states, hidden_flat, topk_ids, topk_weights, weights, resources, route):
     """Launch MX experts over the route already prepared by the frontend."""
     del hidden_flat, topk_ids
-    shapes = ((module.local_experts, module.hidden_size, 2 * module.intermediate_size),
-              (module.local_experts, module.intermediate_size, module.hidden_size))
+    shapes = _expert_shapes(module)
     binding = route.weight_binding
     execution = MXFP8Execution(resources, nograd_no_clone=module.nograd_no_clone,
                                placement=binding.placement, weight_prefetch=binding.prefetch,

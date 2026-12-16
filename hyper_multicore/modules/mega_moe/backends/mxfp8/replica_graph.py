@@ -13,22 +13,21 @@
 # limitations under the License.
 # ============================================================================
 """Compose forward/backward expert DAGs from standard MX mathematical tasks."""
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from typing import Any
 from hyper_multicore.modules.mega_moe.numerics import validate_mxfp8_activation
-from hyper_multicore.scheduler.config import (TaskSplitValue,
-    init_task_split_value, configure_ready_handshake, validate_runtime_config)
-from hyper_multicore.scheduler.graph import ComputeGraph, OperatorNode, OpType, TensorSpec, SplitSpec
+from hyper_multicore.scheduler.config import init_task_split_value, configure_ready_handshake, validate_runtime_config
+from hyper_multicore.scheduler.graph import ComputeGraph, OpType, TensorSpec
 from hyper_multicore.scheduler.runtime import allocate_runtime_config
 from hyper_multicore.scheduler.scheduler import revise_task_queue
 from hyper_multicore.scheduler.worker_queues import WAIT_HEAD
-from hyper_multicore.tasks.alltoall import AllToAllFillConfig, AllToAllType
 from hyper_multicore.tasks.gmm_mxfp8 import (MX_GMM_LAYOUTS, MX_GMM_TASK_TYPE,
                                             Mxfp8GmmFillConfig, serialize_mx_gmm_descriptors)
 from hyper_multicore.tasks.replica_quantization_mxfp8 import (MX_QUANT_TASK, MX_SWIGLU_TASK, MX_SWIGLU_GRAD_TASK,
     Mxfp8QuantFillConfig, serialize_mx_quant_descriptors)
 from hyper_multicore.tasks.activation import encode_activation_bound
 from hyper_multicore.tasks.utils import add_dynamic_data, add_terminate
+from .graph import MXFP8Runtime, _add_compute, _add_transport, _base_buffer_specs, _MXTaskValues
 from .row_waves import (add_dispatch_tails, bind_guest_bands, expand_row_waves, group_combine_credits,
                         order_dispatch_tails, stripe_local_bands)
 from ...spec import MegaMoeSpec, expert_event_layout
@@ -42,94 +41,9 @@ _STRIPED_PUT = 1 << 7
 _RESERVE_REPLICA_QPS = 1 << 9
 
 
-@dataclass
-class _MXTaskValues(TaskSplitValue):
-    compute_stages: int = 4
-
-    @property
-    def all_event_num(self) -> int:
-        """Count the dispatch and per-expert compute events."""
-        return 1 + self.all_expert_num + self.compute_stages * self.single_rank_expert_num
-
-
-@dataclass(frozen=True)
-class MXFP8Runtime:
-    """Package a generated MX graph and its runtime side records."""
-    graph: ComputeGraph
-    config: Any
-    gmm_descriptors: bytes
-    quant_descriptors: bytes
-    buffer_count: int
-    transport_schedule: str = 'QP1'
-    native_operator: str = 'HyperMegaMoeMxfp8'
-    gradient_ready_events: tuple[tuple[int, ...], ...] = ()
-    wave_descriptor = None
-
-
-def _add_compute(graph: ComputeGraph, name: str, specs: dict[int, TensorSpec],
-                 inputs: list[int], outputs: list[int], fill: Any, workers: int,
-                 op_type: OpType = OpType.GMM) -> None:
-    parameter_position = None
-    if isinstance(fill, Mxfp8GmmFillConfig) and (fill.guest_weights is not None or fill.guest_output is not None):
-        parameter_position = fill.diagnostic_parameter_position
-    graph.add_op(OperatorNode(
-        name=name, op_type=op_type, inputs=[specs[index] for index in inputs],
-        outputs=[specs[index] for index in outputs], param_positions=inputs + outputs,
-        split_value=1, split_spec=SplitSpec(
-            split_inputs=None, split_output_dims=[0] * len(outputs),
-            task_num_fn=lambda tsv: tsv.single_rank_expert_num * workers,
-        ), tiling_position=-1, fill_config=fill, diagnostic_parameter_position=parameter_position,
-    ))
-
-
-def _add_transport(graph: ComputeGraph, specs: dict[int, TensorSpec], *, forward: bool,
-                   dispatch_split: int, combine_split: int) -> None:
-    """Add dispatch and combine tasks using the shared transport contract."""
-    source, target, size, destination = (13, 14, 15, 12) if forward else (14, 15, 16, 13)
-    payload = 11 if forward else 12
-    for name, inputs, output, split, kind, group in (
-        ('dispatch', [1, 2, 3, 4], 0, dispatch_split, AllToAllType.DISPATCH, 'dispatch'),
-        ('combine', [source, payload, target, size], destination, combine_split, AllToAllType.COMBINE, 'combine'),
-    ):
-        fill = AllToAllFillConfig(moe_type=kind, advance='vector', event_group=1)
-        graph.add_op(OperatorNode(
-            name=name, op_type=OpType.ALLTOALL, inputs=[specs[index] for index in inputs],
-            outputs=[specs[output]], param_positions=inputs + [output], split_value=split,
-            split_spec=SplitSpec(split_inputs=None, split_output_dims=[0],
-                                 task_num_fn=lambda tsv, tile=split: (
-                                     tsv.all_expert_num * ((tsv.seq_size + tile - 1) // tile))),
-            tiling_position=-1, fill_config=fill,
-        ))
-        if group == 'dispatch':
-            fill.event_group = specs[1].shape[0]
-
-
 def _buffer_specs(spec: MegaMoeSpec, forward: bool) -> dict[int, TensorSpec]:
-    """Define logical buffer positions for the selected MX graph direction."""
-    h, width, rows, experts = spec.hidden_size, spec.intermediate_size, spec.routed_slots, spec.local_experts
     # Five guest weight ports in both phases, three extra return ports in backward.
-    count = 32 if forward else 41
-    result = {index: TensorSpec(f'buffer_{index}', [rows, h], index, dtype_size=1) for index in range(count)}
-    ordinary = ({0: h, 2: h, 7: 2 * width, 11: h, 12: h} if forward
-                else {0: h, 2: h, 6: h, 8: width, 9: 2 * width, 12: h, 13: h, 18: 2 * width})
-    for index, columns in ordinary.items():
-        result[index].shape, result[index].dtype_size = [rows, columns], 2
-    if not forward and spec.partial_weight_grad_dtype == "float32":
-        for index in (6, 18):
-            result[index].dtype_size = 4
-    metadata = ([1, 3, 13, 14] if forward else [1, 3, 14, 15])
-    sizes = [4, 15] if forward else [4, 16]
-    for index in metadata + sizes:
-        result[index].shape = [spec.num_experts]
-        result[index].dtype_size = 4 if index in sizes else 8
-    for index in ([6, 10] if forward else [19]):
-        result[index].shape, result[index].dtype_size = [experts], 8
-    # Only the transport worker uses dynamic tensor offsets. MX tasks
-    # resolve token and packed-scale ranges directly from the live group list.
-    result[0].is_dynamic = True
-    payload = 11 if forward else 12
-    result[payload].is_dynamic, result[payload].tensor_type = True, 1
-    return result
+    return _base_buffer_specs(spec, forward, count=32 if forward else 41)
 
 
 def _mx_gradient_ready_events(cfg: Any, experts: int, cubes: int) -> tuple:
@@ -184,7 +98,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool, home_experts: int, 
     if packed_input:
         specs[0].dtype_size = specs[2].dtype_size = 1
     graph, gmms, quants = ComputeGraph(), [], []
-    _add_transport(graph, specs, forward=forward, dispatch_split=spec.dispatch_split, combine_split=spec.combine_split)
+    _add_transport(graph, specs, forward=forward, dispatch_split=spec.dispatch_split,
+                   combine_split=spec.combine_split, quantize_source=False)
     probability_port = len(specs) if spec.apply_probs_before_fc2 else 0
     stride = probability_stride(spec) if probability_port else 0
     h, width, capacity, cubes = spec.hidden_size, spec.intermediate_size, spec.receive_capacity, spec.num_cube_cores
@@ -208,10 +123,11 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool, home_experts: int, 
             position = first + 2 * projection
             guest_weights = (home_experts, position, position + 1, first + 4)
         guest_output = (home_experts, 38 if output == 6 else 39) if gradient_helpers and layout == 'TN' else None
-        _add_compute(graph, name, specs, inputs + [glist, gtable], [output],
-                     Mxfp8GmmFillConfig(layout, *dims, *scales, cubes, gmms, guest_weights=guest_weights,
-                                        guest_output=guest_output,
-                                        prezeroed_output=layout == 'TN'), cubes)
+        fill = Mxfp8GmmFillConfig(layout, *dims, *scales, cubes, gmms, guest_weights=guest_weights,
+                                  guest_output=guest_output, prezeroed_output=layout == 'TN')
+        guest = guest_weights is not None or guest_output is not None
+        _add_compute(graph, name, specs, inputs + [glist, gtable], [output], fill, cubes,
+                     diagnostic_parameter_position=fill.diagnostic_parameter_position if guest else None)
 
     if forward:
         _quant('quant_x', MX_QUANT_TASK, h, [0], [16, 17] if row_only_input else [16, 17, 18, 19], first=True)
@@ -378,6 +294,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool, home_experts: int, 
     gradient_ready = _mx_gradient_ready_events(cfg, spec.local_experts, cubes) if gradient_helpers else ()
     native_operator = 'HyperMegaMoeMxfp8' if forward else 'HyperMegaMoeMxfp8Grad'
     extra = 2 if probability_port else 0
-    return MXFP8Runtime(graph, cfg, serialize_mx_gmm_descriptors(gmms),
-                        serialize_mx_quant_descriptors(quants), len(specs) + extra,
-                        f'{spec.schedule_policy}/QP1', native_operator, gradient_ready)
+    return MXFP8Runtime(
+        graph, cfg, serialize_mx_gmm_descriptors(gmms), serialize_mx_quant_descriptors(quants),
+        buffer_count=len(specs) + extra, transport_schedule=f'{spec.schedule_policy}/QP1',
+        native_operator=native_operator, gradient_ready_events=gradient_ready,
+    )

@@ -246,11 +246,16 @@ class Resources(_MegaMoeExecutionResources):
         return plan
 
 
+def _expert_shapes(module: MegaMoeExperts):
+    """Root parameters keep their logical home count even when the graph has guest slots."""
+    e, h, width = module.local_experts, module.hidden_size, module.intermediate_size
+    return (e, h, 2 * width), (e, width, h)
+
+
 def validate_weights(module: MegaMoeExperts, weights: tuple[torch.Tensor, torch.Tensor],
                      hidden: torch.Tensor) -> None:
     """Check logical shapes and physical forward inputs."""
-    shapes = ((module.local_experts, module.hidden_size, 2 * module.intermediate_size),
-              (module.local_experts, module.intermediate_size, module.hidden_size))
+    shapes = _expert_shapes(module)
     for root, shape in zip(weights, shapes):
         binding = MXFP8ExpertWeightBinding(root, shape)
         physical = binding.resolve("forward")
@@ -290,8 +295,7 @@ def forward(
 ) -> torch.Tensor:
     """Launch MX experts over the route already prepared by the frontend."""
     del hidden_flat, topk_ids
-    shapes = ((module.local_experts, module.hidden_size, 2 * module.intermediate_size),
-              (module.local_experts, module.intermediate_size, module.hidden_size))
+    shapes = _expert_shapes(module)
     execution = MXFP8Execution(resources, nograd_no_clone=module.nograd_no_clone,
                                shared_tilings=shared_tilings)
     args = (hidden_states, *weights, route, topk_weights, shapes, execution)

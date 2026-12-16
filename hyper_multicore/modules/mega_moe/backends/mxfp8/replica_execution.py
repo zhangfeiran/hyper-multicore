@@ -11,6 +11,7 @@ import torch_npu
 from hyper_multicore.torch import ops as multicore_ops
 
 from .autograd import MXFP8ForwardState
+from .execution import _column_buffers, _row_buffers
 from .diagnostics import current_mx_profile_scope, mx_profile_capture_enabled, profile_mx_launch
 from .launch import launch_mxfp8_experts
 from .replica_launch import (prepare_mxfp8_launch, require_mxfp8_packet_empty_credits,
@@ -42,20 +43,16 @@ class _ExecutionMetadata:
     hidden_shape: tuple[int, ...]
     source_rows: int
     probs_dtype: torch.dtype
-    all_experts_active: bool = False
 
 
 def _quantized_buffers(rows: int, columns: int, experts: int, device: Any,
                        *, row_only: bool = False) -> tuple[torch.Tensor, ...]:
     """Allocate the row and column axes and their packed scales."""
-    row = torch.empty((rows, columns), dtype=torch.float8_e4m3fn, device=device)
-    row_scale = torch.empty((rows, columns // 64, 2), dtype=torch.uint8, device=device)
+    row, row_scale = _row_buffers(rows, columns, device)
     if row_only:
         empty = torch.empty(0, dtype=torch.uint8, device=device)
         return row, row_scale, empty, empty
-    column = torch.empty_like(row)
-    column_scale = torch.empty(((rows + 63) // 64 + experts, columns, 2), dtype=torch.uint8, device=device)
-    return row, row_scale, column, column_scale
+    return row, row_scale, *_column_buffers(rows, columns, experts, device)
 
 
 class MXFP8Execution:
@@ -174,8 +171,7 @@ class MXFP8Execution:
                       transport.combine_src_off, transport.combine_size) if retain_backward else ())
             return MXFP8ForwardState(
                 output.reshape_as(hidden), saved,
-                _ExecutionMetadata(plan, tuple(hidden.shape), route.routed_tokens.shape[0], probs.dtype,
-                                   metadata.all_experts_active), workspace,
+                _ExecutionMetadata(plan, tuple(hidden.shape), route.routed_tokens.shape[0], probs.dtype), workspace,
             )
         finally:
             workspace.release()
