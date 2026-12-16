@@ -3,16 +3,14 @@
 #pragma once
 
 #include <cstdint>
+#include "contracts/moe_inline.h"
 
 namespace hyper_multicore::moe_route {
 
 // With a = slots * percent / 100, a suffix can lose 63 rows to K64 rounding.
 // floor(cap/(slots+1))-63 >= cap/a is sufficient. Only rescue a failed live
 // plan, and never exceed the unpadded reservation, even for a tiny input.
-#ifdef __NPU_ARCH__
-__aicore__
-#endif
-inline int32_t ReplicaRepairLimit(int32_t live, int32_t reserved, int32_t slots, int32_t percent) {
+HMC_MOE_INLINE int32_t ReplicaRepairLimit(int32_t live, int32_t reserved, int32_t slots, int32_t percent) {
     const int64_t a = static_cast<int64_t>(slots) * percent;
     const int64_t slack = a - 100LL * (slots + 1);
     if (slack <= 0 || !live) return live;
@@ -30,10 +28,7 @@ struct ReplicaCapacityPlan {
     Tensor ids, begin, end;
     int32_t peers, home, slots;
 
-#ifdef __NPU_ARCH__
-    __aicore__
-#endif
-    inline void Clear() {
+    HMC_MOE_INLINE void Clear() {
         for (int32_t i = 0; i < peers * slots; ++i) {
             ids.SetValue(i, -1);
             begin.SetValue(i, 0);
@@ -41,10 +36,7 @@ struct ReplicaCapacityPlan {
         }
     }
 
-#ifdef __NPU_ARCH__
-    __aicore__
-#endif
-    inline bool SelectCuts(Tensor totals, Tensor loads, Tensor retained, int32_t cap, int32_t chunk) {
+    HMC_MOE_INLINE bool SelectCuts(Tensor totals, Tensor loads, Tensor retained, int32_t cap, int32_t chunk) {
         for (int32_t rank = 0; rank < peers; ++rank) {
             int32_t rows = 0;
             for (int32_t i = rank * home; i < (rank + 1) * home; ++i) {
@@ -70,10 +62,7 @@ struct ReplicaCapacityPlan {
         return true;
     }
 
-#ifdef __NPU_ARCH__
-    __aicore__
-#endif
-    inline int32_t Append(int32_t peer, int32_t slot, int32_t expert, int32_t cut, int32_t last) {
+    HMC_MOE_INLINE int32_t Append(int32_t peer, int32_t slot, int32_t expert, int32_t cut, int32_t last) {
         const int32_t i = peer * slots + slot;
         // Merge adjacent chunks to avoid a second transfer of the same
         // expert. The next free slot is unchanged after merging.
@@ -87,10 +76,7 @@ struct ReplicaCapacityPlan {
         return slot + 1;
     }
 
-#ifdef __NPU_ARCH__
-    __aicore__
-#endif
-    inline bool Repair(Tensor totals, Tensor access, Tensor loads, Tensor retained, int32_t cap) {
+    HMC_MOE_INLINE bool Repair(Tensor totals, Tensor access, Tensor loads, Tensor retained, int32_t cap) {
         const int32_t chunk = cap / (slots + 1);
         if (chunk <= 0 || !SelectCuts(totals, loads, retained, cap, chunk)) return false;
         for (int32_t e = 0; e < peers * home; ++e) {

@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include "contracts/moe_inline.h"
 
 namespace hyper_multicore::moe_route {
 // Each owner and its guests are a disjoint group. Guests have one extra
@@ -18,10 +19,7 @@ struct ReplicaCuts {
     // leaving at least one group for a second guest. This minimizes every
     // retained prefix simultaneously. Only the first guest may take a tail.
     template <bool write>
-#ifdef __NPU_ARCH__
-    __aicore__
-#endif
-    inline bool Fit(int32_t owner, int32_t cap, int64_t bound) {
+    HMC_MOE_INLINE bool Fit(int32_t owner, int32_t cap, int64_t bound) {
         int32_t rows = 0, longest = 0;
         for (int32_t e = owner * home; e < (owner + 1) * home; ++e) {
             int32_t n = totals.GetValue(e);
@@ -45,10 +43,7 @@ struct ReplicaCuts {
         return rows <= cap && int64_t{rows} + longest <= bound;
     }
 
-#ifdef __NPU_ARCH__
-    __aicore__
-#endif
-    inline void Adjust(Tensor copies, int32_t peers) {
+    HMC_MOE_INLINE void Adjust(Tensor copies, int32_t peers) {
         for (int32_t p = 0; p < peers; ++p) {
             int32_t rows = 0, longest = 0;
             for (int32_t e = p * home; e < (p + 1) * home; ++e) {
@@ -102,26 +97,17 @@ struct ReplicaCuts {
     // The two bounds are those of the completed, re-centered plan. They
     // account for both the home prefix remaining at each owner and the new
     // longest slot at a receiver. Reuse next as a symmetric sibling map.
-#ifdef __NPU_ARCH__
-    __aicore__
-#endif
-    inline int64_t GuestCost(int32_t receiver, int32_t rows) {
+    HMC_MOE_INLINE int64_t GuestCost(int32_t receiver, int32_t rows) {
         const int32_t slot = largest.GetValue(receiver);
         return int64_t{base.GetValue(receiver)} + rows + (rows > slot ? rows : slot);
     }
 
-#ifdef __NPU_ARCH__
-    __aicore__
-#endif
-    inline bool PreservesOrder(int32_t from, int32_t to) {
+    HMC_MOE_INLINE bool PreservesOrder(int32_t from, int32_t to) {
         const int32_t sibling = next.GetValue(from);
         return sibling < 0 || ((from < sibling) == (to < sibling));
     }
 
-#ifdef __NPU_ARCH__
-    __aicore__
-#endif
-    inline void Exchange(Tensor copies, Tensor nodes, Tensor access, Tensor incoming, int32_t peers) {
+    HMC_MOE_INLINE void Exchange(Tensor copies, Tensor nodes, Tensor access, Tensor incoming, int32_t peers) {
         // Call once after Adjust. Each incoming edge owns one slot and
         // never forwards rows. Each home expert has at most two guests.
         for (int32_t p = 0; p < peers; ++p) {

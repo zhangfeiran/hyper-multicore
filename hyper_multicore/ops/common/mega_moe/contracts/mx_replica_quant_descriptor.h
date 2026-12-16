@@ -3,6 +3,7 @@
 #define HYPER_MULTICORE_MX_REPLICA_QUANT_DESCRIPTOR_H_
 #include "mx_quant_descriptor.h"
 #include "mx_row_wave.h"
+#include "moe_inline.h"
 
 namespace MulticoreMx::replica {
 struct MxQuantDescriptor {
@@ -24,10 +25,7 @@ static_assert(offsetof(MxQuantDescriptor, probability_port) == 44);
 static_assert(offsetof(MxQuantDescriptor, probability_stride) == 48);
 static_assert(offsetof(MxQuantDescriptor, reserved) == 56);
 
-#ifdef __NPU_ARCH__
-__aicore__
-#endif
-inline bool IsMxQuantDescriptorValid(const MxQuantDescriptor& r) {
+HMC_MOE_INLINE bool IsMxQuantDescriptorValid(const MxQuantDescriptor& r) {
   const bool wave = r.reserved == 1 || r.reserved == 2;
   const bool plain = r.version == (wave ? 4 : 2) && r.probability_port == 0 && r.probability_stride == 0;
   const bool weighted = r.version == (wave ? 5 : 3) && r.probability_port > 0 && r.probability_port < 63 &&

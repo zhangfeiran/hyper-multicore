@@ -543,49 +543,28 @@ extern "C" void HmcLaunchLogicalRouteMetadata_arch2201(
     int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint8_t*, int32_t, int32_t);
 extern "C" decltype(HmcLaunchLogicalRouteMetadata_arch2201) HmcLaunchLogicalRouteMetadata_arch3510;
 namespace {
-struct RouteBounds {
-  int64_t max_source_tokens = 0;
-  int64_t max_receive_rows = 0;
-  int64_t top_k = 0;
-  int64_t receive_percent = 0;
-};
-
-void CheckReceivePercent(int64_t percent, int64_t peers, int64_t source_cap, int64_t top_k) {
-  TORCH_CHECK(percent == 0 || (percent >= 100 && percent <= INT32_MAX &&
-                               source_cap <= INT32_MAX / top_k / peers),
-              "invalid replica receive percentage or group row bound");
-}
-
+// The planner owns this aligned wire. CapacityReplicaRoute checks its shape,
+// storage span, scalar bounds and active device before the first launch.
 std::pair<at::Tensor, at::Tensor> RouteMetadata(
-    const at::Tensor& counts, int64_t rank, int64_t ub, int64_t hidden_size, RouteBounds bounds,
-    const at::Tensor& logical_map, int32_t bands, int32_t slots) {
-  TORCH_CHECK(counts.dim() == 2 && counts.scalar_type() == at::kInt && counts.stride(1) == 1,
-              "expected row-contiguous int32 [source,expert]");
-  const int64_t p = counts.size(0), e = counts.size(1) - 3;
-  TORCH_CHECK(p > 0 && e > 0 && e % p == 0 && rank >= 0 && rank < p && p <= INT32_MAX && e <= INT32_MAX / p,
-              "invalid geometry");
-  const auto row_stride = counts.stride(0);
-  TORCH_CHECK(row_stride >= counts.size(1) && row_stride <= INT32_MAX, "invalid count row stride");
-  const auto span = (p - 1) * row_stride + counts.size(1);
-  TORCH_CHECK(span <= INT32_MAX, "count matrix span exceeds the native bound");
-  const auto local = e / p, stride = (e + (bands ? p : 0) + 31) / 32 * 32;
+    const at::Tensor& counts, const at::Tensor& logical_map, int64_t rank, int64_t ub, int64_t hidden_size,
+    int64_t source_cap, int64_t cap, int64_t top_k, int64_t receive_percent, int32_t bands, int32_t slots) {
+  const int64_t p = counts.size(0), e = counts.size(1) - 3, row_stride = counts.stride(0);
+  const auto local = e / p, stride = (e + 31) / 32 * 32;
   auto aligned = [](int64_t x) { return (x + 7) / 8 * 8; };
-  const auto pitch = aligned(local);
-  const auto extra = aligned(e);
-  const auto stripe = std::max(8 + aligned(e + 3) + extra, p * pitch + (bands ? 8 * p : 0)) +
-                      3 * stride + 4 * pitch;
-  const auto bytes = std::max(stripe, 2 * p * pitch) * 4;
-  TORCH_CHECK(ub > 0 && bytes <= ub / 4 * 3 && bytes <= INT32_MAX, "route offset scratch exceeds device UB");
-  TORCH_CHECK(p <= 4095 && row_stride <= INT32_MAX / 4 && bytes <= INT32_MAX / 8,
-              "unsupported parallel route transfer geometry");
-  TORCH_CHECK(hidden_size > 0 && hidden_size <= INT32_MAX, "invalid hidden size");
-  TORCH_CHECK(bounds.top_k > 0 && bounds.top_k <= e && bounds.max_source_tokens > 0 &&
-                  bounds.max_source_tokens <= INT32_MAX / std::max(hidden_size, bounds.top_k) &&
-                  bounds.max_receive_rows > 0 && bounds.max_receive_rows <= INT32_MAX,
-              "invalid bounded route geometry");
-  CheckReceivePercent(bounds.receive_percent, p, bounds.max_source_tokens, bounds.top_k);
+  int64_t group = 1;
+  while ((group * local) % 16 != 0) ++group;
+  const int64_t programs = (p + group - 1) / group;
+  int64_t counts_words = aligned(span);
+  if (bounded && programs > 1) {
+    // Source programs load their rows and the global header. Destination
+    // programs load their columns, with each local row aligned by DataCopyPad.
+    const auto source_words = aligned((group - 1) * row_stride + e + header + 8);
+    const auto destination_words = p * aligned(group * local);
+    counts_words = std::max(source_words, std::min(counts_words, destination_words));
+  }
+  const auto bytes = (counts_words + 3 * stride + 2 * aligned(local)) * 4;
+  TORCH_CHECK(bytes <= ub / 4 * 3 && bytes <= INT32_MAX / 8, "route offset scratch exceeds device UB");
   const int64_t copies = hidden_size == 1 ? 1 : 2;
-  c10::DeviceGuard guard(counts.device());
   int64_t group = 1;
   while ((group * local) % 16 != 0) ++group;
   int64_t cores = 0;
@@ -608,7 +587,7 @@ std::pair<at::Tensor, at::Tensor> RouteMetadata(
     ordered(blocks, stream, static_cast<uint8_t*>(counts.data_ptr()), static_cast<uint8_t*>(offsets.data_ptr()),
             static_cast<uint8_t*>(sizes.data_ptr()), static_cast<uint8_t*>(aux.data_ptr()),
             p, e, rank, stride, group, programs, bytes, row_stride, hidden_size,
-            bounds.max_source_tokens, bounds.max_receive_rows, bounds.top_k, bounds.receive_percent,
+            source_cap, cap, top_k, receive_percent,
             static_cast<uint8_t*>(logical_map.data_ptr()), bands, slots);
     return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
   };
@@ -627,7 +606,12 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> CapacityReplicaRoute(
                   cap > 0 && cap <= INT32_MAX && source_cap > 0 && source_cap <= INT32_MAX &&
                   top_k > 0 && top_k <= experts,
               "invalid bounded replica topology");
-  CheckReceivePercent(receive_percent, peers, source_cap, top_k);
+  TORCH_CHECK(hidden_size > 0 && hidden_size <= INT32_MAX &&
+                  source_cap <= INT32_MAX / std::max(hidden_size, top_k),
+              "invalid bounded route geometry");
+  TORCH_CHECK(receive_percent >= 100 && receive_percent <= INT32_MAX &&
+                  source_cap <= INT32_MAX / top_k / peers,
+              "invalid replica receive percentage or group row bound");
   TORCH_CHECK(nodes.dim() == 1 && nodes.size(0) == peers && edges.dim() == 2 &&
                   edges.size(0) == peers && edges.size(1) == peers &&
                   nodes.is_contiguous() && edges.is_contiguous() &&
@@ -635,7 +619,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> CapacityReplicaRoute(
                   nodes.device() == payload.device() && edges.device() == payload.device(),
               "replica node and MTE tables must be contiguous INT32 on the route device");
   const auto aligned = [](int64_t value) { return (value + 7) / 8 * 8; };
-  TORCH_CHECK(slots > 0 && slots <= experts / peers && receive_percent,
+  TORCH_CHECK(slots > 0 && slots <= experts / peers,
               "invalid device replica slot budget");
   const auto columns = experts + peers * slots;
   TORCH_CHECK(columns <= INT32_MAX / peers - 18, "replica table exceeds INT32");
@@ -646,13 +630,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> CapacityReplicaRoute(
                       2 * aligned(width) + aligned(5 * experts) + 8 * peers + aligned(columns);
   const auto spread = prefix ? 2 * aligned(peers) + 24 * peers : 0;
   const auto words = std::max({decision, render, spread, (peers + 1) * 16});
-  TORCH_CHECK(ub > 0 && words * 4 <= ub / 4 * 3 && words * 4 <= INT32_MAX &&
-                  source_cap <= INT32_MAX / top_k / peers,
+  TORCH_CHECK(ub > 0 && words * 4 <= ub / 4 * 3 && words * 4 <= INT32_MAX,
               "bounded replica planner exceeds device UB or INT32 row capacity");
   const c10::DeviceGuard guard(payload.device());
   // Prefix stripes, source rows and the temporary keep table begin on
   // independent cache lines. Return only the logical columns to the caller.
   const auto pitch = (width + 15) / 16 * 16;
+  TORCH_CHECK(pitch <= INT32_MAX / 4 && peers * pitch <= INT32_MAX, "unsupported parallel route transfer geometry");
   auto wire = at::empty({peers, pitch}, payload.options()).narrow(1, 0, width);
   // Two private interval planes follow the public guest IDs.
   auto copies = at::empty({3 * aligned(peers * slots)}, payload.options())
@@ -672,9 +656,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> CapacityReplicaRoute(
     return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
   };
   at_npu::native::OpCommand::RunOpApi("HmcCapacityReplicaPlan", run);
-  auto [offsets, sizes] = RouteMetadata(wire, rank, ub, hidden_size,
-                                        {source_cap, cap, top_k, receive_percent}, mapping,
-                                        prefix ? 2 : 0, slots);
+  auto [offsets, sizes] = RouteMetadata(wire, mapping, rank, ub, hidden_size, source_cap, cap, top_k,
+                                         receive_percent, prefix ? 2 : 0, slots);
   return {wire, copies, offsets, sizes};
 }
 }  // namespace
@@ -682,13 +665,10 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
   m.def("capacity_replica_route_k64(Tensor payload, Tensor nodes, Tensor edges, int rank, int ub, int cap, "
         "int max_source_tokens, int top_k, int hidden_size, int receive_percent, int slots, bool prefix) "
         "-> (Tensor, Tensor, Tensor, Tensor)");
+  m.def("mx_top8_rows(Tensor rows, Tensor mapping, bool expand) -> Tensor");
 }
 TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) {
   m.impl("capacity_replica_route_k64", CapacityReplicaRoute);
+  m.impl("mx_top8_rows", &TopEightNpu);
 }
-
-TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
-  m.def("mx_top8_rows(Tensor rows, Tensor mapping, bool expand) -> Tensor");
-}
-TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) { m.impl("mx_top8_rows", &TopEightNpu); }
 TORCH_LIBRARY_IMPL(hyper_multicore, Meta, m) { m.impl("mx_top8_rows", &TopEightMeta); }

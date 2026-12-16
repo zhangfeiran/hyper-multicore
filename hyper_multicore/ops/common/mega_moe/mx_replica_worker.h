@@ -57,7 +57,7 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
     AssignGradientTeams(down, launch->ep, launch->experts / launch->ep - down[2], team);
     if (team.id >= team.count) return;
     const bool handoff = team.count > 1 &&
-        launch->buffer_bytes[MulticoreMx::kMxBackwardWeightPort] == sizeof(MulticoreMx::MxUdmaWeightReady);
+        launch->buffer_bytes[MulticoreMx::kMxBackwardWeightPort] == sizeof(MulticoreMx::MxWeightReady);
     if (handoff) {
       // Prefetch and return use QP lane+1 on every peer. Team zero has
       // already drained both weight projections in PrefetchMxWeights().

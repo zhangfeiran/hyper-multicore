@@ -3,11 +3,10 @@
 #pragma once
 
 #include <cstdint>
+#include "moe_inline.h"
 
 namespace MulticoreMx {
 constexpr uint32_t kMxReplicaHelpers = 4;
-constexpr uint32_t kMxHostWeightWords = 5;
-constexpr uint32_t kMxDeviceWeightWords = 7;
 constexpr uint32_t kMxGroupedGradientRecord = 17;
 constexpr uint32_t kMxMaxGradientTeams = 4;
 constexpr uint32_t kMxForwardWeightPort = 31;
@@ -17,10 +16,7 @@ constexpr uint32_t kMxBackwardReturnPort = 40;
 
 // Weighted expert graphs append the probability workspace and origin after
 // the replica records. Ordinary B0 and local expert graphs have neither record.
-#ifdef __NPU_ARCH__
-__aicore__
-#endif
-inline bool HasMxReplicaTail(uint32_t count, uint32_t last_port) {
+HMC_MOE_INLINE bool HasMxReplicaTail(uint32_t count, uint32_t last_port) {
   return count == last_port + 1 || count == last_port + 3;
 }
 
@@ -38,10 +34,7 @@ struct MxGradientTargets {
   uint64_t seen = 0, repeated = 0;
   uint32_t distinct = 0, edges = 0;
 
-#ifdef __NPU_ARCH__
-  __aicore__
-#endif
-  inline void Add(uint32_t expert) {
+  HMC_MOE_INLINE void Add(uint32_t expert) {
     const uint64_t bit = 1ULL << expert;
     repeated |= seen & bit;
     distinct += (seen & bit) == 0;
@@ -49,10 +42,7 @@ struct MxGradientTargets {
     ++edges;
   }
 
-#ifdef __NPU_ARCH__
-  __aicore__
-#endif
-  inline void Assign(MxGradientTeam &team, uint32_t workers) const {
+  HMC_MOE_INLINE void Assign(MxGradientTeam &team, uint32_t workers) const {
     if (distinct < 2 || workers < 2 + 2 * kMxReplicaHelpers) return;
     const bool four = edges >= 4 && workers >= 2 + 6 * kMxReplicaHelpers;
     team.count = four && distinct > 2 ? (distinct < 4 ? distinct : 4) : 2;
@@ -74,20 +64,14 @@ struct MxGradientTargets {
   }
 };
 
-#ifdef __NPU_ARCH__
-__aicore__
-#endif
-inline bool MxGradientAssigned(const MxGradientTeam &team, uint32_t expert, uint32_t ordinal) {
+HMC_MOE_INLINE bool MxGradientAssigned(const MxGradientTeam &team, uint32_t expert, uint32_t ordinal) {
   if (team.targets) return (team.targets & (1ULL << expert)) != 0;
   return ordinal % team.count == team.id;
 }
 
 // The original four even helpers own team 0. Odd AIV 1 owns termination.
 // Other odd workers may join only after their final QP0 operation and quiet.
-#ifdef __NPU_ARCH__
-__aicore__
-#endif
-inline MxGradientTeam MxGradientWorker(uint32_t worker) {
+HMC_MOE_INLINE MxGradientTeam MxGradientWorker(uint32_t worker) {
   if (worker % 2 == 0 || worker == 1) {
     return {0, worker == 1 ? kMxReplicaHelpers : worker / 2, 1};
   }
@@ -96,30 +80,15 @@ inline MxGradientTeam MxGradientWorker(uint32_t worker) {
 }
 
 struct MxWeightReady {
-  uint64_t epoch, ready[2], home, slots;
+  uint64_t epoch, ready[2], home, slots, copies, credit, mode;
 };
-
-struct MxDeviceWeightReady {
-  MxWeightReady base;
-  uint64_t copies, credit;
-};
+static_assert(sizeof(MxWeightReady) == 8 * sizeof(uint64_t));
 
 // Modes 1 and 2 are forward-only. Mode 3 transfers QP ownership to the
 // backward gradient readers after both projections finish on the sender.
 constexpr uint64_t kMxBackwardWeightBatch = 3;
-struct MxUdmaWeightReady {
-  MxDeviceWeightReady base;
-  uint64_t mode;
-};
 
-#ifdef __NPU_ARCH__
-__aicore__
-#endif
-inline bool IsMxDeviceWeight(uint64_t bytes, uint32_t port) {
-  return (port == kMxForwardWeightPort || port == kMxBackwardWeightPort) && bytes == sizeof(MxUdmaWeightReady);
+HMC_MOE_INLINE bool IsMxDeviceWeight(uint64_t bytes, uint32_t port) {
+  return (port == kMxForwardWeightPort || port == kMxBackwardWeightPort) && bytes == sizeof(MxWeightReady);
 }
-
-static_assert(sizeof(MxWeightReady) == kMxHostWeightWords * sizeof(uint64_t));
-static_assert(sizeof(MxDeviceWeightReady) == kMxDeviceWeightWords * sizeof(uint64_t));
-static_assert(sizeof(MxUdmaWeightReady) == (kMxDeviceWeightWords + 1) * sizeof(uint64_t));
 }  // namespace MulticoreMx

@@ -3,20 +3,9 @@
 #define HYPER_MULTICORE_MX_REPLICA_QUANT_WORKER_H_
 // Shared packed-axis binding for grouped quant, SwiGLU+quant and gradient+quant.
 
-#include "kernel_operator.h"
-#include "runtime/runtime_config.hpp"
+#include "dual_axis_mxfp8_worker.h"
 #include "common/mega_moe/contracts/mx_replica_quant_descriptor.h"
-#include "common/mega_moe/contracts/mx_launch_descriptor.h"
-#include "common/mega_moe/probability_workspace.h"
-#define HYPER_MULTICORE_MX_LOGICAL_VECTOR
-#ifndef TPL_SCALE_ALG_0
-#define TPL_SCALE_ALG_0 0
-#endif
-#include "dynamic_mx_quant_with_dual_axis/arch35/dynamic_mx_quant_with_dual_axis_base.h"
-#include "swiglu_group_quant_with_dual_axis/arch35/swiglu_group_quant_mx_kernel.h"
-#include "swiglu_backward_group_quant_with_dual_axis/arch35/swiglu_backward_group_quant_with_dual_axis_regbase.h"
 #include "replica_quant_row.h"
-
 
 namespace MulticoreMx::replica {
 struct MxProbabilityRows {
@@ -62,23 +51,12 @@ __aicore__ inline MxProbabilityRows ProbabilityRows(
   return {weights + start * sizeof(float), origin, dp};
 }
 
-__aicore__ inline int64_t MxQuantCeil(int64_t value, int64_t block) {
-  return (value + block - 1) / block;
-}
-
 template <bool Clamp>
 __aicore__ inline void ExecuteMxSwiGLU(const MxQuantDescriptor& r, AscendC::TPipe& pipe, int64_t count,
                                       GM_ADDR source, GM_ADDR row, GM_ADDR row_scale,
                                       GM_ADDR column, GM_ADDR column_scale, MxProbabilityRows probs) {
-  const int64_t width = r.columns;
   SwigluGroupQuantMxTilingData tiling{};
-  tiling.usedCoreNum = r.worker_count;
-  tiling.activateLeft = 1;
-  tiling.dimM = count;
-  tiling.dimN = width;
-  tiling.numGroups = 1;
-  tiling.dimNBlockNum = MxQuantCeil(width, SwigluGroupQuantMx::ONCE_ROW_LEN);
-  tiling.dimNTail = (width - 1) % SwigluGroupQuantMx::ONCE_ROW_LEN + 1;
+  MxSwiGLUTiling(tiling, r, count);
   const uint32_t flags = (Clamp ? MX_HAS_CLAMP : 0U) | (probs.weights ? MX_HAS_WEIGHT : 0U)
                        | (probs.origin ? MX_OUTPUT_ORIGIN : 0U);
   SwigluGroupQuantMx::SwigluGroupQuantMxKernel<
@@ -95,18 +73,7 @@ __aicore__ inline void ExecuteMxSwiGLUGrad(const MxQuantDescriptor& r, AscendC::
                                           GM_ADDR source, GM_ADDR gradient, GM_ADDR row, GM_ADDR row_scale,
                                           GM_ADDR column, GM_ADDR column_scale, MxProbabilityRows probs) {
   SwigluBackwardGroupQuantWithDualAxisMxTilingData tiling{};
-  tiling.usedCoreNum = r.worker_count;
-  tiling.totalRows = count;
-  tiling.dimBatch = 1;
-  tiling.dimM = count;
-  tiling.dimN = r.columns / 2;
-  tiling.numGroups = 1;
-  tiling.quantMode = 1;
-  tiling.tileM = r.block_rows;
-  tiling.tileN = r.block_columns;
-  tiling.nTiles = MxQuantCeil(tiling.dimN, tiling.tileN);
-  tiling.alpha = 1.0f;
-  tiling.clampLimit = r.clamp_limit;
+  MxSwiGLUGradTiling(tiling, r, count);
   if constexpr (Weighted) {
     const int64_t half_tile = r.block_rows * r.block_columns;
     const int64_t tile = tiling.dimN < half_tile ? tiling.dimN : half_tile;
@@ -139,33 +106,8 @@ __aicore__ inline void ExecuteMxQuantRange(const MxQuantDescriptor& r, GM_ADDR s
 #endif
   AscendC::TPipe pipe;
   if (r.task_type == MX_QUANT_TASK) {
-    DynamicMxQuantWithDualAxisTilingData tiling{};
-    tiling.totalCoreNum = tiling.usedCoreNum = r.worker_count;
-    tiling.roundMode = 4;
-    tiling.dstType = MX_FP8_E4M3FN_GE_TYPE;
-    tiling.scaleAlg = 1;
-    tiling.blockSize = 32;
-    tiling.dim0 = 1;
-    tiling.dimNeg2 = count;
-    tiling.dimNeg1 = width;
-    tiling.blockW = r.block_columns;
-    tiling.splitBlockH = r.block_rows;
-    tiling.dimNeg2Tail = (count - 1) % r.block_rows + 1;
-    tiling.dimNeg1Tail = (width - 1) % r.block_columns + 1;
-    tiling.dimNeg2SplitBlockNum = MxQuantCeil(count, r.block_rows);
-    tiling.dimNeg1BlockNum = MxQuantCeil(width, r.block_columns);
-    tiling.blockCountPerBatch = tiling.dimNeg2SplitBlockNum * tiling.dimNeg1BlockNum;
-    tiling.headCoreNum = tiling.blockCountPerBatch % r.worker_count;
-    tiling.blockPerHeadCore = MxQuantCeil(tiling.blockCountPerBatch, r.worker_count);
-    tiling.blockPerTailCore = tiling.blockCountPerBatch / r.worker_count;
-    tiling.dimNeg2IsOdd = MxQuantCeil(count, 32) % 2;
-    tiling.scale1ColCountPerBatch = width / 32;
-    tiling.scale2RowCountPerBatch = MxQuantCeil(count, 64) * 2;
-    DynamicMxQuantWithDualAxis::DynamicMxQuantWithDualAxisBase<
-      bfloat16_t, fp8_e4m3fn_t, fp8_e4m3fn_t, AscendC::RoundMode::CAST_RINT, 1>
-      op(&tiling, &pipe, r.worker_index);
-    op.Init(source, row, row_scale, column, column_scale);
-    op.Process();
+    ExecuteMxDualAxisRange(r, pipe, source, row, row_scale, column, column_scale, nullptr,
+                           count, width, MxQuantAxes::DUAL);
   } else if (r.task_type == MX_SWIGLU_TASK) {
     if (r.clamp_limit > 0.0f) {
       ExecuteMxSwiGLU<true>(r, pipe, count, source, row, row_scale, column, column_scale, probs);
@@ -206,22 +148,20 @@ __aicore__ inline void ExecuteMxQuant(const MxQuantDescriptor& r, GM_ADDR source
   const int64_t begin = r.reserved == 2 ? cut : 0;
   const int64_t count = r.reserved == 2 ? rows - cut : cut;
   const int64_t start = base + begin;
-  if (packed_input) {
-    if (column != nullptr || column_scale != nullptr || r.task_type != MX_QUANT_TASK || count < 0 || start < 0) {
+  if (packed_input || column == nullptr) {
+    if (column || column_scale || r.task_type != MX_QUANT_TASK || count < 0 || start < 0) {
       AscendC::Trap();
       return;
     }
-    if (count > 0) {
-      UnpackMxInputRows(source + start * MxSourcePacketWidth(r.columns), row + start * r.columns,
-                        row_scale + start * (r.columns / 32), count, r.columns, r.worker_index, r.worker_count);
-    }
-    return;
-  }
-  if (column == nullptr) {
-    if (column_scale != nullptr || r.task_type != MX_QUANT_TASK || count < 0 || start < 0) AscendC::Trap();
-    if (count > 0) {
-      QuantizeMxInputRows(source + start * r.columns * sizeof(bfloat16_t), row + start * r.columns,
-                          row_scale + start * (r.columns / 32), count, r.columns, r.worker_index, r.worker_count);
+    if (!count) return;
+    row += start * r.columns;
+    row_scale += start * (r.columns / 32);
+    if (packed_input) {
+      UnpackMxInputRows(source + start * MxSourcePacketWidth(r.columns), row, row_scale,
+                        count, r.columns, r.worker_index, r.worker_count);
+    } else {
+      QuantizeMxRows(source + start * r.columns * sizeof(bfloat16_t), row, row_scale,
+                     count, r.columns, r.worker_index, r.worker_count, 192 * 1024);
     }
     return;
   }

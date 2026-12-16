@@ -50,14 +50,14 @@ __aicore__ inline bool MxUdmaPeer(uint32_t peer) {
   return (aclshmemi_get_state()->topo_list[peer] & ACLSHMEM_TRANSPORT_UDMA) != 0;
 }
 
-__aicore__ inline void PublishMxWeight(const __gm__ MxDeviceWeightReady *weights,
+__aicore__ inline void PublishMxWeight(const __gm__ MxWeightReady *weights,
                                        uint32_t projection, uint32_t slot, uint32_t part,
                                        uint32_t peer, bool udma) {
   // The guest must see the scale as well as the data before any Cube read.
   if (udma) aclshmemx_udma_qp_quiet(peer, part + 1);
-  auto ready = reinterpret_cast<__gm__ int32_t *>(weights->base.ready[projection] +
+  auto ready = reinterpret_cast<__gm__ int32_t *>(weights->ready[projection] +
       (slot * kMxReplicaHelpers + part) * MulticoreRuntime::kReplicaFlagLineBytes);
-  aclshmemx_signal_op(ready, weights->base.epoch, ACLSHMEM_SIGNAL_SET, peer);
+  aclshmemx_signal_op(ready, weights->epoch, ACLSHMEM_SIGNAL_SET, peer);
 }
 
 __aicore__ inline void PrefetchMxReplicaWeights(GM_ADDR *inputs, const __gm__ MxLaunchDescriptor *launch,
@@ -67,11 +67,10 @@ __aicore__ inline void PrefetchMxReplicaWeights(GM_ADDR *inputs, const __gm__ Mx
   if (!backward && !HasMxReplicaTail(launch->buffer_count, kMxForwardWeightPort)) return;
   const uint32_t port = backward ? kMxBackwardWeightPort : kMxForwardWeightPort;
   if (!IsMxDeviceWeight(launch->buffer_bytes[port], port)) return;
-  auto launch_weights = reinterpret_cast<const __gm__ MxDeviceWeightReady *>(inputs[port]);
-  const uint64_t home = launch_weights->base.home, slots = launch_weights->base.slots;
-  const uint64_t epoch = launch_weights->base.epoch;
-  if (launch->buffer_bytes[port] != sizeof(MxUdmaWeightReady)) AscendC::Trap();
-  const auto mode = reinterpret_cast<const __gm__ MxUdmaWeightReady *>(inputs[port])->mode;
+  auto launch_weights = reinterpret_cast<const __gm__ MxWeightReady *>(inputs[port]);
+  const uint64_t home = launch_weights->home, slots = launch_weights->slots;
+  const uint64_t epoch = launch_weights->epoch;
+  const auto mode = launch_weights->mode;
   if (mode != (backward ? kMxBackwardWeightBatch : 2)) AscendC::Trap();
   const uint32_t rank = launch->rank, ep = launch->ep;
   if (rank >= ep || home == 0 || slots == 0 || home + slots != launch->experts / ep ||
