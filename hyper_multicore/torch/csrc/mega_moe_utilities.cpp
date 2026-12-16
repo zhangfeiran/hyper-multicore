@@ -549,20 +549,13 @@ std::pair<at::Tensor, at::Tensor> RouteMetadata(
     const at::Tensor& counts, const at::Tensor& logical_map, int64_t rank, int64_t ub, int64_t hidden_size,
     int64_t source_cap, int64_t cap, int64_t top_k, int64_t receive_percent, int32_t bands, int32_t slots) {
   const int64_t p = counts.size(0), e = counts.size(1) - 3, row_stride = counts.stride(0);
-  const auto local = e / p, stride = (e + 31) / 32 * 32;
+  const auto local = e / p, stride = (e + (bands ? p : 0) + 31) / 32 * 32;
   auto aligned = [](int64_t x) { return (x + 7) / 8 * 8; };
-  int64_t group = 1;
-  while ((group * local) % 16 != 0) ++group;
-  const int64_t programs = (p + group - 1) / group;
-  int64_t counts_words = aligned(span);
-  if (bounded && programs > 1) {
-    // Source programs load their rows and the global header. Destination
-    // programs load their columns, with each local row aligned by DataCopyPad.
-    const auto source_words = aligned((group - 1) * row_stride + e + header + 8);
-    const auto destination_words = p * aligned(group * local);
-    counts_words = std::max(source_words, std::min(counts_words, destination_words));
-  }
-  const auto bytes = (counts_words + 3 * stride + 2 * aligned(local)) * 4;
+  const auto pitch = aligned(local);
+  const auto extra = aligned(e);
+  const auto stripe = std::max(8 + aligned(e + 3) + extra, p * pitch + (bands ? 8 * p : 0)) +
+                      3 * stride + 4 * pitch;
+  const auto bytes = std::max(stripe, 2 * p * pitch) * 4;
   TORCH_CHECK(bytes <= ub / 4 * 3 && bytes <= INT32_MAX / 8, "route offset scratch exceeds device UB");
   const int64_t copies = hidden_size == 1 ? 1 : 2;
   int64_t group = 1;
