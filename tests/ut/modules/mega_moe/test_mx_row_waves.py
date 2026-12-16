@@ -19,6 +19,7 @@ from hyper_multicore.modules.mega_moe.schedule import (
 )
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 from hyper_multicore.scheduler.config import TaskType
+from hyper_multicore.tasks.gmm_mxfp8 import MX_GMM_TASK_TYPE
 
 
 def _spec(hot, rank, depth):
@@ -29,6 +30,22 @@ def _spec(hot, rank, depth):
         architecture=3510, transport_engine="udma", precision="mxfp8",
         partial_weight_grad_dtype="float32", device_replica_planner=hot, max_receive_rows=65536, ready_depth=depth,
     )
+
+
+def _check_gradient_events(runtime, home, local):
+    """Every TN lane must trigger the fence for its own projection and destination bank."""
+    cfg = runtime.config
+    assert len(runtime.gradient_ready_events) == 2
+    for events, ports in zip(runtime.gradient_ready_events, ((6, 38), (18, 39))):
+        assert len(set(events)) == local
+        producers = [task for task in cfg.all_tasks[:cfg.task_num]
+                     if task.task_type == MX_GMM_TASK_TYPE and task.outputs[0].input_position in ports]
+        assert len(producers) == local * 32
+        for task in producers:
+            expert = task.task_index // 32
+            assert task.outputs[0].input_position == ports[expert >= home]
+            assert task.trigger_event == events[expert]
+            assert cfg.all_event_num_triggers[task.trigger_event] == 32
 
 
 @pytest.mark.parametrize("ep,home,slots", [(8, 6, 1), (16, 8, 2), (32, 6, 2), (48, 6, 2), (64, 8, 3)])
@@ -51,10 +68,7 @@ def test_replica_fifo_coverage_and_fences(ep, home, slots, phase, stripe):
     else:
         assert info["mx_guest_dx_bands"] and info["mx_dx_from_activation"]
         assert info["mx_return_workers"] == (3, 5, 7, 9)
-        assert len(runtime.gradient_ready_events) == 2
-        for events in runtime.gradient_ready_events:
-            assert len(set(events)) == local
-            assert all(cfg.all_event_num_triggers[event] == 32 for event in events)
+        _check_gradient_events(runtime, home, local)
     queues = explain_schedule(cfg)["queues"]
     assigned = [tid for queue in queues for tid in queue["tasks"]]
     assert sorted(assigned) == list(range(cfg.task_num + 1))

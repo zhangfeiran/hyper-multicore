@@ -71,7 +71,7 @@ class MXFP8Execution:
 
     def forward(self, hidden: torch.Tensor, route: PreparedTopKRoute, probs: torch.Tensor,
                 weight1: MXFP8PhysicalWeight, weight2: MXFP8PhysicalWeight,
-                retain_backward: bool, shared_weights=None) -> MXFP8ForwardState:
+                retain_backward: bool, shared_weights: None = None) -> MXFP8ForwardState:
         """Prepare MX operands and restore the forward output to token order."""
         _require_routed_only(shared_weights)
         resources, workspace = self.resources, self.resources.workspace
@@ -162,7 +162,7 @@ class MXFP8Execution:
 
     def backward(self, gradient: torch.Tensor, saved: tuple[torch.Tensor, ...], metadata: _ExecutionMetadata,
                  weight1: MXFP8PhysicalWeight, weight2: MXFP8PhysicalWeight,
-                 shared_weights=None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, None]:
+                 shared_weights: None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, None]:
         """Run the backward graph on the saved route and current weights."""
         _require_routed_only(shared_weights)
         workspace, plan = self.resources.workspace, metadata.plan
