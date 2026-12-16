@@ -8,9 +8,10 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from hyper_multicore.modules.mega_moe.backends.mxfp8 import replica_backend
+from hyper_multicore.modules.mega_moe.backends.mxfp8 import replica_backend, replica_schedule
 from hyper_multicore.modules.mega_moe.backends.mxfp8.replica_execution import _quantized_buffers
 from hyper_multicore.modules.mega_moe.backends.mxfp8.replica_graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe import schedule
 from hyper_multicore.modules.mega_moe.schedule import explain_schedule
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 from hyper_multicore.scheduler.config import TaskType
@@ -145,3 +146,47 @@ def test_replica_wire_rejects_ordinary_put_options(option):
     with pytest.raises(ValueError, match="ordinary dual or paired"):
         build_mxfp8_runtime(spec, forward=True, home_experts=6, guest_bands=True,
                             row_only_input=True, packed_input=True, stripe=True)
+
+
+@pytest.mark.parametrize("experts", [2, 3, 6, 8, 11])
+@pytest.mark.parametrize("forward,activation_first,bands", [
+    (True, False, False), (False, False, False), (False, True, False), (True, False, True), (False, True, True),
+])
+def test_pipeline_covers_every_lane_and_preserves_tail_order(experts, forward, activation_first, bands):
+    spec = replace(_spec(True, 0, 0), num_experts=8 * experts)
+    names = ("quant_x", "up", "swiglu_quant", "down") if forward else (
+        "quant_dy", "dw2", "da", "swiglu_grad_quant", "dw1", "dx")
+    ops, labels, cubes, vectors = [], [], [], []
+    for name in names:
+        if "quant" in name:
+            tasks, width = vectors, 56 if bands else 64
+        else:
+            tasks, width = cubes, 64 if bands and not name.startswith("dw") else 32
+        ops.append(SimpleNamespace(name=name, task_num=experts * width))
+        tasks.extend(range(len(labels), len(labels) + experts * width))
+        labels.extend(f"{name}:{expert}" for expert in range(experts) for _ in range(width))
+    graph = SimpleNamespace(topological_sort=lambda: ops)
+    cfg = SimpleNamespace(cube_task_indices=cubes, vector_task_indices=vectors,
+                          task_index_num=(len(cubes), len(vectors)))
+    hot = replica_schedule._expert_stages(graph, spec, forward, cfg, activation_first)
+    plain = schedule._expert_stages(graph, spec, forward, cfg, (), ())
+    assert hot.builder_cubes == plain.builder_cubes and hot.builder_vectors == plain.builder_vectors
+    compute = (replica_schedule._row_wave_pipeline(hot) if forward and bands else
+               schedule._interleave_cube_queues(hot, advance_tail=False))
+    if bands:
+        math = replica_schedule._interleave_vector_waves(hot)
+    else:
+        math = schedule._two_expert_vector_queues(hot)
+        replica_schedule._reserve_replica_workers(math)
+    assert not any(math[:8]) and not any(math[1::2])
+    assert sorted(tid for queue in compute + math for tid in queue) == list(range(len(labels)))
+    if experts == 3 and not bands:
+        actual = [labels[tid] for tid in compute[0]]
+        if forward:
+            default = schedule._two_expert_cube_queues(plain, "mxfp8", True)
+            assert [labels[tid] for tid in default[0]] == "up:0 up:1 down:0 down:1 up:2 down:2".split()
+            assert actual == "up:0 up:1 down:0 up:2 down:1 down:2".split()
+        elif activation_first:
+            assert actual == "da:0 dw2:0 da:1 dw2:1 dw1:0 dx:0 da:2 dw2:2 dw1:1 dx:1 dw1:2 dx:2".split()
+        else:
+            assert actual == "dw2:0 da:0 dw2:1 da:1 dw1:0 dx:0 dw2:2 da:2 dw1:1 dx:1 dw1:2 dx:2".split()

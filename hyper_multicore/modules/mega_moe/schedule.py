@@ -188,15 +188,27 @@ def _expert_stages(graph, spec, forward, cfg, cube_path, deferred_cubes):
     if spec.precision == 'mxfp8' and (not forward or spec.forward_dispatch_dtype == 'bf16'):
         restore = ('restore_activation',) if not forward and spec.recompute.activation else ()
         vectors = ('quant_input', *restore, *vectors)
+    offsets = _stage_offsets(graph)
+    if 'restore_input_quant' in offsets:
+        vectors += ('restore_input_quant',)
+    return _project_stages(spec, cfg, aliases, offsets, cubes, vectors, front=front, tail=tail,
+                           ordered_cubes=bool(cube_path))
+
+
+def _stage_offsets(graph):
+    """Resolve the task intervals in builder order."""
     offsets, offset = {}, 0
     for op in graph.topological_sort():
         offsets[op.name] = (offset, op.task_num)
         offset += op.task_num
-    if 'restore_input_quant' in offsets:
-        vectors += ('restore_input_quant',)
+    return offsets
+
+
+def _project_stages(spec, cfg, aliases, offsets, cubes, vectors, *, front, tail, ordered_cubes=False):
+    """Bind selected mathematical roles to the builder's task indices and worker lanes."""
     ranges = {role: offsets[aliases.get(role, role)] for role in (*cubes, *vectors)}
     cube_indices = cfg.cube_task_indices[:cfg.task_index_num[0]]
-    if cube_path:
+    if ordered_cubes:
         # The routed plan supplies the stage order; tasks within each stage keep their builder order.
         cube_ranges = (ranges[role] for role in cubes)
         cube_indices = chain.from_iterable(range(begin, begin + count) for begin, count in cube_ranges)
@@ -210,6 +222,11 @@ def _expert_stages(graph, spec, forward, cfg, cube_path, deferred_cubes):
 def _two_expert_cube_queues(stages, precision, forward):
     """Order routed Cube work and release the penultimate Combine early when applicable."""
     advance_tail = forward and precision == 'mxfp8' and stages.experts > 2
+    return _interleave_cube_queues(stages, advance_tail=advance_tail)
+
+
+def _interleave_cube_queues(stages, *, advance_tail):
+    """Alternate the current expert's front with its predecessor's tail."""
     cubes = [[] for _ in range(stages.cores)]
     cube_order = []
     for expert in range(stages.experts + 1):

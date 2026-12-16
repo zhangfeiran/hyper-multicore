@@ -1,94 +1,32 @@
-from dataclasses import dataclass, replace
-from types import MappingProxyType
+from dataclasses import replace
+
 from hyper_multicore.scheduler.config import TaskType
 from hyper_multicore.scheduler.worker_queues import install_worker_queues
+from ...schedule import (BUILDER_ORDER, REPLICA_HELPERS, TWO_EXPERT_PIPELINE, _builder_vector_queues,
+                         _expert_stage_aliases, _interleave_cube_queues, _project_stages, _stage_offsets,
+                         _two_expert_vector_queues)
 from ...transport import TRANSPORT_TASKS, transport_queues
 
-TWO_EXPERT_PIPELINE = 'two_expert_pipeline'
-BUILDER_ORDER = 'builder_order'
 MX_GRADIENT_CUBE_CORES = 32
-REPLICA_HELPERS = 4
-
-@dataclass(frozen=True)
-class ExpertStages:
-    """Bind logical math roles to existing task ranges, without changing the DAG."""
-    ranges: dict
-    cubes: tuple
-    vectors: tuple
-    cores: int
-    experts: int
-    forward: bool
-    original_cubes: tuple
-    original_vectors: tuple
-
-    def tasks(self, role, expert, lane):
-        """Return the tasks for an expert stage and worker."""
-        begin, count = self.ranges[role]
-        if count % self.experts:
-            raise ValueError(f'Stage {role} does not partition over local experts')
-        width = count // self.experts
-        return range(begin + expert * width + lane, begin + (expert + 1) * width, self.cores)
 
 
 def _expert_stages(graph, spec, forward, cfg, mx_activation_first):
-    """Identify which expert and math stage own each scheduled task."""
-    # These are mathematical roles, not descriptor ports or physical worker IDs.
-    aliases = {'activation': 'swiglu_quant', 'dw_down': 'dw2', 'dw_up': 'dw1',
-               'quant_input': 'quant_x' if forward else 'quant_dy', 'activation_grad': 'swiglu_grad_quant'}
+    """Keep both gradient projections ahead of dX in the replica schedule."""
+    aliases = _expert_stage_aliases(graph, spec, forward)
     cubes = ('up', 'down')
     if not forward:
         cubes = ('da', 'dw_down', 'dw_up', 'dx') if mx_activation_first else ('dw_down', 'da', 'dw_up', 'dx')
     vectors = ('quant_input', 'activation' if forward else 'activation_grad')
-    offsets, offset = {}, 0
-    for op in graph.topological_sort():
-        offsets[op.name] = (offset, op.task_num)
-        offset += op.task_num
-    ranges = {role: offsets[aliases.get(role, role)] for role in (*cubes, *vectors)}
-    def project(indices, roles):
-        queues = [[] for _ in range(spec.num_cube_cores)]
-        for tid in indices:
-            for role in roles:
-                begin, count = ranges[role]
-                if begin <= tid < begin + count:
-                    width = count // spec.local_experts
-                    queues[(tid - begin) % width % spec.num_cube_cores].append(int(tid))
-                    break
-        return tuple(tuple(queue) for queue in queues)
-    return ExpertStages(MappingProxyType(ranges), cubes, vectors, spec.num_cube_cores,
-                        spec.local_experts, forward,
-                        project(cfg.cube_task_indices[:cfg.task_index_num[0]], cubes),
-                        project(cfg.vector_task_indices[:cfg.task_index_num[1]], vectors))
+    return _project_stages(spec, cfg, aliases, _stage_offsets(graph), cubes, vectors,
+                           front=1 if forward else 2, tail=len(cubes))
 
 
-def _two_expert_pipeline(stages):
-    """Interleave adjacent experts; leave task coverage and dependencies intact."""
-    cubes = [[] for _ in range(stages.cores)]
-    vectors = [[] for _ in range(2 * stages.cores)]
-    front = 1 if stages.forward else 2
-    for lane in range(stages.cores):
-        for expert in range(stages.experts + 1):
-            if expert < stages.experts:
-                for role in stages.cubes[:front]:
-                    cubes[lane].extend(stages.tasks(role, expert, lane))
-            if expert:
-                for role in stages.cubes[front:]:
-                    cubes[lane].extend(stages.tasks(role, expert - 1, lane))
-        if len(stages.vectors) == 2:
-            vectors[2 * lane].extend(stages.tasks(stages.vectors[0], 0, lane))
-        for expert in range(stages.experts):
-            if len(stages.vectors) == 2 and expert + 1 < stages.experts:
-                vectors[2 * lane].extend(stages.tasks(stages.vectors[0], expert + 1, lane))
-            vectors[2 * lane].extend(stages.tasks(stages.vectors[-1], expert, lane))
-    return cubes, vectors
-
-
-def _interleave_vector_waves(stages, vectors):
+def _interleave_vector_waves(stages):
     """Quantize one half ahead of the activation, leaving the next expert's Dispatch off the first path."""
     # The Cube stage keeps its full width. Each paired vector lane owns
     # its strided tiles across both stages, excluding the four helpers.
+    vectors = [[] for _ in range(2 * stages.cores)]
     stages = replace(stages, cores=stages.cores - REPLICA_HELPERS)
-    for lane in range(REPLICA_HELPERS):
-        vectors[2 * lane] = []
     for lane in range(stages.cores):
         queue = []
         previous = ()
@@ -102,12 +40,13 @@ def _interleave_vector_waves(stages, vectors):
                 previous = act[start:start + 1]
         queue.extend(previous)
         vectors[2 * (lane + REPLICA_HELPERS)] = queue
+    return vectors
 
 
 def _row_wave_pipeline(stages):
     """Pipe two successive M ranges per local expert, preserving the original vector lookahead."""
-    cubes, vectors = _two_expert_pipeline(stages)
-    front, back = stages.cubes
+    cubes = []
+    front, back = stages.front_cubes + stages.tail_cubes
     for lane in range(stages.cores):
         work = []
         previous = None
@@ -122,16 +61,8 @@ def _row_wave_pipeline(stages):
                     work.append(previous)
                 previous = end
         work.append(previous)
-        cubes[lane] = work
-    return cubes, vectors
-
-
-def _builder_order(stages):
-    """Keep builder math order on the shared fixed owners; communication owner queues remain fixed."""
-    vectors = [[] for _ in range(2 * stages.cores)]
-    for lane, queue in enumerate(stages.original_vectors):
-        vectors[2 * lane] = list(queue)
-    return [list(queue) for queue in stages.original_cubes], vectors
+        cubes.append(work)
+    return cubes
 
 
 def _reserve_replica_workers(vectors):
@@ -149,10 +80,6 @@ def _reserve_replica_workers(vectors):
         vectors[2 * lane] = [] if lane < reserved else work[lane - reserved::active]
 
 
-# Add implemented policies here; no placeholder strategies or dynamic plugins.
-_POLICIES = {TWO_EXPERT_PIPELINE: _two_expert_pipeline, BUILDER_ORDER: _builder_order}
-
-
 def configure_expert_queues(cfg, graph, spec, *, forward, activation_first, guest_bands, local_stripes):
     """Compile a policy over fixed QP0 owners and serialize the existing queue ABI."""
     # Bits 5..7 carry packed offsets, empty credits and stripes on this wire.
@@ -161,13 +88,18 @@ def configure_expert_queues(cfg, graph, spec, *, forward, activation_first, gues
     if spec.schedule_policy == 'auto':
         spec = replace(spec, schedule_policy=TWO_EXPERT_PIPELINE)
     stages = _expert_stages(graph, spec, forward, cfg, activation_first)
-    if stages.cores != MX_GRADIENT_CUBE_CORES or spec.schedule_policy not in _POLICIES:
+    if stages.cores != MX_GRADIENT_CUBE_CORES or spec.schedule_policy not in (TWO_EXPERT_PIPELINE, BUILDER_ORDER):
         raise ValueError("Unsupported MX replica scheduler geometry")
     if guest_bands:
-        cubes, math = _row_wave_pipeline(stages) if forward else _two_expert_pipeline(stages)
-        _interleave_vector_waves(stages, math)
+        cubes = _row_wave_pipeline(stages) if forward else _interleave_cube_queues(stages, advance_tail=False)
+        math = _interleave_vector_waves(stages)
     else:
-        cubes, math = _POLICIES[spec.schedule_policy](stages)
+        if spec.schedule_policy == BUILDER_ORDER:
+            cubes = [list(queue) for queue in stages.builder_cubes]
+            math = _builder_vector_queues(stages)
+        else:
+            cubes = _interleave_cube_queues(stages, advance_tail=False)
+            math = _two_expert_vector_queues(stages)
         _reserve_replica_workers(math)
     communication = [tid for tid in cfg.vector_task_indices[:cfg.task_index_num[1]]
                      if cfg.all_tasks[tid].task_type in (*TRANSPORT_TASKS, TaskType.TASK_TERMINATE)]
