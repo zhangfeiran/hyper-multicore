@@ -30,17 +30,22 @@ experts = MegaMoeExperts(
 | MXFP8 | — | — | EIO Push，有界设备路由，32 Cube，内置 Planner |
 
 要求显式 EP 组（至少 2 rank），各 rank 的有效配置必须一致。A3 BF16 需要 `ascend910_93` 和相应的融合梯度回传协议。
-A5 MXFP8 需要 `ascend950` 和支持 K64 容量修复的制品。
 
-A5 MXFP8 使用 `MegaMoeNumericsOptions(partial_weight_grad_dtype="float32")`，FP32 原属参数、TN 累加和公开 dW 使用 FP32。运行时设置 `HCCL_OP_EXPANSION_MODE=AICPU_CacheDisable`、`HYPER_MULTICORE_SHMEM_DATA_ENGINE=mte_udma`。全组将 `HYPER_MULTICORE_SHMEM_UDMA_QP_NUM` 设为 5、8、16 或 32，QP0 用于 token，QP1 到 QP4 用于副本。配置至少 8 个 QP 时，token 还可以使用 QP5。内部切点按 64 行对齐。重算拉取当前列轴权重，反向使用当前行轴权重。
+### Ascend 950 MXFP8
 
-在 Ascend 950 的 `mte_udma` 模式下，如果已核实每个层 0 网络实例内的所有对端均有 Mesh 直连，
-可在启动前为所有 rank 设置 `HYPER_MULTICORE_SHMEM_UDMA_LOCAL_ROUTE=mesh`。
-它作用于整个 SHMEM 运行时的全部 UDMA QP，跨层 0 实例通信仍由 SDK 选择 CLOS。
-同域内缺少直连时该配置会使初始化失败。拓扑未知时保留默认值 `auto`。
-切回默认策略时，取消该环境变量并在所有 rank 启动新进程。
+使用含 K64 容量修复的 `ascend950` 制品。启动前全组设置 `HCCL_OP_EXPANSION_MODE=AICPU_CacheDisable`、`HYPER_MULTICORE_SHMEM_DATA_ENGINE=mte_udma`、`HYPER_MULTICORE_SHMEM_UDMA_QP_NUM=8`。支持 5、8、16 或 32 个 QP。QP0 传 token，QP1 到 QP4 用于副本，至少 8 个 QP 时 token 还可使用 QP5。[本地路由](shmem.md) 默认使用 `auto`。
 
-A5 MXFP8 在设备上规划并按投影预取权重。启用方式见 [Ascend950 MXFP8 分段传输示例](mega_moe.md#ascend950-mxfp8-分段传输示例)。
+```python
+from hyper_multicore import MegaMoeNumericsOptions
+experts = MegaMoeExperts(
+    hidden_size=5120, intermediate_size=1792, num_experts=288, top_k=8, ep_group=ep_group, precision="mxfp8",
+    numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True, partial_weight_grad_dtype="float32"),
+    tuning_options=MegaMoeTuningOptions(route_mode="bounded_device", device_route_token_bound=4096,
+        expert_placement=HotReplicaPlanner(receive_capacity_percent=200)),
+)
+```
+
+EP48 时上例每卡预留两个借入槽和 65536 行。使用 FIFO Push，前反向 Dispatch 配置保留默认 BF16。原属参数、TN 累加及返回的权重梯度均为 FP32。该路径不支持共享专家融合、选择性重算或 Token Wave。
 
 ## 接口说明
 
@@ -56,9 +61,7 @@ A5 MXFP8 在设备上规划并按投影预取权重。启用方式见 [Ascend950
 | `receive_capacity_percent` | `"auto"` | `"auto"` / `None` 在 Host 上按成本自动决策，`>= 100` 整数作为每 rank 接收行数的硬上限 `ceil(T * p / (100 * P))`（按 Top-K 展开总行数 T 计，与 SHMEM 字节上限不同）。 |
 | `cross_node_cost` | `None` | 跨节点副本传输相对成本倍率（`None` 等同 1.0，须为有限正数，非带宽限制）。 |
 
-A3 BF16 使用默认的 `route_mode="exact"` 和 Host 规划。Ascend 950 MXFP8 Push 要求
-`route_mode="bounded_device"`、内置 `HotReplicaPlanner` 和 FP32 权重梯度。
-设备规划有以下约束。
+A3 BF16 使用默认的 `route_mode="exact"` 和 Host 规划。Ascend 950 MXFP8 使用内置 `HotReplicaPlanner`，设备规划有以下约束。
 
 - 建议只写 `HotReplicaPlanner(receive_capacity_percent=200)`。设备模式至少提供百分比或槽数之一。`cross_node_cost` 仅接受默认值或 1.0。
 - 百分比 `p` 为不小于 100 的整数。省略槽数时，从 1 到 L 取首个满足[容量条件](design/hot_replica_design.md#mxfp8-设备规划)的槽数，找不到时按 L 个槽尝试规划。每卡 6 个原属专家时，267%、200%、150%、125% 分别预留 1、2、3、5 个槽。

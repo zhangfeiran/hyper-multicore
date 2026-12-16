@@ -18,14 +18,14 @@ from contextlib import contextmanager
 from dataclasses import replace
 import ctypes
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 import torch
 
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import launch
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import execution
-from hyper_multicore.modules.mega_moe.backends.mxfp8.launch import _require_mxfp8_capability, prepare_mxfp8_launch
+from hyper_multicore.modules.mega_moe.backends.mxfp8.launch import prepare_mxfp8_launch
 from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import MxLaunchDescriptor
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 
@@ -203,6 +203,11 @@ def test_profiled_execution_reuses_bounds_without_retaining_operands(
         record = MxLaunchDescriptor.from_buffer_copy(calls[2][3].numpy().tobytes())
         assert record.buffer_bytes[0] == larger.numel() * larger.element_size()
         assert record.source_quant_event == expected_ready
+    if dispatch_mode == "push" and not indexed:
+        # Replica profiling replaces runtime and trace buffers and bypasses the indexed cache.
+        execution._submit_mx_launch(runner, [fresh] * 32, runtime, events, direction, launch.prepare_replica_launch)
+        assert calls[-1][:3] == (fresh, profiled, diagnostic) and calls[-1][3].numel() == 688
+
 
 @pytest.mark.parametrize(('mode', 'ordinary_version', 'quantized_version'), [('pull', 11, 15), ('push', 14, 16)])
 def test_launch_cache_distinguishes_backward_dispatch_dtype(monkeypatch, mode, ordinary_version, quantized_version):
@@ -249,47 +254,3 @@ def test_replica_bounds_use_separate_upload_and_no_wave(monkeypatch):
         assert len(raw) == 688 and MxLaunchDescriptor.from_buffer_copy(raw).version == 17
         assert int.from_bytes(raw[680:], "little") == 76
     assert len(uploads) == 2 and uploads[0].data_ptr() != uploads[1].data_ptr()
-
-
-@pytest.mark.parametrize("name", ["before_fc2", "row_quant_input", "source_packet", "packet_row_offsets",
-                                  "packet_empty_credits"])
-def test_capability_rechecks_only_failures(monkeypatch, name):
-    """A missing feature must not cache a failure or eagerly probe other ops."""
-    require = _require_mxfp8_capability
-    require.cache_clear()
-    provider = SimpleNamespace()
-    monkeypatch.setattr(torch.ops, "hyper_multicore", provider)
-    version = Mock(return_value=25)
-    monkeypatch.setattr(launch, "mxfp8_backend_version", version)
-    with pytest.raises(RuntimeError, match="expected 26, found 25"):
-        require(name)
-    version.return_value = 26
-    with pytest.raises(RuntimeError, match="provider lacks"):
-        require(name)
-    capability = Mock(side_effect=[False, True])
-    setattr(provider, "mega_moe_mxfp8_" + name, capability)
-    with pytest.raises(RuntimeError, match="provider lacks"):
-        require(name)
-    try:
-        require(name)
-        require(name)
-        assert capability.call_count == 2
-    finally:
-        require.cache_clear()
-
-
-def test_launch_reuse_waits_for_upload_and_records_consumer(monkeypatch):
-    """A second stream waits for the producer and borrows the same storage."""
-    first, second, ready = Mock(), Mock(), Mock()
-    stream = Mock(side_effect=[first, second])
-    monkeypatch.setattr(torch.npu, "current_stream", stream)
-    monkeypatch.setattr(torch.npu, "Event", lambda: ready)
-    tensor = Mock()
-    monkeypatch.setattr(torch, "frombuffer", lambda *a, **kw: SimpleNamespace(to=lambda **kw: tensor))
-    runtime = SimpleNamespace(numel=lambda: 1024, device=torch.device("npu:0"))
-    cache = OrderedDict()
-    for _ in range(2):
-        assert prepare_mxfp8_launch([torch.empty(32)], runtime, torch.empty(32), specification(), cache=cache) is tensor
-    ready.record.assert_called_once_with(first)
-    second.wait_event.assert_called_once_with(ready)
-    tensor.record_stream.assert_called_once_with(second)

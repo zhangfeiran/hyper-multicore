@@ -19,7 +19,7 @@ import struct
 import unittest
 from collections import OrderedDict
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from functools import partial
 from itertools import product
@@ -30,7 +30,7 @@ from unittest.mock import Mock, PropertyMock, patch
 import torch
 
 from hyper_multicore import MegaMoeNumericsOptions, _automatic, _collective, SwiGLUParameters
-from hyper_multicore.experimental import MegaMoeTuningOptions
+from hyper_multicore.experimental import HotReplicaPlanner, MegaMoeTuningOptions
 from hyper_multicore.modules.mega_moe import module as mega_moe_module
 from hyper_multicore.modules.mega_moe import resources as common_resources
 from hyper_multicore.modules.mega_moe import invocation as common_invocation
@@ -48,7 +48,7 @@ from hyper_multicore.modules.mega_moe.backends.bf16.forward.tiling_tables import
     get_down_proj_tiling_bytes, get_up_proj_tiling_bytes,
 )
 from hyper_multicore.modules.mega_moe.module import MegaMoeExperts
-from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
+from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, _initial_receive_capacity
 from hyper_multicore.scheduler.config import TaskSplitValue
 from tests.common.mark_utils import arg_mark
 
@@ -312,6 +312,36 @@ class TestMegaMoeExperts(unittest.TestCase):
               patch.object(common_resources.dist, "all_gather_object", side_effect=gather),
               self.assertRaisesRegex(ValueError, "configurations differ")):
             resources._validate_distributed_configuration(({"local_num_tokens": 128},))
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_mx_replica_budget(self):
+        """Size the live receive limit independently of the alignment padding."""
+        def create(bound, slots, percent):
+            tuning = MegaMoeTuningOptions(route_mode="bounded_device", device_route_token_bound=bound,
+                                          expert_placement=HotReplicaPlanner(replica_slots_per_rank=slots,
+                                                                             receive_capacity_percent=percent))
+            with patch.object(mega_moe_module, "_resolve_ep_size", return_value=4):
+                return MegaMoeExperts(hidden_size=512, intermediate_size=256, num_experts=24, top_k=8,
+                                      precision="mxfp8", tuning_options=tuning,
+                                      numerics_options=MegaMoeNumericsOptions(partial_weight_grad_dtype="float32"))
+
+        for bound, percent, error in [(None, 200, "token_bound"), (0, 200, "positive integer"),
+                                      (2**22, 200, "INT32"), (4096, "auto", "receive_capacity_percent")]:
+            with self.assertRaisesRegex(ValueError, error):
+                create(bound, None, percent)
+        for bound, slots, percent, count, resolved in [
+            (4096, None, 200, 2, 200), (4096, 1, "auto", 1, 267), (4096, 2, "auto", 2, 169),
+            (4096, 1, 200, 1, 200), (127, None, 133, 4, 133),
+        ]:
+            with self.subTest(bound=bound, slots=slots, percent=percent), closing(create(bound, slots, percent)) as layer:
+                spec = layer._resource_group.specification
+                self.assertTrue(spec["device_replica_planner"])
+                self.assertFalse(spec["ready_depth"] or spec["udma_dual_qp"] or spec["pair_peer_puts"])
+                self.assertEqual((spec["replica_slots_per_rank"], spec["receive_capacity_percent"]), (count, resolved))
+                self.assertEqual(spec["max_receive_rows"], (bound * 8 * resolved + 99) // 100)
+                if bound == 127:
+                    self.assertEqual(_initial_receive_capacity(spec), 1408)
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")

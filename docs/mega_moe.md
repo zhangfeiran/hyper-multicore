@@ -114,48 +114,6 @@ Ascend 950PR&950DT系列产品的 MXFP8 路径提供两个实验性框架扩展�
   搬运流须等待前向消费完成。无须保存反向状态时，MegaMoE 不调用此回调。
 - 对每个回调，同一 EP 组的成员须在本次调用中一致选择启用或省略。回调异常在发生错误的进程抛出，由训练框架负责终止或恢复分布式作业。
 
-### Ascend950 MXFP8 分段传输示例
-
-以下示例使用 48 个 rank，每卡最多输入 4096 个 token。规划器以本轮 EP 组平均值的两倍作为每卡接收目标。
-接收量按 Top-K 展开后的行数计算。先在每个进程启动前配置环境。
-
-```bash
-export HYPER_MULTICORE_SHMEM_DATA_ENGINE=mte_udma
-export HYPER_MULTICORE_SHMEM_UDMA_QP_NUM=8
-export HCCL_OP_EXPANSION_MODE=AICPU_CacheDisable
-```
-
-```python
-from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions
-from hyper_multicore.experimental import HotReplicaPlanner, MegaMoeTuningOptions
-
-experts = MegaMoeExperts(
-    hidden_size=5120, intermediate_size=1792, num_experts=288, top_k=8,
-    ep_group=ep_group, precision="mxfp8",
-    numerics_options=MegaMoeNumericsOptions(
-        apply_probs_before_fc2=True, partial_weight_grad_dtype="float32"),
-    tuning_options=MegaMoeTuningOptions(
-        dispatch_mode="push",
-        route_mode="bounded_device",
-        device_route_token_bound=4096,
-        expert_placement=HotReplicaPlanner(receive_capacity_percent=200),
-    ),
-)
-```
-
-以上示例按 EP48 计算。每卡有 6 个原属专家，200% 自动预留 2 个借入槽和
-`ceil(4096 × 8 × 200 / 100) = 65536` 行接收空间。常规规划每卡最多借入 1 个专家。
-规划器按本轮实际输入量计算目标。例如每卡平均输入 2048 个 token 时，每卡目标上限为 32768 行。
-常规规划失败时，先在同一目标内尝试多槽切分。如果小输入仍无法落位，本例允许设备在 768 行与本轮目标两者中的较大值内重新分配。
-所有调用均受 65536 行的预留硬限约束，对齐填充不计入上限。
-
-设备规划器选择原属专家、接收方和按 64 行对齐的内部切点。权重在使用前按投影传送，反向把借入专家的
-FP32 梯度归并到原属参数。模型继续传入原始专家参数和逻辑路由。该路径使用 FIFO 调度，保持默认的
-`forward_dispatch_dtype="bf16"` 和 `backward_dispatch_dtype="bf16"`，不支持共享专家融合、选择性重算或 token wave。
-
-源输入越限或规划器找不到满足上限的落位时，设备校验会使调用失败，可能异步报错并终止训练。
-执行器不会丢弃 token，也不会自动切换到 Host 规划或突破预留硬限。更多限制见 [HotReplica 指南](hot_replica.md)。
-
 ## 平台与功能支持
 
 表中的 BF16 和 MXFP8 指专家计算精度。Dispatch 载荷精度由独立的[调优选项](#公开实验性调优配置)控制。
@@ -387,22 +345,13 @@ return self.experts.forward_fx(
 默认的 `route_mode="exact"` 使用本轮精确接收量，支持各 EP 成员输入长度不同。
 普通精确 Pull 会在任一 EP 成员缺少索引所需的设备信息时使用常规重排与输出恢复。
 启用有界路由、低精度 Dispatch 或共享专家融合时，若有任一 EP 成员缺少所需设备信息，执行器会在初始化时报错。
-实验性 `route_mode="bounded_device"` 在设备上校验实际计数与容量，可省去稳态路由计数回读。
-同一 EP 组须使用相同的配置和上界。根据是否传入 `expert_placement`，可选以下路径。
+实验性 `route_mode="bounded_device"` 在设备上校验计数和容量，省去稳态路由计数回读。各成员须使用相同的配置和上界。
 
-| 专家放置 | 适用路径 | 接收上限 |
-| --- | --- | --- |
-| 关闭 | Pull，等长输入 | 本轮每卡输入 token 数 × Top-K，向上对齐到 128 行，最少 128 行 |
-| 关闭 | MXFP8 索引 Push | 等长时同 Pull。指定 `device_route_token_bound` 后允许不等长，改用该上界 × Top-K 对齐 |
-| 内置 `HotReplicaPlanner` | Ascend 950 MXFP8 整专家 Push | 按 `device_route_token_bound × top_k × 百分比` 向上取整预留。本轮按实际平均行数规划，必要时使用 K64 修复预算 |
+- 普通 Pull 支持等长输入。接收容量为每卡输入 token 数乘以 Top-K，向上对齐到 128 行，最少 128 行。
+- MXFP8 索引 Push 要求 `forward_dispatch_dtype="mxfp8"`、UDMA、FC2 前加权和 `MegaMoeRecomputeOptions(permute=True)`。等长输入的容量同 Pull。指定 `device_route_token_bound` 后可用不等长输入，容量按该上界代替实际 token 数计算。
+- [Ascend 950 MXFP8 HotReplica](hot_replica.md#ascend-950-mxfp8) 使用内置规划器和有界 Push。必须指定源 token 上界，接收量由百分比和可用槽位约束。
 
-关闭 HotReplica 时，如需按本轮实际接收量管理空间，使用 `MegaMoeTuningOptions(dispatch_mode="push")`，
-同时移除设备路由模式和源 token 上界。无副本的有界路径要求调用方保证最忙目标卡的接收量也在上限内。
-MXFP8 索引 Push 要求
-`forward_dispatch_dtype="mxfp8"`、UDMA、FC2 前加权和 `MegaMoeRecomputeOptions(permute=True)`。
-
-配置 HotReplica 时，A3 BF16 使用精确路由和 Host 规划，Ascend 950 MXFP8 使用上表第三行的设备规划。
-配置和切换方法见[分段传输示例](#ascend950-mxfp8-分段传输示例)。
+普通有界路由要求最忙目标卡的接收量也在上限内。关闭 HotReplica 后如需按实际接收量分配，请改用精确 Push，并移除源 token 上界。
 
 ## 执行调优
 

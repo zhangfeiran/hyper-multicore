@@ -254,9 +254,7 @@ int main(int argc, char** argv) {
   try {
     const auto options = at::TensorOptions().dtype(at::kInt);
     const auto key = c10::DispatchKeySet(c10::DispatchKey::PrivateUse1);
-    if (operation == "route" || operation == "indexed" || operation == "prepare" || operation == "bounded") {
-      CheckRouteLaunch(operation);
-    } else if (top8) {
+    if (top8) {
       using Transform = at::Tensor(const at::Tensor&, const at::Tensor&, bool);
       auto op = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::mx_top8_rows", "")
                     .typed<Transform>();
@@ -279,10 +277,7 @@ int main(int argc, char** argv) {
       if (wire.size(1) != 515 || copies.size(0) != 64 || copies.size(1) != 2 ||
           off.numel() != 2 * (4 * 576 + 8) || sz.numel() != 4 * (576 + 64 * 8)) return 13;
     } else {
-      using Route = std::tuple<at::Tensor, at::Tensor>(const at::Tensor&, int64_t, int64_t, int64_t);
-      auto route = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::route_offsets", "")
-                       .typed<Route>();
-      route.redispatch(key, at::zeros({2, 4}, options), 0, 262144, 128);
+      CheckRouteLaunch(operation);
     }
   } catch (const c10::Error& error) {
     const auto message = top8 ? "Top8 rows require the A5 utility provider"

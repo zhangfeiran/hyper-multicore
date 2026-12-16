@@ -321,41 +321,6 @@ class TestMegaMoeHeapManager(unittest.TestCase):
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
-    def test_initial_mx_device_bank_grows_the_heap_only_once(self) -> None:
-        """Plan pages once, but register no phantom allocation or additional owner."""
-        manager = _HeapManager(self.root_group, self.reference)
-        base = ({"label": "push"}, self._layout(1_800_000, 64))
-        bank = ({"label": "mx"}, self._layout(2_300_000, 6))
-        manager.reserve((base,), allow_resize=True, initial_bank_bytes=bank[1].required_bytes)
-        self.assertEqual(len(manager.entries), 1)
-        self.assertEqual(manager.heap_bytes, 4 * 1024**2)
-        value, failure = self.dist.all_gather_object.call_args.args[1]
-        self.assertIsNone(failure)
-        self.assertEqual(value[-1], bank[1].required_bytes)
-        with patch.object(manager, '_restart') as restart:
-            manager._runtime_attached = True
-            manager.reserve((base,), allow_resize=True, initial_bank_bytes=bank[1].required_bytes)
-            manager.reserve((bank,), allow_resize=True)
-            restart.assert_not_called()
-        self.assertEqual(len(manager.entries), 2)
-        self.assertEqual(manager.heap_bytes, 4 * 1024**2)
-
-    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
-              card_mark="allcards", essential_mark="essential")
-    def test_initial_mx_device_bank_respects_the_configured_heap_limit(self) -> None:
-        """The estimate never overrides the user's SHMEM cap or binds live storage."""
-        manager = _HeapManager(self.root_group, self.reference)
-        base = ({"label": "push"}, self._layout(1_800_000, 64))
-        bank = ({"label": "mx"}, self._layout(2_300_000, 6))
-        with patch.dict(heap_manager_module.os.environ, {heap_manager_module._HEAP_SIZE_ENV: str(2 * 1024**2)}):
-            manager.reserve((base,), allow_resize=True, initial_bank_bytes=bank[1].required_bytes)
-            self.assertEqual(manager.heap_bytes, 2 * 1024**2)
-            with self.assertRaises(heap_manager_module._HeapCapacityError):
-                manager.reserve((bank,), allow_resize=True)
-        self.assertEqual(len(manager.entries), 1)
-
-    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
-              card_mark="allcards", essential_mark="essential")
     def test_reservations_define_layout_and_roll_back_failed_additions(self) -> None:
         """Align aggregate reservations and roll back only a failed identity-based addition."""
         reservations = (

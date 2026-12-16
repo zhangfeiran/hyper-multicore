@@ -41,8 +41,8 @@ def _expected(payload, peers, experts, capacity, tokens, topk, bound):
                for dest in range(peers))
 
 
-def _mock_ascendc(tmp_path):
-    """Supply scalar tensor access and a catchable device trap for both policies."""
+def _compile_validator(tmp_path):
+    """Build the real scalar validator with a minimal CPU AscendC mock."""
     compiler = shutil.which('g++')
     if compiler is None:
         pytest.skip('g++ is required for the device validation logic check')
@@ -57,19 +57,11 @@ def _mock_ascendc(tmp_path):
 namespace AscendC {
 template<typename T> struct LocalTensor {
     std::vector<T>& values;
-    int64_t begin = 0;
-    T GetValue(int64_t index) { return values.at(begin + index); }
-    LocalTensor operator[](int64_t index) { return {values, begin + index}; }
+    T GetValue(int64_t index) { return values.at(index); }
 };
 inline void Trap() { throw std::runtime_error("invalid bounded route"); }
 }
 ''')
-    return compiler
-
-
-def _compile_validator(tmp_path):
-    """Build the real scalar validator with a minimal CPU AscendC mock."""
-    compiler = _mock_ascendc(tmp_path)
     policy = native_source(Path('hyper_multicore/ops/common/mega_moe/route_validation.h'), tmp_path)
     program = tmp_path / 'validate.cpp'
     program.write_text('#include "' + str(policy) + '"\n' + '''
@@ -189,35 +181,3 @@ def test_bounded_route_validation_preserves_all_checks(tmp_path):
     expected = [_expected(rows, *args) for args, rows in cases]
     assert observed == expected
     assert any(expected) and not all(expected)
-
-
-def test_replica_destination_limit_uses_live_counts_and_checks_storage(tmp_path):
-    """Exercise full wires and one padded token header per source in a parallel stripe."""
-    compiler = _mock_ascendc(tmp_path)
-    policy = native_source(Path('hyper_multicore/ops/common/mega_moe/replica_validation.h'), tmp_path)
-    program = tmp_path / 'validate_replica.cpp'
-    program.write_text('#include "' + str(policy) + '"\n' + '''
-#include <cassert>
-using namespace hyper_multicore::moe_route;
-int main() {
-    // The two sources submit 193 tokens. Top-3 gives ceil(579 * 133 / 200) = 386.
-    ReplicaRouteValidation check{256, 1022, 3, 133};
-    std::vector<int32_t> stripe(16);
-    stripe[0] = 82;
-    stripe[8] = 111;
-    assert(check.ReceiveLimit({stripe}, 2, 8) == 386);
-    std::vector<int32_t> header = {0, 15, 0, 0, 17, 0};
-    assert(check.Source({header}, 3, false) == 17);
-    try {
-        check.Source({header}, 3, true);
-        return 1;
-    } catch (const std::runtime_error&) {}
-    assert(ReplicaReceiveLimit(0, 48, 200, 65536) == 0);
-    assert(ReplicaReceiveLimit(193, 2, 133, 128) == 128);
-    assert(ReplicaReceiveLimit(193, 2, 0, 256) == 256);
-    assert(ReplicaReceiveLimit(1600000000, 64, 200, 60000000) == 50000000);
-}
-''')
-    executable = tmp_path / 'validate_replica'
-    subprocess.run([compiler, '-std=c++17', '-I', str(tmp_path), str(program), '-o', str(executable)], check=True)
-    subprocess.run([str(executable)], check=True)

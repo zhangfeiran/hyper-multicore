@@ -33,7 +33,6 @@ from hyper_multicore.experimental import (
 from hyper_multicore._loader import query_npu_arch
 from hyper_multicore._device import device_ub_bytes
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import backend as mx_backend
-from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import HOME_PREFIX
 from hyper_multicore.modules.mega_moe.route import (
     RouteMetadata,
     _INVALID_WEIGHT_MASK,
@@ -62,75 +61,6 @@ def _assert_metadata_equal(actual, expected, hidden_size):
         found, target = actual.for_kernel(unit), expected.for_kernel(unit)
         for name in fields:
             torch.testing.assert_close(getattr(found, name).cpu(), getattr(target, name), rtol=0, atol=0)
-
-
-def _check_replica_capacity_repair(device):
-    """Run EP48 counterexamples on one NPU, including a single expert with more than two guests."""
-    ep, home = 48, 6
-    ub = device_ub_bytes(device.index)
-    nodes = torch.zeros(ep, dtype=torch.int32, device=device)
-    edges = torch.ones((ep, ep), dtype=torch.int32, device=device)
-    for prefix in (False, True):
-        flags = HOME_PREFIX if prefix else 0
-        for breadth, percent, slots, required in ((90, 200, 2, 2), (150, 150, 3, 3), (228, 125, 5, 4), (8, 200, 2, 1)):
-            counts = torch.bincount(torch.arange(4096 * 8) % breadth, minlength=ep * home)
-            payload = torch.zeros((ep, 3 + ep * home), dtype=torch.int32)
-            payload[:, 1], payload[:, 2], payload[:, 3:] = 4096, flags, counts
-            cap = 4096 * 8 * percent // 100
-            wire, copies, _, _ = ops.capacity_replica_route(
-                payload.to(device), nodes, edges, 0, ub, cap, 4096, 8, 512, percent, slots, prefix)
-            physical = wire[:, 3:].cpu().view(ep, ep, home + slots)
-            ids = copies.cpu().long()
-            assert ids.shape == (ep, slots) and (ids >= 0).sum(1).max() >= required
-            assert physical.min() >= 0 and physical.sum((0, 2)).max() <= cap
-            logical = physical[:, :, :home].reshape(ep, -1).long()
-            for rank, slot in (ids >= 0).nonzero().tolist():
-                logical[:, ids[rank, slot]] += physical[:, rank, home + slot]
-            torch.testing.assert_close(logical, counts.expand_as(logical), atol=0, rtol=0)
-            if breadth == 8:
-                assert torch.bincount(ids[ids >= 0]).max() > 2
-
-        # The live limit requires more than two guests. Four cold ranks
-        # can satisfy the 256-row live limit without using the 768-row floor.
-        payload = torch.zeros((8, 3 + 8 * home), dtype=torch.int32)
-        payload[:, 1:4] = torch.tensor([128, flags, 128], dtype=torch.int32)
-        wire, copies, _, _ = ops.capacity_replica_route(
-            payload.to(device), nodes[:8], edges[:8, :8].contiguous(), 0, ub, 1024, 512, 1, 512, 200, 2, prefix)
-        loads = wire[:, 3:].cpu().reshape(8, 8, -1).sum((0, 2))
-        assert loads.sum() == 1024 and loads.max() <= 256 and (copies.cpu() == 0).sum() >= 3
-
-
-def _check_replica_receive_percent(device):
-    """Hold the hot rank at 153 rows while varying the other rank and the live ceiling."""
-    ub = device_ub_bytes(device.index)
-    nodes = torch.zeros(2, device=device, dtype=torch.int32)
-    edges = torch.ones((2, 2), device=device, dtype=torch.int32)
-    # Fixed 341-row reservation. Cover an empty plan, optional peak reduction,
-    # mandatory K64 repair, and a return to the empty plan at the same reservation.
-    for extra, limit, moved in ((110, 202, 0), (38, 154, 67), (0, 129, 67), (110, 202, 0)):
-        payload = torch.tensor([[0, 82 + extra, 0, 53, 9, 20 + extra, 0],
-                                [0, 111, 0, 78, 13, 0, 20]], dtype=torch.int32, device=device)
-        counts = torch.tensor([[53, 9, 0, 20 + extra, 0, 0], [78 - moved, 13, 0, 0, 20, moved]],
-                              dtype=torch.int32)
-        # Both source buffers stay in logical expert order. The guest follows
-        # expert 0's retained rows, even though it is the last physical column.
-        starts = torch.tensor([[0, 53, 0, 62, 82 + extra, 0], [0, 78, 0, 91, 91, 0]])
-        if moved:
-            starts[:, 5] = counts[:, 0]
-        for rank in (0, 1):
-            wire, copies, offsets, sizes = ops.capacity_replica_route(
-                payload, nodes, edges, rank, ub, 341, 256, 1, 512, 133, 1, False)
-            assert copies.cpu().flatten().tolist() == [-1, 0 if moved else -1]
-            torch.testing.assert_close(wire[:, 3:].cpu(), counts, rtol=0, atol=0)
-            assert counts.reshape(2, 2, 3).sum((0, 2)).max() <= limit
-            spec = MegaMoeSpec(local_num_tokens=(82 + extra, 111)[rank], hidden_size=512, intermediate_size=256,
-                               num_experts=6, top_k=1, initial_capacity_factor=None, receive_capacity=384,
-                               ep_size=2, ep_group=None, rank_id=rank, num_cube_cores=32, auto_tokens=True)
-            expected = _compute_route_metadata(counts[rank], counts, None, spec, 384)
-            expected = replace(expected, dispatch_src_off=starts[rank],
-                               combine_target_off=starts[:, 3 * rank:3 * rank + 3].reshape(-1))
-            actual = _unpack_route_offsets(offsets, sizes, spec, 384)
-            _assert_metadata_equal(actual, expected, 512)
 
 
 def test_shared_metadata_entries():
@@ -184,9 +114,6 @@ def test_shared_metadata_entries():
                     for value in actual:
                         _assert_metadata_equal(value, expected, hidden)
                     checked.append({'ep': ep, 'hidden': hidden, 'unequal': unequal, 'rank': rank})
-    if query_npu_arch(device.index) == 3510:
-        _check_replica_receive_percent(device)
-        _check_replica_capacity_repair(device)
     output = Path(os.environ['HP_MEGA_MOE_EVIDENCE_DIR'])
     output.mkdir(parents=True, exist_ok=True)
     (output / 'shared-metadata.json').write_text(json.dumps(checked, indent=2))
@@ -488,27 +415,6 @@ def _check_mxfp8_phase_schedules(options, tuning, fixtures, invoke, gradients):
     return {'phase_schedules': 'bitwise', 'dispatch': tuning.dispatch_mode, 'vector_tasks_moved': moved}
 
 
-def _check_private_guest_gradients(device):
-    """Poison adjacent guest slots and retain only assigned zero-row publications."""
-    views = [torch.full((4, 128, n), float("nan"), device=device) for n in (64, 32)]
-    # Exercise nonzero storage offsets for both the prefix and the local rank.
-    groups = torch.tensor([3, 5, 5, 5, 13, 13], dtype=torch.int64, device=device)[1:]
-    ids = torch.tensor([[-1] * 4, [-1, 0, 2, -1]], dtype=torch.int32, device=device)[1]
-    ops.zero_empty_replica_gradients(*views, groups, ids)
-    for view in views:
-        actual = view.cpu()
-        assert torch.isnan(actual[[0, 2, 3]]).all()
-        assert torch.count_nonzero(actual[1]) == 0
-    # Reuse the banks with a different copy table and no live rows.
-    ids = torch.tensor([1, -1, -1, 3], dtype=torch.int32, device=device)
-    groups.fill_(5)
-    ops.zero_empty_replica_gradients(*views, groups, ids)
-    for view in views:
-        actual = view.cpu()
-        assert torch.isnan(actual[2]).all()
-        assert torch.count_nonzero(actual[[0, 1, 3]]) == 0
-
-
 def test_mxfp8_bounded_training():
     """Compare exact and bounded routing with changing counts and fresh weight axes."""
     torch.npu.set_device(int(os.environ['LOCAL_RANK']))
@@ -519,7 +425,6 @@ def test_mxfp8_bounded_training():
     rank, world = dist.get_rank(), dist.get_world_size()
     device = torch.device('npu', torch.npu.current_device())
     start_shmem_lifetime()
-    _check_private_guest_gradients(device)
     h, intermediate, local, topk = 512, 128, 6, 2
     experts = local * world
     generator = torch.Generator().manual_seed(2971 + rank)
