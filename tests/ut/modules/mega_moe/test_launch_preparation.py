@@ -25,7 +25,7 @@ import torch
 
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import launch
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import execution
-from hyper_multicore.modules.mega_moe.backends.mxfp8.launch import prepare_mxfp8_launch
+from hyper_multicore.modules.mega_moe.backends.mxfp8.launch import _require_mxfp8_capability, prepare_mxfp8_launch
 from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import MxLaunchDescriptor
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 
@@ -235,6 +235,7 @@ def test_shared_row_quantization_keeps_the_original_dispatch_version(monkeypatch
 
 
 def test_replica_bounds_use_separate_upload_and_no_wave(monkeypatch):
+    """The replica suffix is present on every independent upload."""
     buffers = [torch.empty(128, dtype=torch.uint8)] * 32
     runtime = torch.empty(1024, dtype=torch.uint8)
     events = torch.empty(4096, dtype=torch.uint8)
@@ -253,7 +254,8 @@ def test_replica_bounds_use_separate_upload_and_no_wave(monkeypatch):
 @pytest.mark.parametrize("name", ["before_fc2", "row_quant_input", "source_packet", "packet_row_offsets",
                                   "packet_empty_credits"])
 def test_capability_rechecks_only_failures(monkeypatch, name):
-    require = launch._require_mxfp8_capability
+    """A missing feature must not cache a failure or eagerly probe other ops."""
+    require = _require_mxfp8_capability
     require.cache_clear()
     provider = SimpleNamespace()
     monkeypatch.setattr(torch.ops, "hyper_multicore", provider)
@@ -277,6 +279,7 @@ def test_capability_rechecks_only_failures(monkeypatch, name):
 
 
 def test_launch_reuse_waits_for_upload_and_records_consumer(monkeypatch):
+    """A second stream waits for the producer and borrows the same storage."""
     first, second, ready = Mock(), Mock(), Mock()
     stream = Mock(side_effect=[first, second])
     monkeypatch.setattr(torch.npu, "current_stream", stream)

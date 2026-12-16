@@ -1,3 +1,18 @@
+# Copyright 2026 Huawei Technologies Co., Ltd.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""Schedule MX expert math alongside independent replica transfers."""
 from dataclasses import replace
 
 from hyper_multicore.scheduler.config import TaskType
@@ -80,6 +95,21 @@ def _reserve_replica_workers(vectors):
         vectors[2 * lane] = [] if lane < reserved else work[lane - reserved::active]
 
 
+def _replica_math_queues(stages, policy, forward, guest_bands):
+    """Keep the replica's front-first order and reserve its vector helpers."""
+    if guest_bands:
+        cubes = _row_wave_pipeline(stages) if forward else _interleave_cube_queues(stages, advance_tail=False)
+        return cubes, _interleave_vector_waves(stages)
+    if policy == BUILDER_ORDER:
+        cubes = [list(queue) for queue in stages.builder_cubes]
+        math = _builder_vector_queues(stages)
+    else:
+        cubes = _interleave_cube_queues(stages, advance_tail=False)
+        math = _two_expert_vector_queues(stages)
+    _reserve_replica_workers(math)
+    return cubes, math
+
+
 def configure_expert_queues(cfg, graph, spec, *, forward, activation_first, guest_bands, local_stripes):
     """Compile a policy over fixed QP0 owners and serialize the existing queue ABI."""
     # Bits 5..7 carry packed offsets, empty credits and stripes on this wire.
@@ -90,17 +120,7 @@ def configure_expert_queues(cfg, graph, spec, *, forward, activation_first, gues
     stages = _expert_stages(graph, spec, forward, cfg, activation_first)
     if stages.cores != MX_GRADIENT_CUBE_CORES or spec.schedule_policy not in (TWO_EXPERT_PIPELINE, BUILDER_ORDER):
         raise ValueError("Unsupported MX replica scheduler geometry")
-    if guest_bands:
-        cubes = _row_wave_pipeline(stages) if forward else _interleave_cube_queues(stages, advance_tail=False)
-        math = _interleave_vector_waves(stages)
-    else:
-        if spec.schedule_policy == BUILDER_ORDER:
-            cubes = [list(queue) for queue in stages.builder_cubes]
-            math = _builder_vector_queues(stages)
-        else:
-            cubes = _interleave_cube_queues(stages, advance_tail=False)
-            math = _two_expert_vector_queues(stages)
-        _reserve_replica_workers(math)
+    cubes, math = _replica_math_queues(stages, spec.schedule_policy, forward, guest_bands)
     communication = [tid for tid in cfg.vector_task_indices[:cfg.task_index_num[1]]
                      if cfg.all_tasks[tid].task_type in (*TRANSPORT_TASKS, TaskType.TASK_TERMINATE)]
     if local_stripes:

@@ -6,10 +6,13 @@ from dataclasses import replace
 from hyper_multicore import shmem
 from ...resources import _MegaMoeExecutionResources
 from .autograd import execute_mxfp8_experts
-from .backend import _device_runtime, _expert_shapes, _MXFP8Plan, validate_weights as validate_weights
+from .backend import _device_runtime, _expert_shapes, _MXFP8Plan, validate_weights
 from .replica_execution import MXFP8Execution
 from .replica_graph import build_mxfp8_runtime
 from .launch import _require_mxfp8_capability
+
+
+__all__ = ["Resources", "forward", "validate_weights"]
 
 
 class Resources(_MegaMoeExecutionResources):

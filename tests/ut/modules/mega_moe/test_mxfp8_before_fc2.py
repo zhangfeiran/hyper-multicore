@@ -111,8 +111,8 @@ int main() {
 
 @pytest.mark.parametrize("descriptor", [MxQuantDescriptor, OrdinaryDescriptor])
 def test_common_quant_record_boundaries(descriptor):
-    for fields in (dict(worker_index=1), dict(worker_count=0), dict(worker_index=True),
-                   dict(clamp_limit_bits=1), dict(task_type=145, clamp_limit_bits=0x7F800000)):
+    for fields in ({"worker_index": 1}, {"worker_count": 0}, {"worker_index": True},
+                   {"clamp_limit_bits": 1}, {"task_type": 145, "clamp_limit_bits": 0x7F800000}):
         with pytest.raises(ValueError):
             descriptor(5120, 2, **fields)
     assert len(descriptor(5120, 2, 31, 32, 145, 0x3f800000).serialize()) == 64

@@ -185,11 +185,11 @@ def _submit_mx_launch(execution, buffers, runtime, events, direction, prepare_la
             wave_scratch = torch.zeros(runtime.wave_scratch_bytes, dtype=torch.uint8, device=runtime.runtime.device)
         buffers.extend((runtime.wave, wave_scratch))
     if profile:
-        scope = current_mx_profile_scope() or execution._profile_scope
+        scope = current_mx_profile_scope() or execution.profile_scope
         if capture_phase is not None and scope is not None:
             scope = {**scope, 'phase': capture_phase}
         elif direction == 'forward':
-            execution._profile_scope = scope
+            execution.profile_scope = scope
         elif scope is not None:
             scope = {**scope, 'phase': 'backward'}
         profile_mx_launch(buffers, runtime, events, direction,
@@ -208,7 +208,7 @@ class MXFP8Execution:
         self.resources = resources
         self.nograd_no_clone = nograd_no_clone
         self.shared_tilings = shared_tilings
-        self._profile_scope = None
+        self.profile_scope = None
 
     def _launch(self, buffers, runtime, events, direction="forward", *, capture_phase=None,
                 wave_scratch=None, indexed_dispatch=False, unpermute_event=0):

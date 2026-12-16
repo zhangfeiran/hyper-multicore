@@ -133,6 +133,32 @@ def _configure_transport_task(task: TaskDescC, spec: MegaMoeSpec) -> None:
     task.dependency_poll_interval_us = 1 if spec.transport_engine == 'udma' else 0
 
 
+def _transport_owners(spec, reserved):
+    """Return the eligible lanes, remote owners and lanes free for self copies."""
+    # Indexed Dispatch iterates this rank-relative ownership during its one-time prefetch.
+    pool = [w for w in range(1, 2 * spec.num_cube_cores, 2) if w not in reserved]
+    if reserved and (not pool or pool[0] != 1 or spec.transport_engine != 'udma' or spec.dispatch_mode != 'push'):
+        raise ValueError("Return workers require UDMA Push and a separate termination queue")
+    peer_owners = {peer: pool[((peer - spec.rank_id) % spec.ep_size) % len(pool)]
+                   for peer in range(spec.ep_size) if peer != spec.rank_id}
+    idle = [worker for worker in pool if worker not in peer_owners.values()]
+    return pool, peer_owners, idle
+
+
+def _local_stripe_worker(task, spec, pool, idle):
+    """Assign one piece of a refined self copy, including an appended guest band."""
+    stripes = task.task_split_num // spec.num_experts
+    slot, part = divmod(task.task_index, stripes)
+    if slot // spec.local_experts != spec.rank_id:
+        raise ValueError("Only local Push copies may use a striped transfer grid")
+    home = task.inputs[3].base_ptr_offset < spec.num_experts
+    local = slot % spec.local_experts if home else spec.local_experts
+    # When the idle set is too small (e.g. one lane at EP32),
+    # interleave self transfers on the odd lanes in the same phase.
+    available = idle if len(idle) >= stripes else pool
+    return available[(local * stripes + part) % len(available)]
+
+
 def transport_queues(cfg: RuntimeConfigC, spec: MegaMoeSpec, task_ids: list[int], *,
                      reserved: tuple[int, ...] = (), local_stripes: bool = False) -> list[list[int]]:
     """Preserve RATR order on each peer/QP owner and distribute independent self copies.
@@ -144,13 +170,7 @@ def transport_queues(cfg: RuntimeConfigC, spec: MegaMoeSpec, task_ids: list[int]
     _validate_transport_spec(spec)
     lanes = spec.num_cube_cores
     vectors = [[] for _ in range(2 * lanes)]
-    # Indexed Dispatch iterates this rank-relative ownership during its one-time prefetch.
-    pool = [w for w in range(1, 2 * lanes, 2) if w not in reserved]
-    if reserved and (not pool or pool[0] != 1 or spec.transport_engine != 'udma' or spec.dispatch_mode != 'push'):
-        raise ValueError("Return workers require UDMA Push and a separate termination queue")
-    peer_owners = {peer: pool[((peer - spec.rank_id) % spec.ep_size) % len(pool)]
-                   for peer in range(spec.ep_size) if peer != spec.rank_id}
-    idle = [worker for worker in pool if worker not in peer_owners.values()]
+    pool, peer_owners, idle = _transport_owners(spec, reserved)
     self_workers = idle or pool
     read_lanes = max(1, lanes // spec.ep_size)
     for tid in task_ids:
@@ -162,18 +182,7 @@ def transport_queues(cfg: RuntimeConfigC, spec: MegaMoeSpec, task_ids: list[int]
             raise ValueError("Transport queue contains a math task")
         worker = _transport_worker(task, spec, peer_owners, self_workers, read_lanes)
         if local_stripes and task.task_split_num > spec.num_experts:
-            # Only the self records have a refined virtual grid. Let the
-            # appended guest band begin on the next stripe group too.
-            stripes = task.task_split_num // spec.num_experts
-            slot, part = divmod(task.task_index, stripes)
-            if slot // spec.local_experts != spec.rank_id:
-                raise ValueError("Only local Push copies may use a striped transfer grid")
-            home = task.inputs[3].base_ptr_offset < spec.num_experts
-            local = slot % spec.local_experts if home else spec.local_experts
-            # When the idle set is too small (e.g. one lane at EP32),
-            # interleave self transfers on the odd lanes in the same phase.
-            available = idle if len(idle) >= stripes else pool
-            worker = available[(local * stripes + part) % len(available)]
+            worker = _local_stripe_worker(task, spec, pool, idle)
         _configure_transport_task(task, spec)
         vectors[worker].append(tid)
     if spec.pair_peer_puts:

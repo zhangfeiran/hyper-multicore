@@ -8,7 +8,7 @@ import torch
 
 from hyper_multicore._loader import load_torch_npu
 from .. import route
-from ..backends.mxfp8 import launch
+from ..backends.mxfp8.launch import _require_mxfp8_capability
 from ..spec import MegaMoeSpec
 from .bf16.resources import _get_mega_bank, _release_mega_bank
 from .mx_fixed_route import HOME_PREFIX, MXDeviceReplicaRoute, use_home_prefix
@@ -39,7 +39,7 @@ def _bounded_permutation_input(hidden: torch.Tensor, mask: int) -> torch.Tensor:
     """Quantize each original token once and append its aligned E8M0 bytes."""
     if not mask & _SOURCE_FP8_PACKET_MASK:
         return hidden
-    launch._require_mxfp8_capability("source_packet")
+    _require_mxfp8_capability("source_packet")
     tokens, width = hidden.shape
     scales_width = width // 32
     packet_width = _source_packet_width(width)

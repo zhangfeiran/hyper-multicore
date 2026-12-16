@@ -51,6 +51,12 @@ def _quantized_buffers(rows: int, columns: int, experts: int, device: Any,
     return row, row_scale, *_column_buffers(rows, columns, experts, device)
 
 
+def _require_routed_only(shared_weights):
+    """The replica protocol has no shared expert operands."""
+    if shared_weights is not None:
+        raise ValueError("MXFP8 replicas do not support fused shared experts")
+
+
 class MXFP8Execution:
     """Own one autograd invocation's orchestration while borrowing serial resources."""
 
@@ -58,7 +64,7 @@ class MXFP8Execution:
                  placement=None, weight_prefetch=None, gradient_pool=None) -> None:
         self.resources = resources
         self.nograd_no_clone = nograd_no_clone
-        self._profile_scope = None
+        self.profile_scope = None
         self.placement = placement
         self.weight_prefetch = weight_prefetch
         self.gradient_pool = gradient_pool
@@ -67,8 +73,7 @@ class MXFP8Execution:
                 weight1: MXFP8PhysicalWeight, weight2: MXFP8PhysicalWeight,
                 retain_backward: bool, shared_weights=None) -> MXFP8ForwardState:
         """Prepare MX operands and restore the forward output to token order."""
-        if shared_weights is not None:
-            raise ValueError("MXFP8 replicas do not support fused shared experts")
+        _require_routed_only(shared_weights)
         resources, workspace = self.resources, self.resources.workspace
         device = hidden.device
         metadata = route.metadata
@@ -159,8 +164,7 @@ class MXFP8Execution:
                  weight1: MXFP8PhysicalWeight, weight2: MXFP8PhysicalWeight,
                  shared_weights=None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, None]:
         """Run the backward graph on the saved route and current weights."""
-        if shared_weights is not None:
-            raise ValueError("MXFP8 replicas do not support fused shared experts")
+        _require_routed_only(shared_weights)
         workspace, plan = self.resources.workspace, metadata.plan
         spec, device = plan.spec, gradient.device
         (x_col, x_col_scale, a_col, a_col_scale, up, probability_input, probs, mapping, group_list,

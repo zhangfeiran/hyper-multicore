@@ -8,11 +8,15 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from hyper_multicore.modules.mega_moe.backends.mxfp8 import replica_backend, replica_schedule
+from hyper_multicore.modules.mega_moe.backends.mxfp8 import replica_backend
 from hyper_multicore.modules.mega_moe.backends.mxfp8.replica_execution import _quantized_buffers
 from hyper_multicore.modules.mega_moe.backends.mxfp8.replica_graph import build_mxfp8_runtime
-from hyper_multicore.modules.mega_moe import schedule
-from hyper_multicore.modules.mega_moe.schedule import explain_schedule
+from hyper_multicore.modules.mega_moe.backends.mxfp8.replica_schedule import (
+    _expert_stages as _replica_stages, _replica_math_queues,
+)
+from hyper_multicore.modules.mega_moe.schedule import (
+    TWO_EXPERT_PIPELINE, _expert_stages as _plain_stages, _two_expert_cube_queues, explain_schedule,
+)
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 from hyper_multicore.scheduler.config import TaskType
 
@@ -60,6 +64,7 @@ def test_replica_fifo_coverage_and_fences(ep, home, slots, phase, stripe):
             t = cfg.all_tasks[i]
             if t.task_type == TaskType.TASK_SHMEM_PUT_MEM_SIGNAL and t.inputs[3].input_position == 4:
                 assert not t.extra_value_0 & (1 << 26)
+                assert t.extra_value_1 & 96 == (96 if phase == "F" else 0)
             peer = t.task_index // max(t.task_split_num // ep, 1)
             if t.num_inputs == 4 and t.inputs[3].input_position == (15 if forward else 16) and peer != rank:
                 assert q['kind'] == 'aiv' and q['queue_ready_lookahead'] == 0
@@ -83,24 +88,23 @@ def test_segmented_dispatch_has_no_prefix_dependencies(forward):
 
 
 def test_plan_identity_tracks_geometry_and_format(monkeypatch):
-    def fresh():
+    """Plan reuse must follow geometry and packet format, independent of route values."""
+    def _fresh():
         resources = replica_backend.Resources.__new__(replica_backend.Resources)
         resources.spec = replace(_spec(True, 0, 0), num_experts=48, apply_probs_before_fc2=True)
         resources.workspace = SimpleNamespace(event_experts=72)
-        resources._plans = OrderedDict()
-        resources._plan_cache_size = 8
-        resources._token_capacity = 4096
+        vars(resources).update(_plans=OrderedDict(), _plan_cache_size=8, _token_capacity=4096)
         return resources
 
-    def plan(owner, **overrides):
-        args = dict(tokens=4096, capacity=65536, route_experts=64, row_only_input=True,
-                    packed_input=False, guest_bands=True)
+    def _plan(owner, **overrides):
+        args = {"tokens": 4096, "capacity": 65536, "route_experts": 64, "row_only_input": True,
+                "packed_input": False, "guest_bands": True}
         return owner.plan_for_capacity(device=torch.device("cpu"), **{**args, **overrides})
 
     state = Mock(return_value={"config": {"udma_qp_count": 5}})
     monkeypatch.setattr(replica_backend.shmem, "debug_state", state)
-    owner = fresh()
-    first = plan(owner)
+    owner = _fresh()
+    first = _plan(owner)
     assert first.forward.host.buffer_count == 34 and first.backward.host.buffer_count == 43
     assert not first.forward.host.gradient_ready_events and len(first.backward.host.gradient_ready_events) == 2
     assert first.forward.host.native_operator == "HyperMegaMoeMxfp8"
@@ -110,22 +114,22 @@ def test_plan_identity_tracks_geometry_and_format(monkeypatch):
         assert runtime.wave is runtime.bmm is runtime.shared_group is None
         assert runtime.wave_scratch_bytes == 0 and "diagnostics" not in vars(runtime)
         assert "mx_second_qp" not in runtime.host.config.schedule_info
-    variants = [dict(tokens=2048), dict(capacity=32768), dict(route_experts=56), dict(row_only_input=False),
-                dict(guest_bands=False), dict(packed_input=True), dict(tokens=1024)]
-    plans = [plan(owner, **change) for change in variants]
+    variants = [{"tokens": 2048}, {"capacity": 32768}, {"route_experts": 56}, {"row_only_input": False},
+                {"guest_bands": False}, {"packed_input": True}, {"tokens": 1024}]
+    plans = [_plan(owner, **change) for change in variants]
     assert len({id(p) for p in [first, *plans]}) == 8
     dispatch = plans[5].forward.host.graph.get_op("dispatch")
     assert dispatch.param_positions == [1, 2, 3, 4, 0, 32]
     assert dispatch.inputs[1].dtype_size == dispatch.outputs[0].dtype_size == 1
-    assert plan(owner) is first and state.call_count == 8
-    plan(owner, tokens=512)
-    assert plan(owner) is first and plan(owner, tokens=2048) is not plans[0]
+    assert _plan(owner) is first and state.call_count == 8
+    _plan(owner, tokens=512)
+    assert _plan(owner) is first and _plan(owner, tokens=2048) is not plans[0]
     with pytest.raises(ValueError, match="source capacity"):
-        plan(owner, tokens=4097)
+        _plan(owner, tokens=4097)
     assert state.call_count == 10
     for qps in (6, 8, 16, 32):
         state.return_value = {"config": {"udma_qp_count": qps}}
-        assert plan(fresh()).backward.host.config.schedule_info["mx_second_qp"] == 5
+        assert _plan(_fresh()).backward.host.config.schedule_info["mx_second_qp"] == 5
 
 
 @pytest.mark.parametrize("rows", [0, 127, 128])
@@ -148,12 +152,8 @@ def test_replica_wire_rejects_ordinary_put_options(option):
                             row_only_input=True, packed_input=True, stripe=True)
 
 
-@pytest.mark.parametrize("experts", [2, 3, 6, 8, 11])
-@pytest.mark.parametrize("forward,activation_first,bands", [
-    (True, False, False), (False, False, False), (False, True, False), (True, False, True), (False, True, True),
-])
-def test_pipeline_covers_every_lane_and_preserves_tail_order(experts, forward, activation_first, bands):
-    spec = replace(_spec(True, 0, 0), num_experts=8 * experts)
+def _math_fixture(experts, forward, bands):
+    """Assign distinct task IDs to each synthetic projection and worker."""
     names = ("quant_x", "up", "swiglu_quant", "down") if forward else (
         "quant_dy", "dw2", "da", "swiglu_grad_quant", "dw1", "dx")
     ops, labels, cubes, vectors = [], [], [], []
@@ -168,22 +168,27 @@ def test_pipeline_covers_every_lane_and_preserves_tail_order(experts, forward, a
     graph = SimpleNamespace(topological_sort=lambda: ops)
     cfg = SimpleNamespace(cube_task_indices=cubes, vector_task_indices=vectors,
                           task_index_num=(len(cubes), len(vectors)))
-    hot = replica_schedule._expert_stages(graph, spec, forward, cfg, activation_first)
-    plain = schedule._expert_stages(graph, spec, forward, cfg, (), ())
+    return graph, cfg, labels
+
+
+@pytest.mark.parametrize("experts", [2, 3, 6, 8, 11])
+@pytest.mark.parametrize("forward,activation_first,bands", [
+    (True, False, False), (False, False, False), (False, True, False), (True, False, True), (False, True, True),
+])
+def test_pipeline_covers_every_lane_and_preserves_tail_order(experts, forward, activation_first, bands):
+    """The ordinary short tail and the replica front-first tail have distinct orders."""
+    spec = replace(_spec(True, 0, 0), num_experts=8 * experts)
+    graph, cfg, labels = _math_fixture(experts, forward, bands)
+    hot = _replica_stages(graph, spec, forward, cfg, activation_first)
+    plain = _plain_stages(graph, spec, forward, cfg, (), ())
     assert hot.builder_cubes == plain.builder_cubes and hot.builder_vectors == plain.builder_vectors
-    compute = (replica_schedule._row_wave_pipeline(hot) if forward and bands else
-               schedule._interleave_cube_queues(hot, advance_tail=False))
-    if bands:
-        math = replica_schedule._interleave_vector_waves(hot)
-    else:
-        math = schedule._two_expert_vector_queues(hot)
-        replica_schedule._reserve_replica_workers(math)
+    compute, math = _replica_math_queues(hot, TWO_EXPERT_PIPELINE, forward, bands)
     assert not any(math[:8]) and not any(math[1::2])
     assert sorted(tid for queue in compute + math for tid in queue) == list(range(len(labels)))
     if experts == 3 and not bands:
         actual = [labels[tid] for tid in compute[0]]
         if forward:
-            default = schedule._two_expert_cube_queues(plain, "mxfp8", True)
+            default = _two_expert_cube_queues(plain, "mxfp8", True)
             assert [labels[tid] for tid in default[0]] == "up:0 up:1 down:0 down:1 up:2 down:2".split()
             assert actual == "up:0 up:1 down:0 up:2 down:1 down:2".split()
         elif activation_first:

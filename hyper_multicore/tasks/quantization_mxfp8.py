@@ -67,6 +67,7 @@ class _MxQuantFields:
             raise ValueError('MX quant descriptor fields must be nonnegative uint32 integers')
 
     def _validate_shape(self) -> None:
+        """Check column tiles, worker ownership and the optional clamp."""
         if self.columns == 0 or self.columns % 64:
             raise ValueError('MX quant columns must be a positive multiple of 64')
         if self.worker_count == 0 or self.worker_index >= self.worker_count:
