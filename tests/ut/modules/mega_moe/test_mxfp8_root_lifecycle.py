@@ -220,3 +220,73 @@ def test_framework_preparation_releases_graph_on_shared_replay_or_saved_tensor_e
     context.weight_grad_buffers.assert_not_called()
     context.execution.backward.assert_not_called()
     context.workspace.release_graph.assert_called_once_with(context)
+
+
+@pytest.mark.parametrize("failure", [None, "row_axis", "launch"])
+def test_replica_graph_lease_and_backward_retry(monkeypatch, failure):
+    """Retain only live calls, including when backward fails before launching."""
+    from hyper_multicore.modules.mega_moe.backends.mxfp8 import replica_backend
+    from hyper_multicore.modules.mega_moe.workspace import MegaMoeWorkspace
+
+    shapes = ((2, 64, 128), (2, 64, 64))
+    roots = [torch.nn.Parameter(torch.empty(e * m, n)) for e, m, n in shapes]
+    x = torch.ones(3, 64, dtype=torch.bfloat16, requires_grad=True)
+    p = torch.ones(3, 1, requires_grad=True)
+    workspace = MegaMoeWorkspace(shared=True)
+    track, release = Mock(wraps=workspace.track_graph), Mock(wraps=workspace.release_graph)
+    monkeypatch.setattr(workspace, "track_graph", track)
+    monkeypatch.setattr(workspace, "release_graph", release)
+    seen = []
+
+    def forward(self, hidden, route, probs, w1, w2, retain, shared):
+        assert shared is None and self.placement == route.weight_binding.placement
+        for w, root in zip((w1, w2), roots):
+            assert w.col_data.data_ptr() == root.col_data.data_ptr()
+        saved = tuple(probs.new_tensor(i) for i in range(15)) if retain else ()
+        return MXFP8ForwardState(hidden.clone(), saved, self.placement, workspace)
+
+    def backward(self, grad, saved, metadata, w1, w2, shared):
+        assert shared is None and self.placement == metadata
+        assert [t.item() for t in saved] == list(range(15))
+        for w, root in zip((w1, w2), roots):
+            assert w.row_data.data_ptr() == root.row_data.data_ptr()
+        seen.append(metadata)
+        if failure == "launch" and metadata == 2:
+            raise RuntimeError("injected launch failure")
+        return grad, torch.full_like(p, 2), torch.full(shapes[0], 3.), torch.full(shapes[1], 4.), None
+
+    def invoke(index):
+        for root, shape in zip(roots, shapes):
+            physical(root, shape)
+        binding = SimpleNamespace(placement=index, prefetch=None, gradients=None)
+        module = SimpleNamespace(local_experts=2, hidden_size=64, intermediate_size=64, nograd_no_clone=True)
+        return replica_backend.forward(module, x, x, None, p, roots, None, SimpleNamespace(weight_binding=binding))
+
+    monkeypatch.setattr(replica_backend.MXFP8Execution, "forward", forward)
+    monkeypatch.setattr(replica_backend.MXFP8Execution, "backward", backward)
+    with torch.no_grad():
+        assert not invoke(0).requires_grad and workspace.can_close()
+    first, second = invoke(1), invoke(2)
+    assert track.call_count == 2 and not workspace.can_close()
+    for root, shape in zip(roots, shapes):
+        physical(root, shape)
+        root.col_data = root.col_scale = None
+    if failure:
+        if failure == "row_axis":
+            del roots[0].row_data
+        with pytest.raises((ValueError, RuntimeError), match="row data|injected launch"):
+            second.sum().backward(retain_graph=True)
+        with pytest.raises(RuntimeError, match="already failed"):
+            second.sum().backward()
+        physical(roots[0], shapes[0])
+    else:
+        second.sum().backward(retain_graph=True)
+        assert release.call_count == 0
+        second.sum().backward()
+        assert seen == [2, 2]
+    assert release.call_count == 1 and not workspace.can_close()
+    grads = torch.autograd.grad(first.sum(), (x, p, *roots))
+    for value, actual, original in zip((1, 2, 3, 4), grads, (x, p, *roots)):
+        assert actual.dtype == original.dtype and actual.shape == original.shape
+        assert torch.equal(actual, torch.full_like(original, value))
+    assert seen[-1] == 1 and release.call_count == 2 and workspace.can_close()

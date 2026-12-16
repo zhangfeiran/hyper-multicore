@@ -10,7 +10,7 @@ import torch_npu
 
 from hyper_multicore.torch import ops as multicore_ops
 
-from .replica_autograd import MXFP8ForwardState
+from .autograd import MXFP8ForwardState
 from .diagnostics import current_mx_profile_scope, mx_profile_capture_enabled, profile_mx_launch
 from .launch import launch_mxfp8_experts
 from .replica_launch import (prepare_mxfp8_launch, require_mxfp8_packet_empty_credits,
@@ -90,8 +90,10 @@ class MXFP8Execution:
 
     def forward(self, hidden: torch.Tensor, route: PreparedTopKRoute, probs: torch.Tensor,
                 weight1: MXFP8PhysicalWeight, weight2: MXFP8PhysicalWeight,
-                retain_backward: bool) -> MXFP8ForwardState:
+                retain_backward: bool, shared_weights=None) -> MXFP8ForwardState:
         """Prepare MX operands and restore the forward output to token order."""
+        if shared_weights is not None:
+            raise ValueError("MXFP8 replicas do not support fused shared experts")
         resources, workspace = self.resources, self.resources.workspace
         device = hidden.device
         metadata = route.metadata
@@ -179,8 +181,11 @@ class MXFP8Execution:
             workspace.release()
 
     def backward(self, gradient: torch.Tensor, saved: tuple[torch.Tensor, ...], metadata: _ExecutionMetadata,
-                 weight1: MXFP8PhysicalWeight, weight2: MXFP8PhysicalWeight) -> tuple[torch.Tensor, ...]:
+                 weight1: MXFP8PhysicalWeight, weight2: MXFP8PhysicalWeight,
+                 shared_weights=None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, None]:
         """Run the backward graph on the saved route and current weights."""
+        if shared_weights is not None:
+            raise ValueError("MXFP8 replicas do not support fused shared experts")
         workspace, plan = self.resources.workspace, metadata.plan
         spec, device = plan.spec, gradient.device
         (x_col, x_col_scale, a_col, a_col_scale, up, probability_input, probs, mapping, group_list,
@@ -240,6 +245,6 @@ class MXFP8Execution:
                 grad_rows = planes.slice(metadata.source_rows, gradient=True)
                 grad_probs = grad_rows.index_select(0, mapping).reshape_as(probs)
             grad_hidden = _reduce_topk(spec, routed_buffer[:metadata.source_rows], mapping)
-            return grad_hidden.reshape(metadata.hidden_shape), grad_probs.to(metadata.probs_dtype), dw1, dw2
+            return grad_hidden.reshape(metadata.hidden_shape), grad_probs.to(metadata.probs_dtype), dw1, dw2, None
         finally:
             workspace.release()

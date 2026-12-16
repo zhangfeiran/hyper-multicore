@@ -11,7 +11,7 @@ from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from ...resources import _MegaMoeExecutionResources
 from .diagnostics import prepare_mx_diagnostics
 from .replica_execution import MXFP8Execution
-from .replica_autograd import execute_mxfp8_experts
+from .autograd import execute_mxfp8_experts
 from .replica_graph import build_mxfp8_runtime
 from .replica_launch import require_mxfp8_before_fc2
 from .weights import MXFP8ExpertWeightBinding
