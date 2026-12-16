@@ -73,6 +73,7 @@ class MXGradientPool(SharedExpertPool):
 
     pool_kind = "hot_replica_mx_gradients"
     chunk_elements = 1 << 19
+    _completion_words = GRADIENT_HELPERS * _GRADIENT_TEAMS * 16  # One cache line per reader.
     cache_generation = None
 
     def __init__(self, hidden, group, local_experts, intermediate_size, blocks, layout, *, root, access, guest_slots):
@@ -109,24 +110,17 @@ class MXGradientPool(SharedExpertPool):
     def flag_words(self):
         return self.ranks * self.guest_slots * 16
 
-    @property
-    def _completion_words(self):
-        """Keep a separate cache line per reader, including auxiliary teams after token transfer."""
-        return GRADIENT_HELPERS * _GRADIENT_TEAMS * 16
-
     def _bank_shapes(self, layout=None):
         # BF16 allocations are viewed as FP32 only after the symmetric commit.
         flags = (3 * self.flag_words + self._completion_words) * 2
         scratch = GRADIENT_HELPERS * 2 * self.chunk_elements * 2
         guests = tuple((2 * self.guest_slots, *shape[1:]) for shape in super()._bank_shapes(layout))
-        banks = (*guests, (flags + scratch,))
         weight_bytes = (2 * MX_WEIGHT_HELPERS + self.ranks) * self.guest_slots * 64
         for rows, cols in ((self.hidden, 2 * self.intermediate), (self.intermediate, self.hidden)):
             scales = 2 * max((rows + 63) // 64 * cols, (cols + 63) // 64 * rows)
             weight_bytes += sum((size * self.guest_slots + 63) // 64 * 64
                                 for size in (rows * cols, scales))
-        banks = (*banks, (weight_bytes // self.dtype.itemsize,))
-        return banks
+        return *guests, (flags + scratch,), (weight_bytes // self.dtype.itemsize,)
 
     @contextmanager
     def native_return(self, placement, runtime, owners, *, device_groups):

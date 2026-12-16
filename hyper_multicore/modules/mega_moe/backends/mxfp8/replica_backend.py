@@ -23,7 +23,7 @@ class Resources(_MegaMoeExecutionResources):
             active_specifications=active_specifications,
         )
         self._plans = OrderedDict()
-        self._plan_cache_size = 8 if self.placement is not None else 4
+        self._plan_cache_size = 8
 
     def _initial_plan(self, tensor):
         # Capability rejection participates in the common construction collective.
@@ -35,12 +35,11 @@ class Resources(_MegaMoeExecutionResources):
     def plan_for_capacity(self, capacity, device, *, tokens, route_experts, row_only_input, packed_input,
                           guest_bands):
         """Cache the immutable FIFO plans for this physical bank and source format."""
-        coverage = tokens
-        if coverage > self._token_capacity:
+        if tokens > self._token_capacity:
             raise ValueError("MX plan exceeds committed source capacity")
-        key = coverage, capacity, route_experts, row_only_input, packed_input, guest_bands
+        key = tokens, capacity, route_experts, row_only_input, packed_input, guest_bands
         if key not in self._plans:
-            spec = replace(self._route_spec(route_experts), local_num_tokens=coverage, receive_capacity=capacity)
+            spec = replace(self._route_spec(route_experts), local_num_tokens=tokens, receive_capacity=capacity)
             # Token QP0 can stripe onto QP5 only after reserving QP1..4 for replica traffic.
             stripe = shmem.debug_state()['config']['udma_qp_count'] > 5
             common = dict(home_experts=self.spec.local_experts, guest_bands=guest_bands, stripe=stripe)

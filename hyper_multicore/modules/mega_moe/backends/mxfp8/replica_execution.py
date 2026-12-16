@@ -10,7 +10,7 @@ import torch_npu
 from hyper_multicore.torch import ops as multicore_ops
 
 from .autograd import MXFP8ForwardState
-from .execution import _column_buffers, _row_buffers, _submit_mx_launch
+from .execution import _quantized_buffers, _submit_mx_launch
 from .launch import _require_mxfp8_capability, prepare_replica_launch
 from .weights import MXFP8PhysicalWeight
 from ...route import PreparedTopKRoute
@@ -28,7 +28,7 @@ def _top8_mode(spec, rows: torch.Tensor, mapping: torch.Tensor) -> str:
 
 
 def _reduce_topk(spec, rows: torch.Tensor, mapping: torch.Tensor) -> torch.Tensor:
-    if _top8_mode(spec, rows, mapping) in ('reduce', 'both'):
+    if _top8_mode(spec, rows, mapping) == 'both':
         return multicore_ops.mx_top8_rows(rows, mapping, expand=False)
     return multicore_ops.moe_token_permute_grad(rows, mapping, rows.shape[0] // spec.top_k, spec.top_k)
 
@@ -39,16 +39,6 @@ class _ExecutionMetadata:
     hidden_shape: tuple[int, ...]
     source_rows: int
     probs_dtype: torch.dtype
-
-
-def _quantized_buffers(rows: int, columns: int, experts: int, device: Any,
-                       *, row_only: bool = False) -> tuple[torch.Tensor, ...]:
-    """Allocate the row and column axes and their packed scales."""
-    row, row_scale = _row_buffers(rows, columns, device)
-    if row_only:
-        empty = torch.empty(0, dtype=torch.uint8, device=device)
-        return row, row_scale, empty, empty
-    return row, row_scale, *_column_buffers(rows, columns, experts, device)
 
 
 def _require_routed_only(shared_weights):

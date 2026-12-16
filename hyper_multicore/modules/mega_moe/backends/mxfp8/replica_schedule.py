@@ -1,17 +1,5 @@
-# Copyright 2026 Huawei Technologies Co., Ltd.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-# http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-# ============================================================================
+# Copyright 2026 Huawei Technologies Co., Ltd. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Schedule MX expert math alongside independent replica transfers."""
 from dataclasses import replace
 
@@ -36,48 +24,36 @@ def _expert_stages(graph, spec, forward, cfg, mx_activation_first):
                            front=1 if forward else 2, tail=len(cubes))
 
 
+def _paired_waves(stages, roles, lane):
+    """Issue the next producer before consuming the preceding half-expert."""
+    work = []
+    previous = None
+    for expert in range(stages.experts):
+        starts, ends = (stages.tasks(role, expert, lane) for role in roles)
+        if len(starts) != 2 or len(ends) != 2:
+            raise ValueError("Each MX row wave requires a complete producer and consumer pair")
+        for begin, end in zip(starts, ends):
+            work.append(begin)
+            if previous is not None:
+                work.append(previous)
+            previous = end
+    work.append(previous)
+    return work
+
+
 def _interleave_vector_waves(stages):
-    """Quantize one half ahead of the activation, leaving the next expert's Dispatch off the first path."""
-    # The Cube stage keeps its full width. Each paired vector lane owns
-    # its strided tiles across both stages, excluding the four helpers.
+    """Vector waves leave the first four even workers to replica traffic."""
     vectors = [[] for _ in range(2 * stages.cores)]
-    stages = replace(stages, cores=stages.cores - REPLICA_HELPERS)
-    for lane in range(stages.cores):
-        queue = []
-        previous = ()
-        for expert in range(stages.experts):
-            quant, act = (stages.tasks(role, expert, lane) for role in stages.vectors)
-            if len(quant) != 2 or len(act) != 2:
-                raise ValueError("Each MX vector wave requires both task lanes")
-            for start in (0, 1):
-                queue.extend(quant[start:start + 1])
-                queue.extend(previous)
-                previous = act[start:start + 1]
-        queue.extend(previous)
-        vectors[2 * (lane + REPLICA_HELPERS)] = queue
+    math = replace(stages, cores=stages.cores - REPLICA_HELPERS)
+    for lane in range(math.cores):
+        vectors[2 * (lane + REPLICA_HELPERS)] = _paired_waves(math, math.vectors, lane)
     return vectors
 
 
 def _row_wave_pipeline(stages):
-    """Pipe two successive M ranges per local expert, preserving the original vector lookahead."""
-    cubes = []
-    front, back = stages.front_cubes + stages.tail_cubes
-    for lane in range(stages.cores):
-        work = []
-        previous = None
-        for expert in range(stages.experts):
-            starts = stages.tasks(front, expert, lane)
-            ends = stages.tasks(back, expert, lane)
-            if len(starts) != 2 or len(ends) != 2:
-                raise ValueError("Each row wave requires a complete pair of Cube tasks")
-            for begin, end in zip(starts, ends):
-                work.append(begin)
-                if previous is not None:
-                    work.append(previous)
-                previous = end
-        work.append(previous)
-        cubes.append(work)
-    return cubes
+    """Cube waves retain all lanes and the same one-wave lookahead."""
+    roles = stages.front_cubes + stages.tail_cubes
+    return [_paired_waves(stages, roles, lane) for lane in range(stages.cores)]
 
 
 def _reserve_replica_workers(vectors):
@@ -152,9 +128,7 @@ def configure_expert_queues(cfg, graph, spec, *, forward, activation_first, gues
                             'ep_size': spec.ep_size, 'ep_rank': spec.rank_id,
                             'stages': dict(stages.ranges)}
     if guest_bands:
-        result.schedule_info['mx_direct_workers'] = stages.cores - REPLICA_HELPERS
+        result.schedule_info.update(mx_direct_workers=stages.cores - REPLICA_HELPERS, mx_vector_waves=True)
     if reserved:
         result.schedule_info['mx_return_workers'] = reserved
-    if guest_bands:
-        result.schedule_info['mx_vector_waves'] = True
     return result

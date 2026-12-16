@@ -1,17 +1,5 @@
-# Copyright 2026 Huawei Technologies Co., Ltd
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-# http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-# ============================================================================
+# Copyright 2026 Huawei Technologies Co., Ltd. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Compose forward/backward expert DAGs from standard MX mathematical tasks."""
 from dataclasses import replace
 from typing import Any
@@ -263,18 +251,10 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool, home_experts: int, 
         cfg.schedule_info.update(mx_put='stripe', mx_second_qp=5)
     if peer_drain:
         group_combine_credits(cfg, spec, forward=forward)
-    if stripes:
-        cfg.schedule_info['mx_local_stripes'] = stripes
-    if guest_bands:
-        cfg.schedule_info.update(mx_guest_bands=True, mx_home_prefix=True)
-    if early_heads:
-        cfg.schedule_info['mx_early_heads'] = early_heads
-    if home_output:
-        cfg.schedule_info['mx_home_output'] = True
-    if backward_bands:
-        cfg.schedule_info['mx_guest_dx_bands'] = True
-    if independent_dx:
-        cfg.schedule_info['mx_dx_from_activation'] = True
+    options = dict(mx_local_stripes=stripes, mx_guest_bands=guest_bands, mx_home_prefix=guest_bands,
+                   mx_early_heads=early_heads, mx_home_output=home_output, mx_guest_dx_bands=backward_bands,
+                   mx_dx_from_activation=independent_dx)
+    cfg.schedule_info.update((key, value) for key, value in options.items() if value)
     if not spec.ready_depth:
         if not cfg.ready_event or any(q.ready_depth for q in cfg.worker_queues):
             raise ValueError('MX admission interval requires FIFO queues')

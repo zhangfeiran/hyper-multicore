@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Plan MXFP8 source suffixes without splitting a 64-row reduction group."""
 
-
 import torch
 
 from hyper_multicore._device import device_ub_bytes
@@ -25,11 +24,8 @@ class MXDeviceReplicaRoute:
     """Try ordinary single-guest placement before planning K64 capacity repair."""
 
     def __init__(self, spec, rank_nodes, device, *, mte_edges=(), receive_percent=0, slots=1):
-        self.home = spec.local_experts
         self.slots = slots
-        self.width = self.home + slots
-        self.peers = spec.ep_size
-        self.num_experts = spec.num_experts
+        self.width = spec.local_experts + slots
         self.cap = spec.max_receive_rows
         self.receive_percent = receive_percent
         ub = device_ub_bytes(torch.device(device).index)

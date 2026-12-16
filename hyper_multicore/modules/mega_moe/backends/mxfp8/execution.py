@@ -51,9 +51,14 @@ def _column_buffers(rows, columns, experts, device):
             torch.empty(((rows + 63) // 64 + experts, columns, 2), dtype=torch.uint8, device=device))
 
 
-def _quantized_buffers(rows: int, columns: int, experts: int, device: Any) -> tuple[torch.Tensor, ...]:
-    """Allocate both data axes and preserve grouped packed-column padding."""
-    return (*_row_buffers(rows, columns, device), *_column_buffers(rows, columns, experts, device))
+def _quantized_buffers(rows: int, columns: int, experts: int, device: Any,
+                       *, row_only: bool = False) -> tuple[torch.Tensor, ...]:
+    """Allocate packed axes, sharing a single placeholder for absent columns."""
+    row, scale = _row_buffers(rows, columns, device)
+    if row_only:
+        empty = torch.empty(0, dtype=torch.uint8, device=device)
+        return row, scale, empty, empty
+    return row, scale, *_column_buffers(rows, columns, experts, device)
 
 
 @dataclass(frozen=True)
