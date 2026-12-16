@@ -23,8 +23,9 @@ from hyper_multicore.scheduler.scheduler import revise_task_queue
 from hyper_multicore.scheduler.worker_queues import WAIT_HEAD
 from hyper_multicore.tasks.gmm_mxfp8 import (MX_GMM_LAYOUTS, MX_GMM_TASK_TYPE,
                                             Mxfp8GmmFillConfig, serialize_mx_gmm_descriptors)
-from hyper_multicore.tasks.replica_quantization_mxfp8 import (MX_QUANT_TASK, MX_SWIGLU_TASK, MX_SWIGLU_GRAD_TASK,
-    Mxfp8QuantFillConfig, serialize_mx_quant_descriptors)
+from hyper_multicore.tasks.quantization_mxfp8 import (MX_QUANT_TASK, MX_SWIGLU_TASK, MX_SWIGLU_GRAD_TASK,
+                                                      serialize_mx_quant_descriptors)
+from hyper_multicore.tasks.replica_quantization_mxfp8 import Mxfp8QuantFillConfig
 from hyper_multicore.tasks.activation import encode_activation_bound
 from hyper_multicore.tasks.utils import add_dynamic_data, add_terminate
 from .graph import MXFP8Runtime, _add_compute, _add_transport, _base_buffer_specs, _MXTaskValues

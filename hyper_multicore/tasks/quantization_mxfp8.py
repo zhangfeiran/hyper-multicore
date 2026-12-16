@@ -38,7 +38,7 @@ class MxQuantAxes(IntEnum):
 
 
 @dataclass(frozen=True)
-class MxQuantDescriptor:
+class _MxQuantFields:
     """Describe one logical vector worker processing one expert's tokens.
 
     ``columns`` is always the quantized output width: H for plain quantization,
@@ -54,17 +54,19 @@ class MxQuantDescriptor:
     worker_count: int = 1
     task_type: int = MX_QUANT_TASK
     clamp_limit_bits: int = 0
-    dense_swiglu_grad: bool = False
-    probability_position: int = 0
-    origin_position: int = 0
-    probability_stride: int = 0
 
-    def __post_init__(self) -> None:
+    def serialize(self) -> bytes:
+        """Pack the protocol-specific fields into the native format."""
+        raise NotImplementedError
+
+    def _validate_fields(self, *tail: int) -> None:
         fields = (self.columns, self.expert_index, self.worker_index, self.worker_count,
-                  self.task_type, self.clamp_limit_bits, self.probability_position, self.origin_position)
+                  self.task_type, self.clamp_limit_bits, *tail)
         if any(not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= 0xFFFFFFFF
                for value in fields):
             raise ValueError('MX quant descriptor fields must be nonnegative uint32 integers')
+
+    def _validate_shape(self) -> None:
         if self.columns == 0 or self.columns % 64:
             raise ValueError('MX quant columns must be a positive multiple of 64')
         if self.worker_count == 0 or self.worker_index >= self.worker_count:
@@ -75,6 +77,29 @@ class MxQuantDescriptor:
             raise ValueError('SwiGLU backward output columns must be a multiple of 128')
         if self.clamp_limit_bits >= 0x7F800000 or (self.task_type == MX_QUANT_TASK and self.clamp_limit_bits):
             raise ValueError('MX clamp bits require an activation task and a finite nonnegative float32')
+
+    @property
+    def block_rows(self) -> int:
+        """Match the upstream packed-column quantization block height."""
+        return 64
+
+    @property
+    def block_columns(self) -> int:
+        """Keep the backward three-input scratch footprint within the native UB."""
+        return 128 if self.task_type == MX_SWIGLU_GRAD_TASK else 256
+
+
+@dataclass(frozen=True)
+class MxQuantDescriptor(_MxQuantFields):
+    """Ordinary v3 quantization with independent probability and origin positions."""
+    dense_swiglu_grad: bool = False
+    probability_position: int = 0
+    origin_position: int = 0
+    probability_stride: int = 0
+
+    def __post_init__(self) -> None:
+        self._validate_fields(self.probability_position, self.origin_position)
+        self._validate_shape()
         self._validate_probability_operands()
 
     def _validate_probability_operands(self) -> None:
@@ -92,16 +117,6 @@ class MxQuantDescriptor:
         if self.dense_swiglu_grad and (self.task_type != MX_SWIGLU_GRAD_TASK or self.clamp_limit_bits):
             raise ValueError('Dense SwiGLU backward requires an unclamped backward task')
 
-    @property
-    def block_rows(self) -> int:
-        """Match the upstream packed-column quantization block height."""
-        return 64
-
-    @property
-    def block_columns(self) -> int:
-        """Keep the backward three-input scratch footprint within the native UB."""
-        return 128 if self.task_type == MX_SWIGLU_GRAD_TASK else 256
-
     def serialize(self) -> bytes:
         """Return the 64-byte little-endian native record."""
         return _RECORD.pack(MX_QUANT_MAGIC, 3, 2, self.columns, self.expert_index,
@@ -110,14 +125,13 @@ class MxQuantDescriptor:
                             self.probability_position | (self.origin_position << 32), self.probability_stride)
 
 
-def serialize_mx_quant_descriptors(records: Iterable[MxQuantDescriptor]) -> bytes:
+def serialize_mx_quant_descriptors(records: Iterable[_MxQuantFields]) -> bytes:
     """Concatenate records for a contiguous uint8 side-table buffer."""
     return b''.join(record.serialize() for record in records)
 
 
-
 @dataclass
-class Mxfp8QuantFillConfig:
+class _MxQuantFill:
     """Describe the per-expert MX quantization tasks."""
     kind: int
     columns: int
@@ -125,27 +139,39 @@ class Mxfp8QuantFillConfig:
     first: bool
     records: list
     clamp_limit_bits: int = 0
+
+    def _record(self, expert, worker):
+        raise NotImplementedError
+
+    def fill(self, cfg: Any, op: OperatorNode, tsv: TaskSplitValue) -> None:
+        """Append quantization records in expert-major, worker-minor order."""
+        indices = []
+        make_record = self._record
+        for expert in range(tsv.single_rank_expert_num):
+            for worker in range(self.workers):
+                indices.append(len(self.records))
+                self.records.append(make_record(expert, worker))
+        fill_expert_compute_tasks(cfg, op, tsv, self.kind, self.workers, self.first, indices, cube=False)
+
+
+@dataclass
+class Mxfp8QuantFillConfig(_MxQuantFill):
+    """Ordinary MX quantization with optional single-axis task overrides."""
     dense_swiglu_grad: bool = False
     probability_position: int = 0
     origin_position: int = 0
     probability_stride: int = 0
     axes: MxQuantAxes = MxQuantAxes.DUAL
 
+    def _record(self, expert, worker):
+        return MxQuantDescriptor(self.columns, expert, worker, self.workers, self.kind, self.clamp_limit_bits,
+                                 self.dense_swiglu_grad, self.probability_position, self.origin_position,
+                                 self.probability_stride)
+
     def fill(self, cfg: Any, op: OperatorNode, tsv: TaskSplitValue) -> None:
         """Populate the runtime task table and MX quantization records."""
-        indices = []
-        for expert in range(tsv.single_rank_expert_num):
-            for worker in range(self.workers):
-                indices.append(len(self.records))
-                self.records.append(MxQuantDescriptor(
-                    columns=self.columns, expert_index=expert, worker_index=worker,
-                    worker_count=self.workers, task_type=self.kind, clamp_limit_bits=self.clamp_limit_bits,
-                    dense_swiglu_grad=self.dense_swiglu_grad,
-                    probability_position=self.probability_position, origin_position=self.origin_position,
-                    probability_stride=self.probability_stride,
-                ))
         start = tsv.pre_task_num
-        fill_expert_compute_tasks(cfg, op, tsv, self.kind, self.workers, self.first, indices, cube=False)
+        super().fill(cfg, op, tsv)
         if self.axes != MxQuantAxes.DUAL:
             for task_id in range(start, tsv.pre_task_num):
                 cfg.all_tasks[task_id].extra_value_1 = self.axes

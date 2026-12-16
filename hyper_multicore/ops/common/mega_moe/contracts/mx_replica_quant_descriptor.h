@@ -1,18 +1,10 @@
 // Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
 #ifndef HYPER_MULTICORE_MX_REPLICA_QUANT_DESCRIPTOR_H_
 #define HYPER_MULTICORE_MX_REPLICA_QUANT_DESCRIPTOR_H_
-#include <cfloat>
-#include <cstddef>
-#include <cstdint>
+#include "mx_quant_descriptor.h"
 #include "mx_row_wave.h"
 
 namespace MulticoreMx::replica {
-constexpr uint32_t MX_FP8_E4M3FN_GE_TYPE = 36;
-constexpr uint32_t MX_QUANT_MAGIC = 0x4D585154;
-constexpr uint32_t MX_QUANT_TASK = 143;
-constexpr uint32_t MX_SWIGLU_TASK = 145;
-constexpr uint32_t MX_SWIGLU_GRAD_TASK = 146;
-
 struct MxQuantDescriptor {
   uint32_t magic;
   uint16_t version, input_bytes;
@@ -28,21 +20,9 @@ static_assert(sizeof(MxQuantDescriptor) == 64, "MX quant descriptor size mismatc
 static_assert(offsetof(MxQuantDescriptor, columns) == 8, "MX quant column offset mismatch");
 static_assert(offsetof(MxQuantDescriptor, clamp_limit) == 40, "MX quant clamp offset mismatch");
 
-#ifdef __NPU_ARCH__
-__aicore__
-#endif
-inline bool IsMxQuantTaskShapeValid(const MxQuantDescriptor& r) {
-  switch (r.task_type) {
-    case MX_QUANT_TASK:
-      return r.columns % 64 == 0 && r.block_columns == 256 && r.clamp_limit == 0.0f;
-    case MX_SWIGLU_TASK:
-      return r.columns % 64 == 0 && r.block_columns == 256;
-    case MX_SWIGLU_GRAD_TASK:
-      return r.columns % 128 == 0 && r.block_columns == 128;
-    default:
-      return false;
-  }
-}
+static_assert(offsetof(MxQuantDescriptor, probability_port) == 44);
+static_assert(offsetof(MxQuantDescriptor, probability_stride) == 48);
+static_assert(offsetof(MxQuantDescriptor, reserved) == 56);
 
 #ifdef __NPU_ARCH__
 __aicore__
