@@ -27,7 +27,8 @@ import torch_npu  # pylint: disable=unused-import
 
 from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions
 from hyper_multicore.experimental import (
-    CubeScheduleOptions, MegaMoeSchedulerOptions, MegaMoeTuningOptions, PhaseScheduleOptions, VectorScheduleOptions,
+    CubeScheduleOptions, HotReplicaPlanner, MegaMoeSchedulerOptions, MegaMoeTuningOptions,
+    PhaseScheduleOptions, VectorScheduleOptions,
 )
 from hyper_multicore._loader import query_npu_arch
 from hyper_multicore._device import device_ub_bytes
@@ -50,6 +51,7 @@ from tests.common.multicore.owned_mega_moe import OwnedMegaMoeExperts
 from tests.torch._test_mega_moe_dynamic_tokens import (
     _assert_close, _check_gradients, _forward, _inputs, _rounded_oracle, _weights,
 )
+from tests.torch._test_mega_moe_mxfp8_bitwise import _outputs_and_grads, _quantize, _weight_root
 
 
 def _assert_metadata_equal(actual, expected, hidden_size):
@@ -601,6 +603,57 @@ def test_mxfp8_bounded_training():
     dist.destroy_process_group()
 
 
+def test_mxfp8_replica_training():
+    """Force capacity repair, then return to the balanced placement on the same plan."""
+    torch.npu.set_device(int(os.environ['LOCAL_RANK']))
+    if not mxfp8_test_device_supported():
+        return
+    dist.init_process_group('hccl')
+    start_shmem_lifetime()
+    rank, world = dist.get_rank(), dist.get_world_size()
+    device = torch.device('npu', torch.npu.current_device())
+    torch.manual_seed(61216 + rank)
+    h, width, local, topk, tokens = 512, 128, 6, 2, 2048
+    roots = tuple(_weight_root(torch.randn(shape, device=device, dtype=torch.bfloat16) * 0.02, torch.float32)
+                  for shape in ((local, h, 2 * width), (local, width, h)))
+    x = torch.randn(tokens, h, device=device, dtype=torch.bfloat16, requires_grad=True)
+    probs = torch.randn(tokens, topk, device=device).softmax(-1).requires_grad_()
+    dy = torch.randn_like(x)
+    balanced = _balanced_ids(tokens, topk, world, local * world, rank).to(device)
+    local_ids = _balanced_ids(tokens, topk, 1, local).add(rank * local).to(device)
+    # Three ranks' worth of rows on one owner cannot fit a 200% receive bound.
+    hot = torch.where(balanced < 3 * local, balanced // local, balanced)
+    options = {"hidden_size": h, "intermediate_size": width, "num_experts": world * local, "top_k": topk,
+               "precision": "mxfp8", "ep_group": dist.group.WORLD, "numerics_options": MegaMoeNumericsOptions(
+                   apply_probs_before_fc2=True, partial_weight_grad_dtype="float32")}
+    reference = MegaMoeExperts(**options, tuning_options=MegaMoeTuningOptions(dispatch_mode="pull"))
+    replica = MegaMoeExperts(**options, tuning_options=MegaMoeTuningOptions(
+        dispatch_mode="push", route_mode="bounded_device", device_route_token_bound=tokens,
+        expert_placement=HotReplicaPlanner(receive_capacity_percent=200)))
+    try:
+        with torch.no_grad():
+            replica(x, balanced, probs, expert_weights=roots)
+        for ids in (balanced, hot, local_ids, balanced[:0], balanced):
+            hidden, weights, grad = x[:len(ids)], probs[:len(ids)], dy[:len(ids)]
+            # With no tokens, both logical weight banks must return exact zeros.
+            if len(ids):
+                expected = _outputs_and_grads(reference, hidden, ids, weights, grad, None, roots)
+            else:
+                expected = tuple(torch.zeros_like(t) for t in (hidden, hidden, weights, *roots))
+            with _reject_route_readback():
+                with torch.no_grad():
+                    first = replica(hidden, ids, weights, expert_weights=roots)
+                actual = _outputs_and_grads(replica, hidden, ids, weights, grad, None, roots)
+            torch.testing.assert_close(first, actual[0], atol=0, rtol=0)
+            for value, target in zip(actual, expected, strict=True):
+                torch.testing.assert_close(value, target, atol=0.003 if len(ids) else 0, rtol=0.03)
+    finally:
+        replica.close()
+        reference.close()
+    write_evidence({"mxfp8_replica_training": True})
+    dist.destroy_process_group()
+
+
 def test_repeated_metadata_launches():
     """Stress descriptor lifetime and compact protocol strides without profiling."""
     torch.npu.set_device(int(os.environ.get('LOCAL_RANK', 0)))
@@ -669,10 +722,6 @@ def _compare_replay_gradients(actual, expected, *, bitwise):
 
 def _check_mxfp8_replay(*, fuse_permutations):
     """Compare routed and shared gradients across replay and permutation modes."""
-    # pylint: disable-next=import-outside-toplevel
-    # pylint: disable-next=import-outside-toplevel
-    from tests.torch._test_mega_moe_mxfp8_bitwise import _weight_root, _quantize
-
     local_rank = int(os.environ['LOCAL_RANK'])
     torch.npu.set_device(local_rank)
     if not mxfp8_test_device_supported():
