@@ -23,6 +23,7 @@ import torch
 from hyper_multicore._device import device_ub_bytes
 from hyper_multicore.torch.ops import _load_native
 
+from ...route import _upload_route_tensor
 from ...spec import MegaMoeSpec
 from .launch_contract import serialize_mx_launch_metadata
 
@@ -43,16 +44,49 @@ def require_mxfp8_backend() -> None:
                        'Rebuild the local multicore component.')
 
 
+_MX_CAPABILITIES = {
+    "before_fc2": "before-FC2 probability weighting",
+    "row_quant_input": "row-only input quantization",
+    "source_packet": "packed source dispatch",
+    "packet_row_offsets": "packed Dispatch row offsets",
+    "packet_empty_credits": "packed Dispatch credit folding",
+}
+
+
+@lru_cache(maxsize=len(_MX_CAPABILITIES))
+def _require_mxfp8_capability(name: str) -> None:
+    """Probe only the selected wire extension and cache successful checks."""
+    require_mxfp8_backend()
+    capability = getattr(torch.ops.hyper_multicore, f"mega_moe_mxfp8_{name}", None)
+    if capability is None or not capability():
+        raise RuntimeError(f"The loaded MXFP8 provider lacks {_MX_CAPABILITIES[name]}")
+
+
+def _launch_bounds(buffers, runtime, events, spec, *, replica=False):
+    """Use the same immutable bounds for serialization and ordinary cache lookup."""
+    sizes = tuple(tensor.numel() * tensor.element_size() for tensor in buffers)
+    geometry = (spec.rank_id, spec.ep_size, spec.num_experts, spec.hidden_size,
+                spec.local_num_tokens, spec.num_cube_cores, runtime.numel(), events.numel(),
+                len(buffers) - 2 if not replica and spec.compute_split is not None else 0)
+    return sizes, geometry
+
+
 def serialize_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
-                         events: torch.Tensor, spec: MegaMoeSpec) -> bytes:
+                          events: torch.Tensor, spec: MegaMoeSpec, *, replica: bool = False) -> bytes:
     """Serialize exact current byte bounds without reading device tensor contents."""
+    sizes, geometry = _launch_bounds(buffers, runtime, events, spec, replica=replica)
     return serialize_mx_launch_metadata(
-        [tensor.numel() * tensor.element_size() for tensor in buffers],
-        rank=spec.rank_id, ep=spec.ep_size, experts=spec.num_experts, hidden=spec.hidden_size,
-        local_tokens=spec.local_num_tokens, cube_count=spec.num_cube_cores,
-        runtime_bytes=runtime.numel(), event_bytes=events.numel(),
-        wave_buffer=len(buffers) - 2 if spec.compute_split is not None else 0,
+        sizes, rank=geometry[0], ep=geometry[1], experts=geometry[2], hidden=geometry[3],
+        local_tokens=geometry[4], cube_count=geometry[5], runtime_bytes=geometry[6], event_bytes=geometry[7],
+        wave_buffer=geometry[8], replica=replica,
     )
+
+
+def prepare_replica_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
+                           events: torch.Tensor, spec: MegaMoeSpec) -> torch.Tensor:
+    """Upload replica bounds on the route stream without retaining per-call metadata."""
+    metadata = serialize_mxfp8_launch(buffers, runtime, events, spec, replica=True)
+    return _upload_route_tensor(torch.frombuffer(bytearray(metadata), dtype=torch.uint8), runtime.device)
 
 
 def _cache_launch_bounds(cache, key, tensor, stream):
@@ -74,10 +108,7 @@ def prepare_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
                          source_quant_event: int = 0) -> torch.Tensor:
     """Reuse exact immutable bounds while retaining cross-stream upload ordering."""
     # Bounds describe storage sizes, never a previous invocation's addresses.
-    sizes = tuple(tensor.numel() * tensor.element_size() for tensor in buffers)
-    geometry = (spec.rank_id, spec.ep_size, spec.num_experts, spec.hidden_size,
-                spec.local_num_tokens, spec.num_cube_cores, runtime.numel(), events.numel(),
-                len(buffers) - 2 if spec.compute_split is not None else 0)
+    sizes, geometry = _launch_bounds(buffers, runtime, events, spec)
     unpermute_top_k = spec.top_k if unpermute_event else 0
     transport_dtype = spec.forward_dispatch_dtype if direction == 'forward' else spec.backward_dispatch_dtype
     quantize_source = indexed_dispatch and transport_dtype == "mxfp8"

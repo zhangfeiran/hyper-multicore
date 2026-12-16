@@ -9,7 +9,7 @@ from .autograd import execute_mxfp8_experts
 from .backend import _device_runtime, _expert_shapes, _MXFP8Plan, validate_weights as validate_weights
 from .replica_execution import MXFP8Execution
 from .replica_graph import build_mxfp8_runtime
-from .replica_launch import require_mxfp8_before_fc2
+from .launch import _require_mxfp8_capability
 
 
 class Resources(_MegaMoeExecutionResources):
@@ -27,7 +27,7 @@ class Resources(_MegaMoeExecutionResources):
         if self.spec.architecture != 3510:
             raise ValueError("MXFP8 experts require arch35")
         if self.spec.apply_probs_before_fc2:
-            require_mxfp8_before_fc2()
+            _require_mxfp8_capability("before_fc2")
 
     def plan_for_capacity(self, capacity, device, *, tokens, route_experts, row_only_input, packed_input,
                           guest_bands):

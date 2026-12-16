@@ -173,6 +173,33 @@ def _replay_shared_up(hidden, weight, width):
     return column, column_scale.view(torch.uint8), gate_up
 
 
+def _submit_mx_launch(execution, buffers, runtime, events, direction, prepare_launch, *,
+                      capture_phase=None, wave_scratch=None):
+    """Submit with the current runtime bindings, including any profiler replacements."""
+    if events.numel() < runtime.event_capacity * 4:
+        raise ValueError("MX event storage is smaller than the graph")
+    launch_graph = partial(launch_mxfp8_experts, direction=direction)
+    profile = mx_profile_capture_enabled()
+    if runtime.wave is not None:
+        if wave_scratch is None:
+            wave_scratch = torch.zeros(runtime.wave_scratch_bytes, dtype=torch.uint8, device=runtime.runtime.device)
+        buffers.extend((runtime.wave, wave_scratch))
+    if profile:
+        scope = current_mx_profile_scope() or execution._profile_scope
+        if capture_phase is not None and scope is not None:
+            scope = {**scope, 'phase': capture_phase}
+        elif direction == 'forward':
+            execution._profile_scope = scope
+        elif scope is not None:
+            scope = {**scope, 'phase': 'backward'}
+        profile_mx_launch(buffers, runtime, events, direction,
+                          prepare_launch, launch_graph, scope=scope)
+        return
+    launch = prepare_launch(buffers, runtime.runtime, events, runtime.spec)
+    # Disabled diagnostics never read this binding, matching the BF16 adapter.
+    launch_graph(buffers, runtime.runtime, events, events, launch)
+
+
 class MXFP8Execution:
     """Own one autograd invocation's orchestration while borrowing serial resources."""
 
@@ -186,34 +213,14 @@ class MXFP8Execution:
     def _launch(self, buffers, runtime, events, direction="forward", *, capture_phase=None,
                 wave_scratch=None, indexed_dispatch=False, unpermute_event=0):
         """Submit the graph with exact buffer bounds and optional profiling."""
-        if events.numel() < runtime.event_capacity * 4:
-            raise ValueError("MX event storage is smaller than the graph")
-        launch_graph = partial(launch_mxfp8_experts, direction=direction)
         prepare_launch = partial(prepare_mxfp8_launch, cache=self.resources.launch_cache, direction=direction)
         if indexed_dispatch or unpermute_event:
             prepare_launch = partial(prepare_launch, indexed_dispatch=indexed_dispatch,
                                      unpermute_event=unpermute_event)
             if runtime.host.source_quant_event:
                 prepare_launch = partial(prepare_launch, source_quant_event=runtime.host.source_quant_event)
-        profile = mx_profile_capture_enabled()
-        if runtime.wave is not None:
-            if wave_scratch is None:
-                wave_scratch = torch.zeros(runtime.wave_scratch_bytes, dtype=torch.uint8, device=runtime.runtime.device)
-            buffers.extend((runtime.wave, wave_scratch))
-        if profile:
-            scope = current_mx_profile_scope() or self._profile_scope
-            if capture_phase is not None and scope is not None:
-                scope = {**scope, 'phase': capture_phase}
-            elif direction == 'forward':
-                self._profile_scope = scope
-            elif scope is not None:
-                scope = {**scope, 'phase': 'backward'}
-            profile_mx_launch(buffers, runtime, events, direction,
-                              prepare_launch, launch_graph, scope=scope)
-            return
-        launch = prepare_launch(buffers, runtime.runtime, events, runtime.spec)
-        # Disabled diagnostics never read this binding, matching the BF16 adapter.
-        launch_graph(buffers, runtime.runtime, events, events, launch)
+        _submit_mx_launch(self, buffers, runtime, events, direction, prepare_launch,
+                          capture_phase=capture_phase, wave_scratch=wave_scratch)
 
     def _bind_indexed_dispatch(self, buffers, workspace, spec, route, capacity, device, indexed_push,
                                indexed_dispatch, pack_scales, retain_backward):

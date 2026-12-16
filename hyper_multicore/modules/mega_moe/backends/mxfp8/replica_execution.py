@@ -2,7 +2,6 @@
 """Orchestrate native MX expert graphs without retaining gathered weight views."""
 
 from dataclasses import dataclass
-from functools import partial
 from typing import Any
 
 import torch
@@ -11,11 +10,8 @@ import torch_npu
 from hyper_multicore.torch import ops as multicore_ops
 
 from .autograd import MXFP8ForwardState
-from .execution import _column_buffers, _row_buffers
-from .diagnostics import current_mx_profile_scope, mx_profile_capture_enabled, profile_mx_launch
-from .launch import launch_mxfp8_experts
-from .replica_launch import (prepare_mxfp8_launch, require_mxfp8_packet_empty_credits,
-                     require_mxfp8_packet_row_offsets, require_mxfp8_row_quant_input)
+from .execution import _column_buffers, _row_buffers, _submit_mx_launch
+from .launch import _require_mxfp8_capability, prepare_replica_launch
 from .weights import MXFP8PhysicalWeight
 from ...route import PreparedTopKRoute
 
@@ -67,24 +63,6 @@ class MXFP8Execution:
         self.weight_prefetch = weight_prefetch
         self.gradient_pool = gradient_pool
 
-    def _launch(self, buffers, runtime, events, plan, direction="forward"):
-        """Submit the graph with exact buffer bounds and optional profiling."""
-        if events.numel() < runtime.event_capacity * 4:
-            raise ValueError("MX event storage is smaller than the graph")
-        launch_graph = partial(launch_mxfp8_experts, direction=direction)
-        if mx_profile_capture_enabled():
-            scope = current_mx_profile_scope() or self._profile_scope
-            if direction == 'forward':
-                self._profile_scope = scope
-            elif scope is not None:
-                scope = {**scope, 'phase': 'backward'}
-            profile_mx_launch(buffers, runtime, events, direction,
-                              prepare_mxfp8_launch, launch_graph, scope=scope)
-            return
-        launch = prepare_mxfp8_launch(buffers, runtime.runtime, events, plan.spec)
-        # Disabled diagnostics never read this binding, matching the BF16 adapter.
-        launch_graph(buffers, runtime.runtime, events, events, launch)
-
     def forward(self, hidden: torch.Tensor, route: PreparedTopKRoute, probs: torch.Tensor,
                 weight1: MXFP8PhysicalWeight, weight2: MXFP8PhysicalWeight,
                 retain_backward: bool, shared_weights=None) -> MXFP8ForwardState:
@@ -99,10 +77,10 @@ class MXFP8Execution:
         if packed_input and retain_backward:
             raise RuntimeError("Packed MXFP8 input requires an unsaved Push forward")
         if not retain_backward:
-            require_mxfp8_row_quant_input()
+            _require_mxfp8_capability("row_quant_input")
         if packed_input:
-            require_mxfp8_packet_row_offsets()
-            require_mxfp8_packet_empty_credits()
+            _require_mxfp8_capability("packet_row_offsets")
+            _require_mxfp8_capability("packet_empty_credits")
         plan = resources.plan_for_capacity(
             workspace.expert_capacity, device, tokens=metadata.plan_tokens,
             route_experts=self.placement.counts_by_source.shape[1], row_only_input=not retain_backward,
@@ -148,7 +126,8 @@ class MXFP8Execution:
             events = workspace.prepare_event_counters(forward=True, counter_bytes=forward.event_capacity * 4)
             with self.weight_prefetch.lease((weight1, weight2), self.placement,
                                             backward=False) as (guests, ready):
-                self._launch([*buffers, *guests, ready, *auxiliary], forward, events, plan)
+                _submit_mx_launch(self, [*buffers, *guests, ready, *auxiliary], forward, events,
+                                  "forward", prepare_replica_launch)
             expert_output = routed_buffer[:route.routed_tokens.shape[0]]
             if spec.apply_probs_before_fc2:
                 output = _reduce_topk(spec, expert_output, route.unpermute_mapping)
@@ -235,8 +214,8 @@ class MXFP8Execution:
                                             backward=True) as (guests, ready), \
                     self.gradient_pool.native_return(self.placement, plan.backward, (dw1, dw2),
                                                      device_groups=group_list) as returns:
-                self._launch([*buffers, *guests, ready, *returns, *auxiliary],
-                             plan.backward, events, plan, direction="backward")
+                _submit_mx_launch(self, [*buffers, *guests, ready, *returns, *auxiliary],
+                                  plan.backward, events, "backward", prepare_replica_launch)
             if spec.apply_probs_before_fc2:
                 grad_rows = planes.slice(metadata.source_rows, gradient=True)
                 grad_probs = grad_rows.index_select(0, mapping).reshape_as(probs)

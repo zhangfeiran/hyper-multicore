@@ -156,13 +156,13 @@ def test_packed_source_checks_the_replica_provider_before_quantizing(monkeypatch
     """The lazy import must resolve even if an EP source contributes no rows."""
     import torch
     from hyper_multicore.modules.mega_moe.hot_replica import mx_adapter
-    from hyper_multicore.modules.mega_moe.backends.mxfp8 import replica_launch
+    from hyper_multicore.modules.mega_moe.backends.mxfp8 import launch
 
     calls = []
-    monkeypatch.setattr(replica_launch, "require_mxfp8_source_packet", lambda: calls.append(True))
+    monkeypatch.setattr(launch, "_require_mxfp8_capability", calls.append)
     hidden = torch.empty((0, 5120), dtype=torch.bfloat16)
     result = mx_adapter._bounded_permutation_input(hidden, mx_adapter._SOURCE_FP8_PACKET_MASK)
-    assert calls == [True] and result.shape == (0, 5280) and result.dtype == torch.int8
+    assert calls == ["source_packet"] and result.shape == (0, 5280) and result.dtype == torch.int8
 
 
 def test_replica_gmm_descriptor_flags(tmp_path):

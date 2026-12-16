@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 import ctypes
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -232,3 +232,61 @@ def test_shared_row_quantization_keeps_the_original_dispatch_version(monkeypatch
     assert record.version == 1
     assert record.source_quant_event == 0
     assert record.source_quant_ub_bytes == 253952
+
+
+def test_replica_bounds_use_separate_upload_and_no_wave(monkeypatch):
+    buffers = [torch.empty(128, dtype=torch.uint8)] * 32
+    runtime = torch.empty(1024, dtype=torch.uint8)
+    events = torch.empty(4096, dtype=torch.uint8)
+    spec = replace(specification(), rank_id=0, ep_size=8, num_experts=56)
+    ordinary = launch.serialize_mxfp8_launch(buffers, runtime, events, spec)
+    assert len(ordinary) == 680 and MxLaunchDescriptor.from_buffer_copy(ordinary).version == 1
+    uploads = []
+    monkeypatch.setattr(launch, "_upload_route_tensor", lambda t, dev: uploads.append(t) or t)
+    for _ in range(2):
+        raw = bytes(launch.prepare_replica_launch(buffers, runtime, events, spec))
+        assert len(raw) == 688 and MxLaunchDescriptor.from_buffer_copy(raw).version == 17
+        assert int.from_bytes(raw[680:], "little") == 76
+    assert len(uploads) == 2 and uploads[0].data_ptr() != uploads[1].data_ptr()
+
+
+@pytest.mark.parametrize("name", ["before_fc2", "row_quant_input", "source_packet", "packet_row_offsets",
+                                  "packet_empty_credits"])
+def test_capability_rechecks_only_failures(monkeypatch, name):
+    require = launch._require_mxfp8_capability
+    require.cache_clear()
+    provider = SimpleNamespace()
+    monkeypatch.setattr(torch.ops, "hyper_multicore", provider)
+    version = Mock(return_value=25)
+    monkeypatch.setattr(launch, "mxfp8_backend_version", version)
+    with pytest.raises(RuntimeError, match="expected 26, found 25"):
+        require(name)
+    version.return_value = 26
+    with pytest.raises(RuntimeError, match="provider lacks"):
+        require(name)
+    capability = Mock(side_effect=[False, True])
+    setattr(provider, "mega_moe_mxfp8_" + name, capability)
+    with pytest.raises(RuntimeError, match="provider lacks"):
+        require(name)
+    try:
+        require(name)
+        require(name)
+        assert capability.call_count == 2
+    finally:
+        require.cache_clear()
+
+
+def test_launch_reuse_waits_for_upload_and_records_consumer(monkeypatch):
+    first, second, ready = Mock(), Mock(), Mock()
+    stream = Mock(side_effect=[first, second])
+    monkeypatch.setattr(torch.npu, "current_stream", stream)
+    monkeypatch.setattr(torch.npu, "Event", lambda: ready)
+    tensor = Mock()
+    monkeypatch.setattr(torch, "frombuffer", lambda *a, **kw: SimpleNamespace(to=lambda **kw: tensor))
+    runtime = SimpleNamespace(numel=lambda: 1024, device=torch.device("npu:0"))
+    cache = OrderedDict()
+    for _ in range(2):
+        assert prepare_mxfp8_launch([torch.empty(32)], runtime, torch.empty(32), specification(), cache=cache) is tensor
+    ready.record.assert_called_once_with(first)
+    second.wait_event.assert_called_once_with(ready)
+    tensor.record_stream.assert_called_once_with(second)
