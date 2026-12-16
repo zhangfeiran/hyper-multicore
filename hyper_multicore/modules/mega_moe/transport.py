@@ -117,6 +117,7 @@ def _transport_worker(
         return 2 * position + 1
     return peer_owners[peer]
 
+
 def _validate_transport_spec(spec: MegaMoeSpec) -> None:
     if spec.pair_peer_puts and not spec.udma_dual_qp:
         raise ValueError('pair_peer_puts requires udma_dual_qp')
@@ -132,7 +133,8 @@ def _configure_transport_task(task: TaskDescC, spec: MegaMoeSpec) -> None:
     task.dependency_poll_interval_us = 1 if spec.transport_engine == 'udma' else 0
 
 
-def transport_queues(cfg: RuntimeConfigC, spec: MegaMoeSpec, task_ids: list[int]) -> list[list[int]]:
+def transport_queues(cfg: RuntimeConfigC, spec: MegaMoeSpec, task_ids: list[int], *,
+                     reserved: tuple[int, ...] = (), local_stripes: bool = False) -> list[list[int]]:
     """Preserve RATR order on each peer/QP owner and distribute independent self copies.
 
     This is a MoE planning policy, not a SHMEM hardware requirement. Different
@@ -143,10 +145,13 @@ def transport_queues(cfg: RuntimeConfigC, spec: MegaMoeSpec, task_ids: list[int]
     lanes = spec.num_cube_cores
     vectors = [[] for _ in range(2 * lanes)]
     # Indexed Dispatch iterates this rank-relative ownership during its one-time prefetch.
-    peer_owners = {peer: 2 * (((peer - spec.rank_id) % spec.ep_size) % lanes) + 1
+    pool = [w for w in range(1, 2 * lanes, 2) if w not in reserved]
+    if reserved and (not pool or pool[0] != 1 or spec.transport_engine != 'udma' or spec.dispatch_mode != 'push'):
+        raise ValueError("Return workers require UDMA Push and a separate termination queue")
+    peer_owners = {peer: pool[((peer - spec.rank_id) % spec.ep_size) % len(pool)]
                    for peer in range(spec.ep_size) if peer != spec.rank_id}
-    idle = [worker for worker in range(1, 2 * lanes, 2) if worker not in peer_owners.values()]
-    self_workers = idle or list(range(1, 2 * lanes, 2))
+    idle = [worker for worker in pool if worker not in peer_owners.values()]
+    self_workers = idle or pool
     read_lanes = max(1, lanes // spec.ep_size)
     for tid in task_ids:
         task = cfg.all_tasks[tid]
@@ -156,6 +161,19 @@ def transport_queues(cfg: RuntimeConfigC, spec: MegaMoeSpec, task_ids: list[int]
         if task.task_type not in TRANSPORT_TASKS:
             raise ValueError("Transport queue contains a math task")
         worker = _transport_worker(task, spec, peer_owners, self_workers, read_lanes)
+        if local_stripes and task.task_split_num > spec.num_experts:
+            # Only the self records have a refined virtual grid. Let the
+            # appended guest band begin on the next stripe group too.
+            stripes = task.task_split_num // spec.num_experts
+            slot, part = divmod(task.task_index, stripes)
+            if slot // spec.local_experts != spec.rank_id:
+                raise ValueError("Only local Push copies may use a striped transfer grid")
+            home = task.inputs[3].base_ptr_offset < spec.num_experts
+            local = slot % spec.local_experts if home else spec.local_experts
+            # When the idle set is too small (e.g. one lane at EP32),
+            # interleave self transfers on the odd lanes in the same phase.
+            available = idle if len(idle) >= stripes else pool
+            worker = available[(local * stripes + part) % len(available)]
         _configure_transport_task(task, spec)
         vectors[worker].append(tid)
     if spec.pair_peer_puts:

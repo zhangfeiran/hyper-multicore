@@ -2,7 +2,7 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 from hyper_multicore.scheduler.config import TaskType
 from hyper_multicore.scheduler.worker_queues import install_worker_queues
-from .replica_transport import TRANSPORT_TASKS, transport_queues
+from ...transport import TRANSPORT_TASKS, transport_queues
 
 TWO_EXPERT_PIPELINE = 'two_expert_pipeline'
 BUILDER_ORDER = 'builder_order'
@@ -155,6 +155,9 @@ _POLICIES = {TWO_EXPERT_PIPELINE: _two_expert_pipeline, BUILDER_ORDER: _builder_
 
 def configure_expert_queues(cfg, graph, spec, *, forward, activation_first, guest_bands, local_stripes):
     """Compile a policy over fixed QP0 owners and serialize the existing queue ABI."""
+    # Bits 5..7 carry packed offsets, empty credits and stripes on this wire.
+    if spec.udma_dual_qp or spec.pair_peer_puts:
+        raise ValueError("Replica transport cannot use ordinary dual or paired puts")
     if spec.schedule_policy == 'auto':
         spec = replace(spec, schedule_policy=TWO_EXPERT_PIPELINE)
     stages = _expert_stages(graph, spec, forward, cfg, activation_first)

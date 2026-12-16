@@ -137,3 +137,11 @@ def test_quantized_axes_and_empty_column_alias(rows):
     assert all(x.is_contiguous() for x in (row, scale, column, scales))
     _, _, column, scales = _quantized_buffers(rows, 128, 8, "cpu", row_only=True)
     assert column is scales and column.dtype == torch.uint8 and column.numel() == 0
+
+
+@pytest.mark.parametrize("option", ["udma_dual_qp", "pair_peer_puts"])
+def test_replica_wire_rejects_ordinary_put_options(option):
+    spec = replace(_spec(True, 0, 0), **{option: True})
+    with pytest.raises(ValueError, match="ordinary dual or paired"):
+        build_mxfp8_runtime(spec, forward=True, home_experts=6, guest_bands=True,
+                            row_only_input=True, packed_input=True, stripe=True)
