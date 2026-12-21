@@ -23,7 +23,8 @@ import torch
 import torch.distributed as dist
 from hyper_multicore import _collective, shmem
 from hyper_multicore._device import device_ub_bytes
-from hyper_multicore._loader import load_torch_npu, query_npu_arch
+from hyper_multicore._loader import load_torch_npu, query_npu_arch, validate_native_compatibility
+from hyper_multicore._native_manifest import select_shmem_backend
 from . import transport as moe_transport
 from .heap_manager import _get_heap_manager, _workspace_layout
 from .hot_replica.bf16.native import a5_mte_edges, load_replica_capabilities
@@ -32,6 +33,24 @@ from .hot_replica.mx_adapter import MXPlacementResources
 from .schedule import MX_GRADIENT_CUBE_CORES
 from .spec import MegaMoeSpec, bind_mega_moe_spec
 from .workspace import MegaMoeWorkspace, _workspace_event_experts
+
+
+def _needs_route_ub(specifications: tuple[Mapping[str, Any], ...]) -> bool:
+    """Query UB only for allocations that may use device routing or indexed transport."""
+    return any(
+        spec.get("device_replica_planner") or spec.get("route_mode") == "bounded_device"
+        or "mxfp8" in (spec.get("forward_dispatch_dtype"), spec.get("backward_dispatch_dtype"))
+        or spec.get("shared_single_axis") or spec.get("fuse_token_permute")
+        for spec in specifications
+    )
+
+
+def _supports_runtime_get(spec: MegaMoeSpec) -> bool:
+    """Read the selected backend's GET contract without loading a replica planner."""
+    if spec.dispatch_mode != "pull" or spec.lowering == "dense" or spec.architecture == 3510:
+        return False
+    _, sdk = select_shmem_backend(validate_native_compatibility()["manifest"], spec.architecture)
+    return bool(sdk.get("capabilities", {}).get("bf16_pull_runtime_rows", False))
 
 
 def _require_a3(tensor, *, dispatch_mode: str = "push") -> bool:
@@ -112,18 +131,11 @@ class _MegaMoeExecutionResources:
         self.spec = bind_mega_moe_spec(bound_specification, tensor)
         self._token_capacity = self.spec.local_num_tokens
         self._plans = {}
-        has_route_ub = self._validate_distributed_configuration(active_specifications, device=tensor.device)
-        if not has_route_ub:
-            if (self.spec.device_replica_planner or self.spec.route_mode == "bounded_device"
-                    or "mxfp8" in (self.spec.forward_dispatch_dtype, self.spec.backward_dispatch_dtype)
-                    or self.spec.shared_single_axis or self.spec.reduction_cores):
-                raise ValueError(
-                    "The selected MegaMoE configuration requires a packaged UB size for every EP device "
-                    "(bounded routing, low-precision Dispatch, ordered reduction or shared quantization)."
-                )
-            self.spec = replace(self.spec, fuse_token_permute=False, fuse_token_unpermute=False)
-        # Agree on optional stages before any HotReplica-only collective.
         placement = specification.get("hot_replica", False)
+        has_route_ub = self._validate_distributed_configuration(
+            active_specifications, device=tensor.device, placement=placement,
+        )
+        # Agree on optional stages before any HotReplica-only collective.
         mx_placement = self.spec.device_replica_planner
         replica_bf16_partials = False
         rank_nodes = ()
@@ -291,35 +303,48 @@ class _MegaMoeExecutionResources:
         return ((self._workspace_closed or self.workspace.can_close())
                 and (self.placement is None or self.placement.can_close()))
 
+    def _disable_indexed_route(self) -> None:
+        """Require packaged UB information for operations with no non-indexed implementation."""
+        if (self.spec.device_replica_planner or self.spec.route_mode == "bounded_device"
+                or "mxfp8" in (self.spec.forward_dispatch_dtype, self.spec.backward_dispatch_dtype)
+                or self.spec.shared_single_axis or self.spec.reduction_cores):
+            raise ValueError(
+                "The selected MegaMoE configuration requires a packaged UB size for every EP device "
+                "(bounded routing, low-precision Dispatch, ordered reduction or shared quantization)."
+            )
+        self.spec = replace(self.spec, fuse_token_permute=False, fuse_token_unpermute=False)
+
     def _validate_distributed_configuration(
         self, specifications: tuple[Mapping[str, Any], ...], *, device: torch.device | None = None,
+        placement: bool = False,
     ) -> bool:
-        """Agree on allocation manifests and UB-dependent routing before reserving memory."""
-        needs_ub = any(
-            spec.get("device_replica_planner") or spec.get("route_mode") == "bounded_device"
-            or "mxfp8" in (spec.get("forward_dispatch_dtype"), spec.get("backward_dispatch_dtype"))
-            or spec.get("shared_single_axis") or spec.get("fuse_token_permute")
-            for spec in specifications
-        )
-        has_ub, local_error = True, None
-        if needs_ub:
-            try:
+        """Agree on allocation manifests and device-dependent scheduling before reserving memory."""
+        has_ub, local_error, runtime_get = True, None, False
+        try:
+            if _needs_route_ub(specifications):
                 index = torch.device(device).index if device is not None else None
                 index = torch.npu.current_device() if index is None else index
                 size = device_ub_bytes(index)
                 has_ub = size is not None and size > 0
-            except Exception as error:  # pylint: disable=broad-exception-caught
-                # Converge lookup errors before any rank enters symmetric allocation.
-                local_error = error
+            if device is not None and not placement:
+                runtime_get = _supports_runtime_get(self.spec)
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            # Converge lookup errors before any rank enters symmetric allocation.
+            local_error = error
         if self.spec.ep_size == 1:
             if local_error is not None:
                 raise local_error
         else:
-            has_ub = self._agree_distributed_configuration(specifications, has_ub, local_error)
+            has_ub = self._agree_distributed_configuration(specifications, has_ub, local_error, runtime_get)
+        if not has_ub:
+            self._disable_indexed_route()
+        if runtime_get:
+            self.spec = replace(self.spec, compact_pull=True)
         return has_ub
 
     def _agree_distributed_configuration(
-        self, specifications: tuple[Mapping[str, Any], ...], has_ub: bool, local_error: Exception | None,
+        self, specifications: tuple[Mapping[str, Any], ...], has_ub: bool,
+        local_error: Exception | None, runtime_get: bool,
     ) -> bool:
         """Keep capability votes separate from the equal configuration fields."""
         fields = ("local_num_tokens", "max_local_num_tokens", "hidden_size", "intermediate_size",
@@ -338,6 +363,7 @@ class _MegaMoeExecutionResources:
                   "hot_replica", "planner_key", "replica_bank", "recompute")
         # BF16 is the sole supported dtype; the literal tags also identify the protocol.
         manifest = ("dynamic_tokens_v4", "bfloat16", self.spec.expert_weight_layout, self.spec.architecture,
+                    getattr(self.spec, "num_cube_cores", None), runtime_get,
                     tuple(tuple(spec.get(key) for key in fields) for spec in specifications))
         if self.spec.architecture == 3510:
             manifest = (*manifest[:-1], os.environ.get("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", "2"),
@@ -345,12 +371,12 @@ class _MegaMoeExecutionResources:
         failure = None if local_error is None else _collective.failure_report(local_error)
         reports = [None] * self.spec.ep_size
         dist.all_gather_object(reports, (manifest, has_ub, failure), group=self.spec.ep_group)
-        if any(report[0] != manifest for report in reports):
-            raise ValueError("MegaMoe resource configurations differ across EP ranks")
         _, capabilities, failures = zip(*reports)
         if any(failures):
             details = _collective.format_collective_failures(failures)
-            raise RuntimeError(f"MegaMoE UB capacity lookup failed on {details}") from local_error
+            raise RuntimeError(f"MegaMoE device capability lookup failed on {details}") from local_error
+        if any(report[0] != manifest for report in reports):
+            raise ValueError("MegaMoe resource configurations differ across EP ranks")
         return all(capabilities)
 
     def close(self) -> None:

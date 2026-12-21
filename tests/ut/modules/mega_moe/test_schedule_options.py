@@ -229,6 +229,7 @@ def test_phase_schedule_requires_ep_agreement():
     phase = PhaseScheduleOptions(vector=VectorScheduleOptions(comm_aiv_work_sharing="swiglu_grad_quant"))
 
     def gather(reports: list, value: tuple, **_kwargs: object) -> None:
+        """Make one peer omit the phase override."""
         manifest, has_ub, failure = value
         fields = manifest[-1][0]
         assert fields.count(phase) == 1
@@ -726,12 +727,11 @@ def test_routed_priority_is_effective_for_mxfp8_pull_input_replay(
         layer.close()
 
 
-@pytest.mark.parametrize('options', [MegaMoeSchedulerOptions(lowering='compact'),
-                                    MegaMoeSchedulerOptions(batch_experts=True),
+@pytest.mark.parametrize('options', [MegaMoeSchedulerOptions(batch_experts=True),
                                     MegaMoeSchedulerOptions(nominal_schedule=True)])
 def test_mx_rejects_unsupported_lowering_at_construction(options):
     """Reject unsupported MX lowering before device binding."""
-    with pytest.raises(ValueError, match='dense per-expert lowering'):
+    with pytest.raises(ValueError, match='without nominal scheduling or batching'):
         MegaMoeExperts(hidden_size=64, intermediate_size=64, num_experts=4, top_k=2,
                        precision='mxfp8', tuning_options=MegaMoeTuningOptions(scheduler=options))
 
@@ -747,7 +747,7 @@ def test_arch22_rejects_ineffective_explicit_options():
 
 @pytest.mark.parametrize("compact_pull", [False, True])
 def test_arch22_compact_get_descriptors_require_bound_pull_support(compact_pull):
-    """Use runtime GET rows only for the qualified ascend910_93 Pull schedule."""
+    """Use runtime GET rows only for a qualified runtime-row backend."""
     spec = MegaMoeSpec(4096, 5120, 1792, 192, 8, None, 8192, 32, None, 0, 24,
                        dispatch_mode="pull", compact_pull=compact_pull)
     _, forward, _, backward = _build_runtime_artifacts(spec)
@@ -881,7 +881,8 @@ def test_mxfp8_backward_policies_prioritize_combine_producers(policy, local_expe
     plan = explain_schedule(cfg)
     stages = plan['schedule']['template_stages' if runtime.wave_descriptor else 'stages']
 
-    def task_id(stage, expert, lane=0):
+    def task_id(stage: str, expert: int, lane: int = 0) -> int:
+        """Locate one expert worker within a stage."""
         start, count = stages[stage]
         return start + expert * (count // local_experts) + lane
 
@@ -905,6 +906,11 @@ def test_mxfp8_backward_policies_prioritize_combine_producers(policy, local_expe
         assert struct.unpack_from('<12I', runtime.wave_descriptor)[6:] == tuple(stages[role][0] for role in roles)
         return
 
+    _check_weight_join(cfg, plan, local_experts, task_id, spec.num_cube_cores, policy)
+
+
+def _check_weight_join(cfg, plan, local_experts, task_id, cores, policy):
+    """Check the dX join event and its per-lane dW consumers."""
     joins = [cfg.all_tasks[tid] for tid, task in plan['tasks'].items()
              if task['type'] == TaskType.TASK_BEGIN_TASK_GRAPH]
     assert [task.dependent_event for task in joins] == [cfg.all_tasks[task_id('dx', expert)].trigger_event
@@ -913,6 +919,18 @@ def test_mxfp8_backward_policies_prioritize_combine_producers(policy, local_expe
     assert all(task.trigger_event == join_event for task in joins)
     assert cfg.all_event_num_triggers[join_event] == local_experts
 
+    expected = _projection_order(policy, local_experts)
+    for stage in ('dw_down', 'dw_up'):
+        for expert in range(local_experts):
+            expected.append((stage, expert))
+            assert all(cfg.all_tasks[task_id(stage, expert, lane)].dependent_event == join_event
+                       for lane in range(cores))
+    for lane, queue in enumerate(plan['queues'][:cores]):
+        assert queue['tasks'] == [task_id(stage, expert, lane) for stage, expert in expected]
+
+
+def _projection_order(policy, local_experts):
+    """Build the expected routed projection order before the dW join."""
     expected = []
     if policy == 'builder_order':
         expected.extend((stage, expert) for stage in ('da', 'dx')
@@ -923,13 +941,7 @@ def test_mxfp8_backward_policies_prioritize_combine_producers(policy, local_expe
             if expert + 1 < local_experts:
                 expected.append(('da', expert + 1))
             expected.append(('dx', expert))
-    for stage in ('dw_down', 'dw_up'):
-        for expert in range(local_experts):
-            expected.append((stage, expert))
-            assert all(cfg.all_tasks[task_id(stage, expert, lane)].dependent_event == join_event
-                       for lane in range(spec.num_cube_cores))
-    for lane, queue in enumerate(plan['queues'][:spec.num_cube_cores]):
-        assert queue['tasks'] == [task_id(stage, expert, lane) for stage, expert in expected]
+    return expected
 
 
 @pytest.mark.parametrize('lookahead', [0, 1, 8, 37, 256])

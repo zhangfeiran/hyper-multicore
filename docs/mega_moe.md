@@ -530,7 +530,7 @@ Combine 始终使用 PUT。可省略 `tokens_per_expert`。若提供，
 | `dispatch_mode` | `None` | 可选 `"pull"` 或 `"push"`。基础值为 Pull，`aiv_bound` 或 HotReplica 默认 Push |
 | `initial_capacity_factor` | `None` | 初始容量倍数，Pull 源数据默认 1.0，Push 接收默认 1.25 |
 | `capacity_growth_factor` | `None` | 容量增长倍数，默认 1.25。两个倍数均支持有限且不小于 1 的数值 |
-| `dispatch_split`、`combine_split` | `4096` | 通信分片行数，须为 128 的正整数倍。Ascend 950PR&950DT系列产品上符合自动编排条件的 BF16 MTE Pull 会按容量调整值为 128 的分片设置 |
+| `dispatch_split`、`combine_split` | `4096` | 固定通信分片行数，须为 128 的正整数倍。紧凑调度会根据队列归属和工作核数调整实际分片 |
 | `route_mode` | `"exact"` | 路由计数策略。可选 `"bounded_device"`，适用范围见[设备路由](#设备路由) |
 | `fuse_route_metadata` | `None` | 仅 `aiv_bound` 在有界索引 Dispatch 上默认开启，见[前向路由准备融合](#前向路由准备融合) |
 | `device_route_token_bound` | `None` | 有界索引 Dispatch 每个来源的 token 上界，不等长时必填，MXFP8 有界 HotReplica 必填 |
@@ -550,7 +550,7 @@ Combine 始终使用 PUT。可省略 `tokens_per_expert`。若提供，
 | --- | --- | --- |
 | `policy` | `None` | 自动选择。Ascend 950PR&950DT系列产品可指定 `"builder_order"`、`"two_expert_pipeline"`，MXFP8 UDMA Pull 或 MXFP8 索引 Push 可选择 `"token_wave"` |
 | `queue_ready_lookahead` | `8` | 就绪查看范围，支持 1 至 256。Token Wave 使用自身的设备窗口，未提前列量化的整专家路由优先使用窗口 8 |
-| `lowering` | `"auto"` | 可指定 `"dense"`，Atlas A2/A3系列产品上满足条件的 BF16 路径可指定 `"compact"` |
+| `lowering` | `"auto"` | 整专家调度支持 `"auto"`、`"dense"` 和 `"compact"`。Token Wave 使用 `"auto"` |
 | `batch_experts`、`nominal_schedule` | `None` | Atlas A2/A3系列产品上 BF16 路径的实验选项。后者要求紧凑调度 |
 | `priority` | `MegaMoePriorityOptions()` | 配置共享专家和路由专家的[调度优先级](#专家调度优先级) |
 | `early_replay_quant_experts` | `None` | 基础值为 0，`aiv_bound` 在满足下述条件时取 2 |
@@ -601,10 +601,14 @@ tuning = MegaMoeTuningOptions(scheduler=scheduler)
 
 创建 `MegaMoeExperts` 时传入 `tuning_options=tuning`。
 
-在 Atlas A2/A3系列产品的 BF16 Push 路径上，可选 Compact、Nominal 及专家批处理为小任务降低调度开销。
-Compact 适用于中间维度小于 2048 且满足压缩条件的配置。Nominal 使用名义平均负载选择并行度，
-热点负载应单独验证。专家批处理合并同阶段的 GMM 调度。Ascend 950PR&950DT系列产品使用逐专家 Dense，
-MXFP8 可在满足条件时显式启用 Token Wave。
+整专家调度默认用 `"auto"`，根据工作核数、专家数和通信方式选择任务粒度。
+`"dense"` 保留配置的固定分片。`"compact"` 跳过性能门槛，共享队列按实际行数分工，
+显式队列按通信任务的归属合并分片。共享队列的 Pull 需要所选后端支持按实际行数读取。
+不同负载的收益可能不同，可以在同一输入上对比三种设置。
+详细规则见[队列与通信进展](design/mega_moe_design.md#队列与通信进展)。
+
+在 Atlas A2/A3系列产品的 BF16 路径上，Nominal 使用名义平均负载选择并行度，
+热点负载应单独验证。专家批处理合并同阶段的 GMM 调度。下面以 Push 为例。
 
 ```python
 from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions

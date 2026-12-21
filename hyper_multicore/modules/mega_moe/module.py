@@ -77,11 +77,25 @@ def _resolve_ep_size(ep_group: Any | None) -> int:
     return 1
 
 
+def _shared_preparation(resources, hidden_flat, shared_tilings):
+    """Choose preparation callbacks after validating the shared tilings."""
+    prepare_execution = None
+    prepare_local = None
+    # A replica graph needs the physical slot count selected by prepare_route.
+    if shared_tilings is not None and not resources.spec.device_replica_planner:
+        bounded = resources.spec.route_mode == "bounded_device"
+        indexed_pull = resources.spec.fuse_token_permute and resources.spec.dispatch_mode == "pull"
+        if bounded or indexed_pull:
+            prepare_execution = partial(resources.prepare_forward, shared_tilings=shared_tilings)
+        if bounded:
+            prepare_local = partial(resources.prepare_bounded_shared, hidden_flat, shared_tilings)
+    return prepare_execution, prepare_local
+
+
 def _validate_precision_schedule(precision, scheduler):
     """Check precision-specific scheduling constraints."""
-    if precision == "mxfp8" and (scheduler.batch_experts or scheduler.nominal_schedule
-                                 or scheduler.lowering == "compact"):
-        raise ValueError("MXFP8 requires dense per-expert lowering")
+    if precision == "mxfp8" and (scheduler.batch_experts or scheduler.nominal_schedule):
+        raise ValueError("MXFP8 requires per-expert queues without nominal scheduling or batching")
     if (precision != "mxfp8" and scheduler.backward is not None
             and scheduler.backward.vector.comm_aiv_work_sharing == "swiglu_grad_quant"):
         raise ValueError("Vector swiglu_grad_quant requires MXFP8 backward")
@@ -123,6 +137,11 @@ def _validate_expert_options(precision, numerics_options, tuning_options):
     return numerics, tuning
 
 
+def _token_wave(tuning):
+    """Read the wave policy before validating the full schedule."""
+    return isinstance(tuning.scheduler, MegaMoeSchedulerOptions) and tuning.scheduler.policy == TOKEN_WAVE
+
+
 def _resolve_expert_options(precision, activation, numerics_options, tuning_options, preset, recompute, *, shared):
     """Validate options that bind numerical semantics and scheduling for the module."""
     numerics, tuning = _validate_expert_options(precision, numerics_options, tuning_options)
@@ -131,8 +150,7 @@ def _resolve_expert_options(precision, activation, numerics_options, tuning_opti
     replica = tuning.expert_placement is not None
     if replica and not _supports_indexed_replica(tuning):
         indexed = False
-    wave = isinstance(tuning.scheduler, MegaMoeSchedulerOptions) and tuning.scheduler.policy == TOKEN_WAVE
-    defaults = resolve_preset(preset, indexed=indexed, whole_expert=not wave)
+    defaults = resolve_preset(preset, indexed=indexed, whole_expert=not _token_wave(tuning))
     tuning = apply_tuning_defaults(tuning, defaults.tuning_options, replay=recompute.permute)
     if replica:
         # preset=None and Token Wave inherit BF16 unless the caller explicitly requests MXFP8.
@@ -934,16 +952,7 @@ class MegaMoeExperts(MulticoreModule):
                     self._reject_fused_input(hidden_flat, error)
                     raise
                 tiling_error = error
-        prepare_execution = None
-        prepare_local = None
-        # A replica graph needs the physical slot count selected by prepare_route.
-        if shared_tilings is not None and not resources.spec.device_replica_planner:
-            bounded = resources.spec.route_mode == "bounded_device"
-            indexed_pull = resources.spec.fuse_token_permute and resources.spec.dispatch_mode == "pull"
-            if bounded or indexed_pull:
-                prepare_execution = partial(resources.prepare_forward, shared_tilings=shared_tilings)
-            if bounded:
-                prepare_local = partial(resources.prepare_bounded_shared, hidden_flat, shared_tilings)
+        prepare_execution, prepare_local = _shared_preparation(resources, hidden_flat, shared_tilings)
         if framework_callbacks:
             shared["framework_callbacks"] = framework_callbacks
         with prepare_expert_invocation(

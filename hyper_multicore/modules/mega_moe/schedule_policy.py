@@ -17,45 +17,127 @@ import math
 from collections import Counter, defaultdict
 
 from typing import Any
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from hyper_multicore.tasks.gmm import GroupedMatmulTaskMode
 from hyper_multicore.scheduler.config import RuntimeConfigC, TaskSplitValue, TaskType
 from hyper_multicore.tasks.activation import ACTIVATION_TASK_TYPES
 from hyper_multicore.scheduler.graph import ComputeGraph, OpType
 from hyper_multicore.scheduler.worker_queues import install_strided_worker_queues
+from .spec import MegaMoeSpec, _COMMUNICATION_SPLIT, _align_capacity
 
 
-def compact_graph(graph: ComputeGraph, topology: TaskSplitValue, workers: int, nominal: bool = False) -> bool:
-    """Partition actual device-side rows across bounded persistent lanes."""
-    operators = graph.topological_sort()
-    original = 0
-    compact = 0
-    for op in operators:
-        if op.op_type == OpType.ALLTOALL:
-            original += topology.all_expert_num * (topology.per_expert_seq_to_other // op.split_value)
-            compact += topology.all_expert_num * min(max(1, math.ceil(workers / topology.ep)),
-                                                    topology.per_expert_seq_to_other // op.split_value)
+_PIPELINE_EXPERTS = 2
+
+
+def _use_worker_grid(spec: MegaMoeSpec, workers: int) -> bool:
+    """Budget one round of independent slots for each expert in the two-expert pipeline."""
+    if spec.lowering != "auto":
+        return spec.lowering == "compact"
+    return spec.num_experts >= _PIPELINE_EXPERTS * workers
+
+
+def _fixed_pull_fallback(spec: MegaMoeSpec) -> MegaMoeSpec:
+    """Preserve BF16's existing automatic MTE Pull coarsening on small queues."""
+    if not (spec.auto_tokens and spec.precision == "bf16" and spec.dispatch_mode == "pull"
+            and spec.transport_engine == "mte"):
+        return spec
+    fragments = max(4, 2 * spec.num_cube_cores // spec.ep_size)
+    split = min(_align_capacity(math.ceil(spec.plan_tokens / fragments)), 8 * _COMMUNICATION_SPLIT)
+    return replace(
+        spec,
+        dispatch_split=split if spec.dispatch_split == _COMMUNICATION_SPLIT else spec.dispatch_split,
+        combine_split=split if spec.combine_split == _COMMUNICATION_SPLIT else spec.combine_split,
+    )
+
+
+def fixed_transfer_spec(spec: MegaMoeSpec) -> MegaMoeSpec:
+    """Bound whole-expert fixed-row grids without changing the selected route or queue owners."""
+    workers = spec.num_cube_cores
+    if spec.compute_split is not None or spec.lowering == "dense":
+        return spec
+    if not _use_worker_grid(spec, workers):
+        return _fixed_pull_fallback(spec)
+    # Each remote PUT and each UDMA peer has a single queue owner. Only MTE
+    # reads (and local copies) have independent workers for the same peer.
+    lanes = max(1, workers // spec.ep_size)
+    parallel_read = spec.dispatch_mode == "pull" and spec.transport_engine == "mte"
+    parallel_rows = _align_capacity(math.ceil(spec.plan_tokens / lanes))
+    serial_rows = _align_capacity(spec.plan_tokens)
+    return replace(
+        spec,
+        dispatch_split=parallel_rows if parallel_read or spec.ep_size == 1 else serial_rows,
+        combine_split=parallel_rows if spec.ep_size == 1 else serial_rows,
+    )
+
+
+def _runtime_width(spec: MegaMoeSpec, workers: int) -> int:
+    """Size one expert's communication round, independently of the fixed transfer granularity."""
+    if spec.nominal_schedule or spec.batch_experts:
+        return 0
+    if not _use_worker_grid(spec, workers):
+        return 0
+    # Cap fan-out by the mean routed blocks per worker over the lookahead.
+    # This estimate only sizes the grid. Each lane drains its actual rows.
+    tiles = math.ceil(spec.plan_tokens / spec.swiglu_split)
+    full = min(tiles, math.ceil(workers / spec.ep_size))
+    blocks = math.ceil(spec.plan_tokens * spec.top_k / (workers * spec.swiglu_split))
+    width = min(full, _PIPELINE_EXPERTS * blocks)
+    # An underfilled round should at least remove transfer fragments. Otherwise
+    # keep the split-based estimate, which can still save activation descriptors.
+    fragments = math.ceil(spec.plan_tokens / min(spec.dispatch_split, spec.combine_split))
+    if spec.lowering == "auto" and fragments <= width < full:
+        return 0
+    return width
+
+
+def _partitions(graph, spec, workers, width, explicit_queues):
+    """Return each persistent operator with its lane and descriptor counts."""
+    activation_width = min(workers, width * spec.ep_size) if width else workers
+    partitions = []
+    original = compact = 0
+    for op in graph.topological_sort():
+        if op.op_type == OpType.ALLTOALL and not explicit_queues:
+            groups = spec.num_experts
+            tiles = math.ceil(spec.plan_tokens / op.split_value)
+            lanes = width or min(math.ceil(workers / spec.ep_size), tiles)
         elif op.op_type in ACTIVATION_TASK_TYPES:
-            original += topology.single_rank_expert_num * (topology.per_expert_seq // op.split_value)
-            compact += topology.single_rank_expert_num * min(workers, topology.per_expert_seq // op.split_value)
-    # Persistent partitions add loop and pipeline overhead; small graphs retain the dense path.
-    if not nominal and original < 4 * compact:
-        return False
-    for op in operators:
-        if op.op_type == OpType.ALLTOALL:
-            lanes = min(math.ceil(workers / topology.ep), topology.per_expert_seq_to_other // op.split_value)
-            groups = topology.all_expert_num
-        elif op.op_type in ACTIVATION_TASK_TYPES:
-            lanes = min(workers, topology.per_expert_seq // op.split_value)
-            groups = topology.single_rank_expert_num
+            groups = spec.local_experts
+            tiles = math.ceil(spec.ep_size * spec.plan_tokens / op.split_value)
+            lanes = min(activation_width, tiles)
         else:
             continue
-        op.compact_lanes = max(1, lanes)
-        if nominal:
-            nominal_tiles = math.ceil(topology.per_rank_seq / (groups * op.split_value))
-            op.compact_lanes = min(op.compact_lanes, max(1, nominal_tiles))
-        op.split_spec.task_num_fn = lambda unused, n=groups * op.compact_lanes: n
+        if spec.nominal_schedule:
+            lanes = min(lanes, math.ceil(spec.plan_tokens * spec.top_k / (groups * op.split_value)))
+        original += groups * tiles
+        compact += groups * lanes
+        partitions.append((op, lanes, groups * lanes))
+    return partitions, original, compact
+
+
+def _needs_savings(spec, explicit_queues, width):
+    """Only automatic split-based grids require a compression estimate."""
+    return not explicit_queues and not width and not spec.nominal_schedule and spec.lowering == "auto"
+
+
+def compact_graph(graph: ComputeGraph, spec: MegaMoeSpec, *, explicit_queues: bool) -> bool:
+    """Bind persistent lanes before event counts are emitted for either direction."""
+    if spec.lowering == "dense":
+        return False
+    workers = spec.num_cube_cores if explicit_queues else 2 * spec.num_cube_cores
+    if explicit_queues:
+        if not _use_worker_grid(spec, workers):
+            return False
+    elif spec.dispatch_mode == "pull" and not spec.compact_pull:
+        return False
+    width = 0 if explicit_queues else _runtime_width(spec, workers)
+    partitions, original, compact = _partitions(graph, spec, workers, width, explicit_queues)
+    # Keep the descriptor-saving fallback for small and batched shared queues.
+    if _needs_savings(spec, explicit_queues, width) and original < 4 * compact:
+        return False
+    for op, lanes, count in partitions:
+        op.compact_lanes = lanes
+        op.split_spec.task_num_fn = lambda unused, n=count: n
     return True
 
 

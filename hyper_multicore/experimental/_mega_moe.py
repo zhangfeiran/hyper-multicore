@@ -111,9 +111,10 @@ class MegaMoeSchedulerOptions:
             per-expert pipeline ordering. ``None`` is equivalent to ``False``.
         nominal_schedule: On NPU_ARCH=2201 BF16 compact, ``True`` limits the lane count
             using nominal rows per group. ``None`` is equivalent to ``False``.
-        lowering: ``"auto"`` selects compact for eligible NPU_ARCH=2201 BF16 plans;
-            ``"dense"`` uses fixed partitions and ``"compact"`` requires eligibility.
-            On NPU_ARCH=3510, both precisions use dense lowering.
+        lowering: ``"auto"`` selects a partition from the worker budget and route capacity.
+            ``"dense"`` preserves the configured tile sizes. ``"compact"`` requests
+            runtime rows on shared queues or owner-aware fixed tiles on explicit queues.
+            Token Wave uses its own partition and requires ``"auto"``.
         priority: Shared and routed expert scheduling options.
         early_replay_quant_experts: Number of local routed experts whose restored X columns
             are quantized immediately after their SwiGLU gradient tasks in each
@@ -158,8 +159,9 @@ class MegaMoeTuningOptions:
         capacity_growth_factor: Growth multiplier for source tokens and the Push
             receive reservation. ``None`` selects 1.25; 1.0 grows to the aligned demand. Explicit
             factors must be finite numbers at least 1, excluding bool.
-        dispatch_split: Dispatch tile rows in forward and backward; a positive
-            integer multiple of 128, excluding bool. Defaults to 4096.
+        dispatch_split: Fixed Dispatch tile rows in forward and backward. A positive
+            integer multiple of 128, excluding bool. Defaults to 4096. Compact
+            lowering resolves the effective tile sizes when building the plan.
         combine_split: Combine tile rows, with the same constraints and default as dispatch.
         scheduler: Optional per-instance math scheduling and lowering options.
         compute_split: Token rows per compute tile. ``"token_wave"`` accepts 256

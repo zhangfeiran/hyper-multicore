@@ -28,6 +28,7 @@ from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from hyper_multicore.scheduler.worker_queues import SPLIT_QUEUE_LAYOUT
 from ...resources import _MegaMoeExecutionResources
 from ...schedule import TWO_EXPERT_PIPELINE
+from ...schedule_policy import fixed_transfer_spec
 from ...transport import require_queue_backend
 from .diagnostics import prepare_mx_diagnostics
 from .execution import MXFP8Execution, _ForwardBuffers, _prepare_forward_buffers, prepare_shared_forward_buffers
@@ -299,7 +300,7 @@ class Resources(_MXResources):
         if plan is not None:
             self._plans.move_to_end(key)
             return plan
-        spec = self._plan_spec(coverage, capacity) if plan is None else plan.spec
+        spec = fixed_transfer_spec(self._plan_spec(coverage, capacity))
         fuse_expert_replay = (spec.recompute.permute and spec.compute_split is None
                               and (spec.dispatch_mode == 'pull' or spec.fuse_token_permute))
         fuse_wave_replay = uses_wave_input_replay(spec)
