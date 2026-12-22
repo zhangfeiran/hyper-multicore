@@ -22,11 +22,12 @@ struct SituGluTilingData {
   int64_t activateLeft;
 };
 using SituGluGradTilingData = SituGluTilingData;
-#include "../../situ_glu/situ_glu.hpp"
-#include "../../situ_glu_grad/situ_glu_grad.hpp"
+#include "soft_situ_glu.hpp"
+#include "soft_situ_glu_grad.hpp"
 
 namespace MulticoreRuntime {
-// The host serializes exactly two little-endian FP32 values per activation plan.
+// Temporary 106B soft-limit SiTU-GLU parameters: beta = gate threshold/delta,
+// linearBeta = up threshold/delta. The host still serializes two FP32 values.
 struct SituParameters {
   float beta;
   float linearBeta;

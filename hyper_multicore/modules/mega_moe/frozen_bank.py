@@ -63,6 +63,7 @@ class FrozenBankJoint(MegaMoeExperts):
         super().__init__(hidden_size=gen_executor.hidden_size, intermediate_size=gen_executor.intermediate_size,
                          num_experts=2 * gen_executor.num_experts, top_k=gen_executor.top_k,
                          ep_group=gen_executor._ep_group,
+                         activation=gen_executor.activation,
                          numerics_options=MegaMoeNumericsOptions(partial_weight_grad_dtype=partial_dtype),
                          tuning_options=MegaMoeTuningOptions(dispatch_mode="push", expert_placement=HotReplicaPlanner()))
         self.bank_home = gen_executor.num_experts // gen_executor.ep_size
