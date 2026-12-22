@@ -60,6 +60,7 @@ def prepare_activation_tiling(parameters: SwiGLUParameters | SiTUGLUParameters, 
                               rows_per_task: int, intermediate_size: int, num_cube_cores: int) -> bytes:
     """Build the activation payload for the active workers in the online plan."""
     if isinstance(parameters, SiTUGLUParameters):
+        # Temporary 106B soft-limit variant: packed as (gate_threshold, up_threshold).
         parameters.validate_bf16()
         if intermediate_size % 16:
             raise ValueError("SiTUGLU intermediate_size must be a multiple of 16")

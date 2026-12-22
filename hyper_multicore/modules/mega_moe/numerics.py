@@ -67,9 +67,11 @@ def validate_mxfp8_activation(activation: SwiGLUParameters) -> None:
 
 @dataclass(frozen=True, kw_only=True)  # pylint: disable=unexpected-keyword-arg
 class SiTUGLUParameters:
-    """SiTUGLU parameters; nonpositive linear_beta disables up-branch tanh.
+    """Temporary 106B post8 soft-limit SiTU-GLU parameters.
 
-    Describes the algorithm only. Execution requires an available backend.
+    The modified post8 BF16 backend implements SG(g)=silu(soft_limit(g,beta,beta))
+    and up'=soft_limit(up,linear_beta,linear_beta) when linear_beta>0; nonpositive
+    linear_beta leaves the up branch unclipped.
     """
 
     beta: float
