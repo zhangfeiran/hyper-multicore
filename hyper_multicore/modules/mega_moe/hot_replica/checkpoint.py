@@ -61,6 +61,7 @@ class ReplayRecord:
     routers: tuple[_RouterSelection, ...] = ()
     executor: Any = None
     source_rows: int = 0
+    replay_key: object | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -204,6 +205,8 @@ def route_record(owner: Any, executor: Any = None) -> tuple[ReplayRecord | None,
     scope.pending_routers.clear()
     if not scope.replay:
         record = ReplayRecord(owner, routers=routers, executor=executor if scope.reuse_forward_routers else None)
+        if scope.non_reentrant and executor is not None:
+            record.replay_key = object()
         scope.records.append(record)
         return record, False
     index = scope.cursor
@@ -216,7 +219,8 @@ def route_record(owner: Any, executor: Any = None) -> tuple[ReplayRecord | None,
         ):
             raise RuntimeError("Checkpoint replay reached a different joint expert invocation")
         # Reuse the saved tensors while keeping each replay's agreement local to that invocation.
-        return replace(record), True
+        # Another call in the same checkpoint may reuse the workspace before backward.
+        return replace(record, replay_key=record.replay_key if len(scope.records) == 1 else None), True
     return None, True
 
 

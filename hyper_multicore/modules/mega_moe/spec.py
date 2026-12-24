@@ -73,6 +73,7 @@ class MegaMoeSpec:
     recompute_gmm1: bool = False
     recompute_gmm2: bool = False
     activation_policy: MegaMoeActivationPolicy = DEFAULT_ACTIVATION_POLICY
+    joint_replay_buffers: bool = False
 
     @property
     def dynamic_tokens(self) -> bool:
@@ -260,4 +261,5 @@ def bind_mega_moe_spec(
         recompute_gmm1=specification.get("recompute_gmm1", False),
         recompute_gmm2=specification.get("recompute_gmm2", False),
         activation_policy=specification.get("activation_policy", DEFAULT_ACTIVATION_POLICY),
+        joint_replay_buffers=specification.get("joint_replay_buffers", False),
     )

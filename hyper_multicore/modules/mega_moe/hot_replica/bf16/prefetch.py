@@ -32,7 +32,7 @@ class PendingWire:
         self.gathered.record_stream(stream)
         if self.inverse is not None:
             self.inverse.record_stream(stream)
-        return placement.wire_cache.read_staged(self.host, spec, stream)
+        return placement.wire_cache.read_staged(self.host, self.ready, spec, stream)
 
 
 def _control_stream(resources, device):
@@ -47,13 +47,18 @@ def _control_stream(resources, device):
     return control
 
 
-def _gather_to_host(payload, spec, control, inverse=None):
+def _gather_to_host(payload, spec, control, inverse=None, *, wire_cache=None):
     gathered, work = _start_dynamic_gather(payload, spec)
     if work is not None:
         work.wait()
-    host = torch.empty(gathered.shape, dtype=gathered.dtype, device="cpu", pin_memory=True)
+    if wire_cache is None:
+        host = torch.empty(gathered.shape, dtype=gathered.dtype, device="cpu", pin_memory=True)
+        ready = torch.npu.Event()
+    else:
+        host, ready = wire_cache.acquire_readback(gathered)
     host.copy_(gathered, non_blocking=True)
-    return PendingWire(payload, gathered, work, host, control.record_event(), inverse)
+    ready.record(control)
+    return PendingWire(payload, gathered, work, host, ready, inverse)
 
 
 def start_replay_vote(record, hidden, ids, probs, counts, resources, mask):
@@ -92,4 +97,4 @@ def start_wire(hidden, ids, probs, counts, resources, mask):
         if within_limit and _can_fuse_count(hidden, spec, counts):
             inverse, counts = _count_and_inverse(hidden, ids, spec)
         _, payload, _ = _dynamic_route_payload(hidden, flat, spec, counts, mask)
-        return _gather_to_host(payload, spec, control, inverse)
+        return _gather_to_host(payload, spec, control, inverse, wire_cache=resources.placement.wire_cache)

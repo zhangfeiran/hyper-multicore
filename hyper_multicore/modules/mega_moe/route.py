@@ -391,6 +391,17 @@ def _unpack_route_offsets(
     return rows if spec.hidden_size == 1 else replace(rows, _elements=(spec.hidden_size, describe(1)))
 
 
+def _packed_route_metadata(
+    table: torch.Tensor, spec: MegaMoeSpec, capacity: int,
+) -> RouteMetadata | None:
+    """Use the native offset kernel only when the full physical table fits."""
+    ub = _packed_route_ub(table, spec)
+    if ub is None:
+        return None
+    offsets, sizes = multicore_ops.route_offsets(table, spec.rank_id, ub, spec.hidden_size)
+    return _unpack_route_offsets(offsets, sizes, spec, capacity)
+
+
 def _compute_route_metadata(
     counts: torch.Tensor,
     counts_by_source: torch.Tensor,
@@ -399,10 +410,9 @@ def _compute_route_metadata(
     expert_capacity: int,
 ) -> RouteMetadata:
     """Build exact element offsets without padding or route truncation."""
-    ub = _packed_route_ub(counts_by_source, spec)
-    if ub is not None:
-        offsets, sizes = multicore_ops.route_offsets(counts_by_source, spec.rank_id, ub, spec.hidden_size)
-        return _unpack_route_offsets(offsets, sizes, spec, expert_capacity)
+    packed = _packed_route_metadata(counts_by_source, spec, expert_capacity)
+    if packed is not None:
+        return packed
 
     if received_counts is None:
         start = spec.rank_id * spec.local_experts
@@ -539,13 +549,19 @@ class PlacementWire:
     summary: _RouteSummary
     source_rows: list[int]
     stream: Any
+    expert_loads: np.ndarray
     metadata: RouteMetadata | None = None
 
-    def ordinary_metadata(self, spec: MegaMoeSpec, hidden: torch.Tensor) -> RouteMetadata:
+    def ordinary_metadata(self, spec: MegaMoeSpec, hidden: torch.Tensor, gathered: torch.Tensor) -> RouteMetadata:
         """Build the home descriptors when placement selects the original route."""
         if self.metadata is None:
-            metadata = _host_count_metadata(self.wire[:, 3:], spec, self.summary.capacity, hidden.device)
-            self.metadata = replace(metadata, local_num_tokens=hidden.shape[0], plan_tokens=self.summary.plan_tokens)
+            # Skip the three control words in each source row without copying the wire.
+            metadata = _packed_route_metadata(gathered[:, 3:], spec, self.summary.capacity)
+            if metadata is None:
+                metadata = _host_count_metadata(self.wire[:, 3:], spec, self.summary.capacity, hidden.device)
+            self.metadata = metadata.with_active_experts(
+                self.summary.all_experts_active, hidden.shape[0], self.summary.plan_tokens,
+            )
         return self.metadata
 
 
@@ -570,23 +586,38 @@ class PlacementWireCache:
         with self.lock:
             return self._publish(self._read_host(payload, stream), spec, stream)
 
-    def read_staged(self, host: torch.Tensor, spec: MegaMoeSpec, stream: Any) -> PlacementWire:
-        """Consume an already synchronized count readback on the compute stream."""
+    def acquire_readback(self, payload: torch.Tensor) -> tuple[torch.Tensor, Any]:
+        """Remove staging from the cache while the control stream owns it."""
         with self.lock:
-            return self._publish(host.numpy(), spec, stream)
+            staged, self.readback = self.readback, None
+        return self._readback_pair(payload, staged)
+
+    @staticmethod
+    def _readback_pair(payload, staged):
+        """Allocate pinned storage and a completion event only on a cache miss."""
+        if staged is None or staged[0].shape != payload.shape or staged[0].dtype != payload.dtype:
+            return torch.empty(payload.shape, dtype=payload.dtype, device="cpu", pin_memory=True), torch.npu.Event()
+        return staged
+
+    def read_staged(self, host: torch.Tensor, ready: Any, spec: MegaMoeSpec, stream: Any) -> PlacementWire:
+        """Recycle synchronized staging only after the snapshot owns its count data."""
+        with self.lock:
+            snapshot = self._publish(host.numpy(), spec, stream)
+            self.readback = host, ready
+            return snapshot
 
     def _publish(self, wire: np.ndarray, spec: MegaMoeSpec, stream: Any) -> PlacementWire:
         previous = self.snapshot
         if previous is not None and previous.stream == stream and np.array_equal(previous.wire, wire):
             return previous
         counts = wire[:, 3:]
-        loads = counts.reshape(spec.ep_size, spec.ep_size, spec.local_experts).sum(axis=(0, 2), dtype=np.int64)
-        start = spec.rank_id * spec.local_experts
-        active = bool(counts[:, start:start + spec.local_experts].sum(axis=0, dtype=np.int64).min() > 0)
+        totals = counts.sum(axis=0, dtype=np.int64).reshape(spec.ep_size, spec.local_experts)
+        loads = totals.sum(axis=1)
+        active = bool(totals[spec.rank_id].min() > 0)
         rows = np.column_stack((wire[:, :3], counts.sum(1, dtype=np.int64), counts.min(1),
                                 counts.max(1), loads)).tolist()
         summary = _summarize_dynamic_rows(rows, spec, all_experts_active=active)
-        self.snapshot = PlacementWire(wire.copy(), summary, [row[3] for row in rows], stream)
+        self.snapshot = PlacementWire(wire.copy(), summary, [row[3] for row in rows], stream, totals)
         return self.snapshot
 
     def _read_host(self, payload: torch.Tensor, stream: Any) -> np.ndarray:
@@ -594,12 +625,8 @@ class PlacementWireCache:
         if (stream is None or payload.device.type != "npu"
                 or payload.numel() * payload.element_size() > _PLACEMENT_WIRE_MAX_BYTES):
             return payload.cpu().numpy()
-        staged = self.readback
-        if staged is None or staged[0].shape != payload.shape or staged[0].dtype != payload.dtype:
-            staged = (torch.empty(payload.shape, dtype=payload.dtype, device="cpu", pin_memory=True),
-                      torch.npu.Event())
-            self.readback = staged
-        host, ready = staged
+        self.readback = self._readback_pair(payload, self.readback)
+        host, ready = self.readback
         with torch.npu.stream(stream):
             host.copy_(payload, non_blocking=True)
         ready.record(stream)
@@ -1185,7 +1212,7 @@ def _prepare_placed_route(hidden, ids, spec, workspace, permuted, counts, gather
             selected = None
     if selected is None:
         if snapshot is not None:
-            metadata = snapshot.ordinary_metadata(spec, hidden)
+            metadata = snapshot.ordinary_metadata(spec, hidden, gathered)
         prepare_workspace(summary.plan_tokens, summary.maximum)
         permuted = _materialize_route_permutation(hidden, ids, spec, workspace, permuted)
         return _finalize_dynamic_route(
