@@ -192,9 +192,11 @@ def _allocate_forward_intermediates(
 def _supports_inplace_swiglu(spec: Any) -> bool:
     """Only the aligned, unclamped A3 BF16 implementation consumes complete tiles."""
     activation = spec.activation_parameters
+    full_tiles = ((isinstance(activation, SwiGLUParameters) and activation.clamp_limit is None)
+                  or (getattr(activation, "piecewise", False) and spec.intermediate_size == 1408))
     return (spec.architecture == 2201 and spec.dispatch_mode == "push" and not spec.apply_probs_before_fc2
             and spec.route_mode == "bounded_device" and spec.intermediate_size % 32 == 0
-            and isinstance(activation, SwiGLUParameters) and activation.clamp_limit is None)
+            and full_tiles)
 
 
 def _can_reuse_up_proj(ctx, up, grad_output):

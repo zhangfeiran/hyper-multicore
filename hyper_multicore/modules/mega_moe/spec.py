@@ -26,7 +26,8 @@ import torch
 import torch.distributed as dist
 
 from hyper_multicore._core_spec import get_device_core_spec
-from hyper_multicore._loader import query_npu_arch
+from hyper_multicore._loader import query_npu_arch, validate_native_compatibility
+from hyper_multicore._native_manifest import select_shmem_backend
 from hyper_multicore.scheduler.config import ATOMIC_ADD_VALUE_LEN, EVENT_INVALID_ID, align_event_capacity
 from .capabilities import indexed_features
 from .capacity import _DEFAULT_CAPACITY_FACTOR
@@ -305,17 +306,28 @@ def _bind_ep_rank(ep_group, ep_size: int) -> int:
     return rank_id
 
 
+def _validate_situ(activation, specification, architecture):
+    """Require a kernel matching the requested activation before allocating workspaces."""
+    if isinstance(activation, SiTUGLUParameters):
+        if architecture not in (2201, 3510):
+            raise ValueError("SiTUGLU requires NPU_ARCH=2201 or NPU_ARCH=3510")
+        activation.validate_bf16()
+        if activation.piecewise:
+            if architecture != 2201 or specification["intermediate_size"] != 1408:
+                raise ValueError("Packed piecewise SiTU requires A3 and width 1408")
+            _, backend = select_shmem_backend(validate_native_compatibility()["manifest"], architecture)
+            if not backend.get("capabilities", {}).get("piecewise_situ_fp32", False):
+                raise RuntimeError("The loaded kernel lacks piecewise SiTU support")
+        if specification["intermediate_size"] % 16:
+            raise ValueError("SiTUGLU intermediate_size must be a multiple of 16")
+
+
 def _bind_execution_options(specification: Mapping[str, Any], architecture: int):
     """Validate architecture-dependent activation, transport and scheduler choices."""
     forward_schedule = specification.get("forward_schedule")
     backward_schedule = specification.get("backward_schedule")
     activation = specification["activation_parameters"]
-    if isinstance(activation, SiTUGLUParameters):
-        if architecture not in (2201, 3510):
-            raise ValueError("SiTUGLU requires NPU_ARCH=2201 or NPU_ARCH=3510")
-        activation.validate_bf16()
-        if specification["intermediate_size"] % 16:
-            raise ValueError("SiTUGLU intermediate_size must be a multiple of 16")
+    _validate_situ(activation, specification, architecture)
     transport_engine = specification.get("transport_engine", "mte")
     if (architecture == 2201 and transport_engine is None and specification.get("precision") == "bf16"
             and specification.get("fuse_token_permute")):

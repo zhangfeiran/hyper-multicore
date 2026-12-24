@@ -190,3 +190,31 @@ def test_indexed_joint_supports_general_activations(activation, width, expected_
             combined.close()
     finally:
         base.close()
+
+
+def test_piecewise_situ_uses_negative_gate_sentinel():
+    """HY106 piecewise SiTU validates thresholds and encodes negative beta for RunSiTUGlu."""
+    import struct  # pylint: disable=import-outside-toplevel
+
+    with pytest.raises(ValueError, match="4 and 25"):
+        SiTUGLUParameters(beta=2.0, linear_beta=25.0, piecewise=True)
+    act = SiTUGLUParameters(beta=4.0, linear_beta=25.0, piecewise=True)
+    spec = MegaMoeSpec(
+        128, 128, 1408, 8, 1, 1.0, 256, 2, None, 0, 24,
+        graph_kind="staged", architecture=2201, precision="bf16",
+        dispatch_mode="push", transport_engine="mte",
+        fuse_token_permute=True, fuse_token_unpermute=True,
+        apply_probs_before_fc2=False, device_replica_planner=True,
+        indexed_home_experts=4, indexed_joint=True,
+        activation_parameters=act,
+    )
+    for forward in (True, False):
+        runtime = build_mxfp8_runtime(spec, forward=forward, include_shared=False)
+        records = [r for r in runtime.graph.get_op(
+            "swiglu_quant" if forward else "swiglu_grad_quant").fill_config.records
+            if r.task_type in (MX_SWIGLU_TASK, MX_SWIGLU_GRAD_TASK)]
+        assert records
+        for rec in records:
+            assert rec.dense_swiglu_grad == MX_ACTIVATION_SITU_GLU
+            beta, linear_beta = struct.unpack("<ff", struct.pack("<Q", rec.probability_stride))
+            assert beta == -4.0 and linear_beta == 25.0

@@ -69,14 +69,21 @@ def validate_mxfp8_activation(activation: SwiGLUParameters) -> None:
 class SiTUGLUParameters:
     """SiTUGLU parameters; nonpositive linear_beta disables up-branch tanh.
 
-    Describes the algorithm only. Execution requires an available backend.
+    With piecewise=True, clamp each input x to c in [-b, b] and apply
+    c + b * tanh((x - c) / b) before FP32 SiLU and multiplication.
+    This requires the matching packed A3 BF16 backend.
     """
 
     beta: float
     linear_beta: float = 0.0
+    piecewise: bool = False
 
     def __post_init__(self) -> None:
         _check_positive_float32("beta", self.beta)
+        if not isinstance(self.piecewise, bool):
+            raise TypeError("piecewise must be a boolean")
+        if self.piecewise and (self.beta != 4.0 or self.linear_beta != 25.0):
+            raise ValueError("Piecewise SiTU requires gate and up thresholds 4 and 25")
         if not _is_finite_number(self.linear_beta):
             raise ValueError("linear_beta must be a finite number")
         if self.linear_beta > 0:
