@@ -15,6 +15,7 @@
 """Lower logical routing and device placement to one physical exchange for BF16 and MXFP8."""
 
 from abc import ABC, abstractmethod
+from contextvars import ContextVar
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from typing import Any
@@ -41,6 +42,11 @@ _SHARED_GRAD_MASK = 3 << 12
 HOME_PREFIX = 1 << 12
 
 
+# The physical EP workspace is unchanged. This optional invocation limit
+# is also checked by the device planner before a route can be published.
+receive_rows = ContextVar("receive_rows", default=None)
+
+
 class DeviceReplicaRoute:
     """Try ordinary single-guest placement before planning K64 capacity repair."""
 
@@ -65,12 +71,12 @@ class DeviceReplicaRoute:
         self.native_inputs = nodes, edges, ub, spec.max_local_num_tokens, spec.top_k
 
     def prepare(
-        self, gathered: torch.Tensor, rank: int, hidden_size: int, prefix: bool,
+        self, gathered: torch.Tensor, rank: int, hidden_size: int, prefix: bool, *, limit: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Preserve logical source order through both phases of the exchange."""
         nodes, edges, ub, source_cap, top_k = self.native_inputs
         return multicore_ops.capacity_replica_route(
-            gathered, nodes, edges, rank, ub, self.cap, source_cap, top_k, hidden_size,
+            gathered, nodes, edges, rank, ub, self.cap if limit is None else limit, source_cap, top_k, hidden_size,
             self.receive_percent, self.slots, prefix, moon=self.moon,
             preserve_token_order=self.preserve_token_order,
         )
@@ -247,12 +253,16 @@ class DevicePlacement(ABC):
         if spec.route_mode == "exact":
             outputs, bands, sizes = _exact_geometry(planner, gathered, active, bands)
         else:
-            outputs = planner.prepare(gathered, spec.rank_id, spec.hidden_size, bands)
+            limit = receive_rows.get()
+            if limit is not None and (spec.fuse_token_permute or spec.dispatch_mode != "push"
+                                      or not 0 < limit <= spec.max_receive_rows):
+                raise ValueError("Invalid BF16 push receive bound")
+            outputs = planner.prepare(gathered, spec.rank_id, spec.hidden_size, bands, limit=limit)
             if invalid:
                 stream.synchronize()
                 raise RuntimeError("Input exceeds device route limits or has invalid MegaMoe route participation")
             tokens = _route_plan_tokens(spec.device_route_token_bound)
-            sizes = _RouteSummary(active.receive_capacity, tokens, spec.max_receive_rows)
+            sizes = _RouteSummary(limit or active.receive_capacity, tokens, spec.max_receive_rows)
         return active, outputs, bands, sizes
 
     def _publish_permutation(self, hidden, ids, workspace, permuted, push_out):
