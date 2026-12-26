@@ -41,6 +41,7 @@ options = MegaMoeNumericsOptions()
 assert SwiGLUParameters().clamp_limit is None
 assert SwiGLUParameters().clamp_after_silu is False
 assert SiTUGLUParameters(beta=1.0).linear_beta == 0.0
+assert SiTUGLUParameters(beta=1.0).piecewise is False
 assert options.apply_probs_before_fc2 is False
 assert 'torch_npu' not in sys.modules
 assert 'hyper_multicore.modules.mega_moe.module' not in sys.modules

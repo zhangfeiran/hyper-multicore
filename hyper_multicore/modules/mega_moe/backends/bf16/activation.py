@@ -61,10 +61,12 @@ def prepare_activation_tiling(parameters: SwiGLUParameters | SiTUGLUParameters, 
     """Build the activation payload for the active workers in the online plan."""
     if isinstance(parameters, SiTUGLUParameters):
         # Temporary 106B soft-limit variant: packed as (gate_threshold, up_threshold).
+        # Negative beta selects the exact piecewise soft-limit kernel path.
         parameters.validate_bf16()
         if intermediate_size % 16:
             raise ValueError("SiTUGLU intermediate_size must be a multiple of 16")
-        return struct.pack("<ff", parameters.beta, max(0.0, parameters.linear_beta))
+        encoded_beta = -parameters.beta if parameters.piecewise else parameters.beta
+        return struct.pack("<ff", encoded_beta, max(0.0, parameters.linear_beta))
     # SwiGLU reserves a writable tail record per worker.
     build_tiling = get_swiglu_grad_tiling_bytes if backward else get_swiglu_tiling_bytes
     tiling_bytes = build_tiling(rows_per_task, intermediate_size=intermediate_size)
