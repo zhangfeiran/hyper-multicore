@@ -24,10 +24,12 @@ struct SituGluTilingData {
 using SituGluGradTilingData = SituGluTilingData;
 #include "soft_situ_glu.hpp"
 #include "soft_situ_glu_grad.hpp"
+#include "piecewise_situ_glu.hpp"
 
 namespace MulticoreRuntime {
 // Temporary 106B soft-limit SiTU-GLU parameters: beta = gate threshold/delta,
-// linearBeta = up threshold/delta. The host still serializes two FP32 values.
+// linearBeta = up threshold/delta. Negative beta selects the exact piecewise
+// soft-limit kernel path. The host still serializes two FP32 values.
 struct SituParameters {
   float beta;
   float linearBeta;
@@ -42,6 +44,11 @@ __aicore__ inline SituParameters ReadSituParameters(GM_ADDR record) {
 template <bool Backward>
 __aicore__ inline void RunSiTUGlu(GM_ADDR input, GM_ADDR gradient, GM_ADDR output, int64_t rows, int64_t width,
                                   const SituParameters &params) {
+  if (params.beta < 0.0f) {
+    PiecewiseSituGluOps::RunPiecewiseSiTUGlu<Backward>(
+        input, gradient, output, rows, width, params.beta, params.linearBeta);
+    return;
+  }
   constexpr int64_t tilePairs = 2048;
   SituGluTilingData tiling = {1, rows, 2 * width, width > tilePairs, tilePairs, params.beta, params.linearBeta, 1};
   AscendC::TPipe pipe;

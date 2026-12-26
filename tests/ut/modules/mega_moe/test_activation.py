@@ -63,6 +63,21 @@ class TestActivation(TestCase):
             SiTUGLUParameters(beta=1.0, linear_beta=1e-50)
         for value in (0.0, -7.0, -1e39, 2.0):
             self.assertEqual(SiTUGLUParameters(beta=1.0, linear_beta=value).linear_beta, value)
+        self.assertFalse(SiTUGLUParameters(beta=4.0).piecewise)
+        self.assertTrue(SiTUGLUParameters(beta=4.0, linear_beta=25.0, piecewise=True).piecewise)
+        for value in (1, '1', None):
+            with self.assertRaises(TypeError):
+                SiTUGLUParameters(beta=4.0, piecewise=value)
+
+    def test_piecewise_situglu_encodes_negative_beta(self):
+        """Select the exact piecewise kernel through the 8-byte tiling payload."""
+        import struct
+        from hyper_multicore.modules.mega_moe.backends.bf16.activation import prepare_activation_tiling
+
+        tiling = prepare_activation_tiling(
+            SiTUGLUParameters(beta=4.0, linear_beta=25.0, piecewise=True),
+            backward=False, rows_per_task=1, intermediate_size=16, num_cube_cores=1)
+        self.assertEqual(struct.unpack("<ff", tiling), (-4.0, 25.0))
 
     def test_default_and_explicit_swiglu_share_resources(self):
         """Match implicit and explicit defaults in shared execution resources."""

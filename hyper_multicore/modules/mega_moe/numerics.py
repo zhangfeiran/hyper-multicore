@@ -71,11 +71,14 @@ class SiTUGLUParameters:
 
     The modified post8 BF16 backend implements SG(g)=silu(soft_limit(g,beta,beta))
     and up'=soft_limit(up,linear_beta,linear_beta) when linear_beta>0; nonpositive
-    linear_beta leaves the up branch unclipped.
+    linear_beta leaves the up branch unclipped. When piecewise is true, the host
+    selects the exact VeOmni piecewise soft-limit BF16 kernel path (including its
+    BF16 rounding points) using the same thresholds.
     """
 
     beta: float
     linear_beta: float = 0.0
+    piecewise: bool = False
 
     def __post_init__(self) -> None:
         _check_positive_float32("beta", self.beta)
@@ -83,6 +86,8 @@ class SiTUGLUParameters:
             raise ValueError("linear_beta must be a finite number")
         if self.linear_beta > 0:
             _check_positive_float32("linear_beta", self.linear_beta)
+        if not isinstance(self.piecewise, bool):
+            raise TypeError("piecewise must be a boolean")
 
     def validate_bf16(self) -> None:
         """Check the FP32 reciprocal used by the BF16 device implementation."""
