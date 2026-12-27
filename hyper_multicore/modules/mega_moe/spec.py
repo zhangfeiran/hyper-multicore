@@ -68,12 +68,12 @@ class SharedBackwardStage(str, Enum):
 _SHARED_EXPERT_EVENTS = 1 + len(SharedBackwardStage) + 4
 
 
-def is_indexed_joint(spec) -> bool:
+def is_indexed_joint(spec: object) -> bool:
     """Only the dual-bank joint frontend enables indexed joint BF16 execution."""
     return bool(getattr(spec, "indexed_joint", False))
 
 
-def is_indexed_bf16(spec) -> bool:
+def is_indexed_bf16(spec: object) -> bool:
     """Older MX graph plans without an explicit precision use packed operands."""
     return getattr(spec, "fuse_token_permute", False) and not operands(spec).uses_scales
 

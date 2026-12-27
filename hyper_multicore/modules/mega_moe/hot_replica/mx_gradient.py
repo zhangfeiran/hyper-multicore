@@ -1,5 +1,17 @@
-# Copyright 2026 Huawei Technologies Co., Ltd. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
 """Describe ordered FP32 replica return from complete MX TN producers."""
 
 from __future__ import annotations
@@ -48,7 +60,7 @@ class MXGradientStorage:
     staging: int
     chunk_elements: int
 
-    def addresses_for(self, elements, *, mapped=False):
+    def addresses_for(self, elements: int, *, mapped: bool = False) -> tuple[int, ...]:
         """Validate the FP32 transfer geometry before packing its addresses."""
         addresses = (self.owner, self.guest, self.ready, self.ack, self.done)
         if mapped:
@@ -67,7 +79,18 @@ class MXGradientStorage:
         return addresses
 
 
-def pack_mx_gradient_return(placement, rank, home, events, elements, storage, epoch, qp_count, *, indexed=False):
+def pack_mx_gradient_return(
+    placement: _LoweredPlacement,
+    rank: int,
+    home: int,
+    events: tuple[tuple[int, ...], ...] | list[int] | tuple[int, ...],
+    elements: int,
+    storage: MXGradientStorage,
+    epoch: int,
+    qp_count: int | None,
+    *,
+    indexed: bool = False,
+) -> bytes:
     """Build the ordered return record using the actual runtime's complete TN fences."""
     slots = placement.borrowed_capacity
     ranks = placement.copies.shape[0]
@@ -109,8 +132,22 @@ class MXGradientPool(ReplicaPool):
     _completion_words = GRADIENT_HELPERS * GRADIENT_TEAMS * 16  # One cache line per reader.
     cache_generation = None
 
-    def __init__(self, hidden, group, local_experts, intermediate_size, blocks, layout, *, root, access,
-                 guest_slots, bf16=False, mapped=False):
+    def __init__(
+        self,
+        hidden: int,
+        group: object,
+        local_experts: int,
+        intermediate_size: int,
+        blocks: int,
+        layout: str,
+        *,
+        root: object,
+        access: object,
+        guest_slots: int,
+        bf16: bool = False,
+        mapped: bool = False,
+    ) -> None:
+        """Initialize symmetric storage metadata for MX guest gradient return."""
         super().__init__(hidden, group, local_experts, intermediate_size, blocks, layout, root=root, access=access)
         self.guest_slots = guest_slots
         self.bf16 = bf16
@@ -146,14 +183,22 @@ class MXGradientPool(ReplicaPool):
         elements = sum(math.prod(shape) for shape in self._bank_shapes())
         return elements * self.dtype.itemsize + 1024
 
-    def bind_restarted_allocations(self, spec, dtype, device, receive_capacity, tensors):
+    def bind_restarted_allocations(
+        self,
+        spec: object,
+        dtype: torch.dtype,
+        device: torch.device,
+        receive_capacity: int,
+        tensors: tuple[torch.Tensor, ...],
+    ) -> None:
         """A restored heap must initialize its completion flags before use."""
         self._reset_views()
         super().bind_restarted_allocations(spec, dtype, device, receive_capacity, tensors)
         self.cache_generation = None
 
     @property
-    def flag_words(self):
+    def flag_words(self) -> int:
+        """Return the number of 32-bit flag words reserved per ready/ack bank."""
         return self.ranks * self.guest_slots * 16
 
     def _bank_shapes(self, layout=None):

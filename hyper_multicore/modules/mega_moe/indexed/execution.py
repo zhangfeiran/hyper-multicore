@@ -724,9 +724,11 @@ class MXFP8Execution:
             plan = resources.plan_for_capacity(capacity, rows.device, tokens=route.metadata.plan_tokens,
                                                shared_tilings=self.shared_tilings, retain_backward=retain_backward,
                                                **options)
-            # Exact indexed Push already knows this rank's live rows. Only the transport views and
-            # the cached plan need the symmetric high-water mark. Backward follows the saved up shape.
-            if (route.indexed_dispatch and spec.dispatch_mode == "push" and spec.route_mode == "exact"
+            # Exact or explicitly bounded Push can size local intermediates below the workspace.
+            # Keep the physical plan stride. Backward follows the saved up shape.
+            local_bound = getattr(route, "route_operands", ()) and route.metadata.expert_capacity < capacity
+            if (route.indexed_dispatch and spec.dispatch_mode == "push"
+                    and (spec.route_mode == "exact" or local_bound)
                     and spec.compute_split is None):
                 capacity = route.metadata.expert_capacity
             prepared = _prepare_forward_buffers(resources.workspace, plan.spec, capacity, rows,
@@ -837,7 +839,7 @@ class MXFP8Execution:
                 weight1.col_scale, weight2.col_scale, plan.forward.gmm, plan.forward.quant,
             ]
             origin, probabilities = self._bind_forward_probabilities(
-                buffers, spec, workspace, probs, route, capacity, device, prepared.origin,
+                buffers, spec, workspace, probs, route, up.shape[0], device, prepared.origin,
             )
             shared = None
             if shared_weights is not None:
@@ -1060,8 +1062,6 @@ class MXFP8Execution:
                     workspace.routed_buffer[:metadata.source_rows], mapping,
                     gradient.numel() // spec.hidden_size, spec.top_k,
                 )
-            if is_indexed_joint(spec):
-                buffers.extend((workspace.probabilities(spec).planes, probs))
             if spec.apply_probs_before_fc2:
                 returned = workspace.probabilities(spec).slice(metadata.source_rows, gradient=True)
                 grad_probs = returned.index_select(0, mapping.long()).reshape_as(probs)

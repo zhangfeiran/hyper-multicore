@@ -167,10 +167,11 @@ def _prepare_backward(ctx):
     return weight1, weight2, shared_weights, replay, external, saved
 
 
-class _MXFP8ExpertsFunction(torch.autograd.Function):
+class _MXFP8ExpertsFunction(torch.autograd.Function):  # pylint: disable=abstract-method
     """Retain one MX invocation for autograd and resolve current weights by phase."""
 
     @staticmethod
+    # pylint: disable-next=arguments-differ
     def forward(
         ctx: Any,
         hidden: torch.Tensor,
@@ -221,6 +222,7 @@ class _MXFP8ExpertsFunction(torch.autograd.Function):
         return state.output
 
     @staticmethod
+    # pylint: disable-next=arguments-differ
     def backward(ctx: Any, gradient: torch.Tensor) -> tuple[Any, ...]:
         """Resolve backward weight storage and return logical gradients."""
         if ctx.backward_failed:
@@ -254,7 +256,7 @@ class _MXFP8ExpertsFunction(torch.autograd.Function):
                 ctx.routed_up_restore = None
             # The native autograd task owns the retain_graph flag.
             if ctx.workspace is not None and (
-                not completed or not torch._C._autograd._get_current_graph_task_keep_graph()  # pylint: disable=protected-access
+                not completed or not torch._C._autograd._get_current_graph_task_keep_graph()  # pylint: disable=protected-access,c-extension-no-member
             ):
                 ctx.workspace.release_graph(ctx)
 

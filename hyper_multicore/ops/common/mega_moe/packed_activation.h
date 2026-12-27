@@ -1,3 +1,7 @@
+/**
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+ * Licensed under CANN Open Software License Agreement Version 1.0.
+ */
 // Build-local adapter from the externally supplied packed operator.
 #pragma once
 namespace PackedActivation {
@@ -39,7 +43,7 @@ class PackedSiTUOp {
 
   __aicore__ inline void CopyIn(int64_t tIdx) {
     int64_t r = rStart + tIdx * R;
-    int curR = (r + R <= rEnd) ? R : (int)(rEnd - r);
+    int curR = (r + R <= rEnd) ? R : static_cast<int>(rEnd - r);
     auto xIn = qIn.AllocTensor<bfloat16_t>();
     DataCopy(xIn, xG[r * W2], curR * W2);
     qIn.EnQue(xIn);
@@ -98,7 +102,7 @@ class PackedSiTUOp {
 
   __aicore__ inline void ComputeAndEnque(int64_t tIdx) {
     int64_t r = rStart + tIdx * R;
-    int curR = (r + R <= rEnd) ? R : (int)(rEnd - r);
+    int curR = (r + R <= rEnd) ? R : static_cast<int>(rEnd - r);
     int curN = curR * W;
 
     auto gf = bufGf.Get<float>();
@@ -173,7 +177,7 @@ class PackedSiTUOp {
           auto t1Hi = t1[2048];
           ApplyLimitValue(t1, t1Hi, t2, yOut, 4.0f, 0.25f, k * 64);
           for (int j = 0; j < k; ++j) {
-            Copy(gf[(int)blk[j] * 64], t1[j * 64], 64, 1, CopyRepeatParams{1, 1, 8, 8});
+            Copy(gf[static_cast<int>(blk[j]) * 64], t1[j * 64], 64, 1, CopyRepeatParams{1, 1, 8, 8});
           }
           PipeBarrier<PIPE_V>();
         }
@@ -205,7 +209,7 @@ class PackedSiTUOp {
           auto t1Hi = t1[2048];
           ApplyLimitValue(t1, t1Hi, t2, yOut, 25.0f, 0.04f, k * 64);
           for (int j = 0; j < k; ++j) {
-            Copy(uf[(int)blk[j] * 64], t1[j * 64], 64, 1, CopyRepeatParams{1, 1, 8, 8});
+            Copy(uf[static_cast<int>(blk[j]) * 64], t1[j * 64], 64, 1, CopyRepeatParams{1, 1, 8, 8});
           }
           PipeBarrier<PIPE_V>();
         }
@@ -373,7 +377,7 @@ class PackedSiTUOp {
             PipeBarrier<PIPE_V>();
             Adds(slopeG, slopeG, 1.0f, k64);
             for (int j = 0; j < k; ++j) {
-              Copy(gf[(int)blk[j] * 64], t1[j * 64], 64, 1, CopyRepeatParams{1, 1, 8, 8});
+              Copy(gf[static_cast<int>(blk[j]) * 64], t1[j * 64], 64, 1, CopyRepeatParams{1, 1, 8, 8});
             }
             PipeBarrier<PIPE_V>();
           } else {
@@ -384,7 +388,7 @@ class PackedSiTUOp {
             Adds(slopeG, slopeG, 1.0f, k64);
             PipeBarrier<PIPE_V>();
             for (int j = 0; j < k; ++j) {
-              Copy(gf[(int)blk[j] * 64], t1[j * 64], 64, 1, CopyRepeatParams{1, 1, 8, 8});
+              Copy(gf[static_cast<int>(blk[j]) * 64], t1[j * 64], 64, 1, CopyRepeatParams{1, 1, 8, 8});
             }
             PipeBarrier<PIPE_V>();
           }
@@ -414,13 +418,13 @@ class PackedSiTUOp {
           } else {
             int k64 = totSlow * 64;
             for (int j = 0; j < totSlow; ++j) {
-              Copy(uf[j * 64], t1[(int)blk[j] * 64], 64, 1, CopyRepeatParams{1, 1, 8, 8});
+              Copy(uf[j * 64], t1[static_cast<int>(blk[j]) * 64], 64, 1, CopyRepeatParams{1, 1, 8, 8});
             }
             PipeBarrier<PIPE_V>();
             Mul(uf, uf, slopeG, k64);
             PipeBarrier<PIPE_V>();
             for (int j = 0; j < totSlow; ++j) {
-              Copy(t1[(int)blk[j] * 64], uf[j * 64], 64, 1, CopyRepeatParams{1, 1, 8, 8});
+              Copy(t1[static_cast<int>(blk[j]) * 64], uf[j * 64], 64, 1, CopyRepeatParams{1, 1, 8, 8});
             }
             PipeBarrier<PIPE_V>();
           }
@@ -475,7 +479,7 @@ class PackedSiTUOp {
           } else {
             int k64 = totSlow * 64;
             for (int j = 0; j < totSlow; ++j) {
-              Copy(uf[j * 64], t1[(int)blk[j] * 64], 64, 1, CopyRepeatParams{1, 1, 8, 8});
+              Copy(uf[j * 64], t1[static_cast<int>(blk[j]) * 64], 64, 1, CopyRepeatParams{1, 1, 8, 8});
             }
             PipeBarrier<PIPE_V>();
             Cast(rndU[4096], uf, RoundMode::CAST_RINT, k64);
@@ -485,7 +489,7 @@ class PackedSiTUOp {
             Mul(uf, uf, slopeG, k64);
             PipeBarrier<PIPE_V>();
             for (int j = 0; j < totSlow; ++j) {
-              Copy(t1[(int)blk[j] * 64], uf[j * 64], 64, 1, CopyRepeatParams{1, 1, 8, 8});
+              Copy(t1[static_cast<int>(blk[j]) * 64], uf[j * 64], 64, 1, CopyRepeatParams{1, 1, 8, 8});
             }
             PipeBarrier<PIPE_V>();
           }
@@ -593,7 +597,7 @@ class PackedSiTUOp {
 
   __aicore__ inline void CopyOut(int64_t tIdx) {
     int64_t r = rStart + tIdx * R;
-    int curR = (r + R <= rEnd) ? R : (int)(rEnd - r);
+    int curR = (r + R <= rEnd) ? R : static_cast<int>(rEnd - r);
     auto outT = qOut.DeQue<bfloat16_t>();
     if constexpr (Back) {
       DataCopy(dxG[r * W2], outT, curR * W2);

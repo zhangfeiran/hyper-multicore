@@ -24,6 +24,7 @@ constexpr uint32_t MX_QUANT_TASK = 143;
 constexpr uint32_t MX_SWIGLU_TASK = 145;
 constexpr uint32_t MX_SWIGLU_GRAD_TASK = 146;
 constexpr uint32_t MX_ACTIVATION_SITU_GLU = 2;
+constexpr uint32_t MX_ACTIVATION_SITU_GLU_PIECEWISE = 3;
 
 struct MxQuantDescriptor {
   uint32_t magic;
@@ -69,6 +70,14 @@ inline bool IsMxQuantProbabilityValid(const MxQuantDescriptor& r) {
     return r.probability_position == 0 && r.origin_position == 0 && r.probability_stride != 0 &&
       (r.task_type == MX_SWIGLU_TASK || r.task_type == MX_SWIGLU_GRAD_TASK) && r.clamp_limit == 0.0f;
   }
+  if (r.dense_swiglu_grad == MX_ACTIVATION_SITU_GLU_PIECEWISE) {
+    if ((r.task_type != MX_SWIGLU_TASK && r.task_type != MX_SWIGLU_GRAD_TASK) || r.clamp_limit != 0.0f) {
+      return false;
+    }
+    if (r.probability_position == 0) return r.origin_position == 0 && r.probability_stride == 0;
+    return r.probability_position < 64 && r.origin_position > 0 && r.origin_position < 64 &&
+      r.probability_position != r.origin_position && r.probability_stride > 0;
+  }
   if (r.probability_position == 0) return r.origin_position == 0 && r.probability_stride == 0;
   return r.probability_position < 64 && r.origin_position > 0 && r.origin_position < 64 &&
     r.probability_position != r.origin_position && r.probability_stride > 0 &&
@@ -83,7 +92,8 @@ inline bool IsMxQuantDescriptorValid(const MxQuantDescriptor& r) {
     && r.columns > 0 && r.worker_index < r.worker_count && r.block_rows == 64
     && (r.dense_swiglu_grad == 0 ||
         (r.dense_swiglu_grad == 1 && r.task_type == MX_SWIGLU_GRAD_TASK && r.clamp_limit == 0.0f) ||
-        r.dense_swiglu_grad == MX_ACTIVATION_SITU_GLU)
+        r.dense_swiglu_grad == MX_ACTIVATION_SITU_GLU ||
+        r.dense_swiglu_grad == MX_ACTIVATION_SITU_GLU_PIECEWISE)
     && IsMxQuantProbabilityValid(r)
     && r.clamp_limit >= 0.0f && r.clamp_limit <= FLT_MAX && IsMxQuantTaskShapeValid(r);
 }

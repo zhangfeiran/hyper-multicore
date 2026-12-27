@@ -27,6 +27,7 @@ MX_QUANT_TASK = 143
 MX_SWIGLU_TASK = 145
 MX_SWIGLU_GRAD_TASK = 146
 MX_ACTIVATION_SITU_GLU = 2
+MX_ACTIVATION_SITU_GLU_PIECEWISE = 3
 MX_QUANT_MAGIC = 0x4D585154
 _RECORD = struct.Struct('<IHH10I2Q')
 
@@ -87,6 +88,18 @@ class MxQuantDescriptor:
             if (self.task_type not in (MX_SWIGLU_TASK, MX_SWIGLU_GRAD_TASK) or self.clamp_limit_bits
                     or self.probability_position or self.origin_position or self.probability_stride == 0):
                 raise ValueError('SiTUGLU activation requires an unclamped activation task and packed parameters')
+            return
+        if self.dense_swiglu_grad == MX_ACTIVATION_SITU_GLU_PIECEWISE:
+            if self.task_type not in (MX_SWIGLU_TASK, MX_SWIGLU_GRAD_TASK) or self.clamp_limit_bits:
+                raise ValueError('Piecewise SiTUGLU activation requires an unclamped activation task')
+            if self.probability_position:
+                if (not 0 < self.probability_position < 64 or not 0 < self.origin_position < 64
+                        or self.probability_position == self.origin_position or self.probability_stride <= 0):
+                    raise ValueError(
+                        'Weighted piecewise SiTUGLU requires distinct bounded probability/origin ports and stride'
+                    )
+            elif self.origin_position or self.probability_stride:
+                raise ValueError('Unweighted piecewise SiTUGLU cannot declare probability operands')
             return
         if self.dense_swiglu_grad not in (0, 1, False, True):
             raise ValueError('Unsupported MX activation variant')

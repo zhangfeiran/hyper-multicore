@@ -270,6 +270,19 @@ class MegaMoeExperts(MulticoreModule):
         except RuntimeError as error:
             raise _InvalidExpertWeights(f"Cannot resolve the BF16 replica gradient dtype: {error}") from error
 
+    def _uses_native_indexed_eoi(self, device: torch.device, layout: str) -> bool:
+        """Return whether single-bank indexed BF16 consumes EOI weights natively."""
+        if layout != "EOI":
+            return False
+        resources = self._resource_group.resources
+        if resources is not None:
+            return resources.spec.architecture == 2201
+        try:
+            index = device.index if device.index is not None else torch.npu.current_device()
+            return query_npu_arch(index) == 2201
+        except RuntimeError:
+            return False
+
     def _validate_weight_storage(self, hidden_states, weight1, weight2, layout):
         """Validate device, dtype and layout without reading device values."""
         if (
@@ -324,7 +337,8 @@ class MegaMoeExperts(MulticoreModule):
                     f"down_weight must have shape {expected_weight2}, got {shape2}.")
         self._validate_weight_storage(hidden_states, weight1, weight2, layout)
         if self._resource_group.specification["graph_kind"] != "classic" and not getattr(self, "_indexed_joint", False):
-            normalized = tuple(
+            native_eoi = self._uses_native_indexed_eoi(hidden_states.device, layout)
+            normalized = expert_weights if native_eoi else tuple(
                 (w if layout == profile.weight_layout else w.transpose(1, 2)).contiguous() for w in expert_weights
             )
             expert_weights = self._backend.prepare_weights(self, normalized, hidden_states)

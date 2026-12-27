@@ -191,17 +191,17 @@ def _allocate_forward_intermediates(
 
 def _supports_inplace_swiglu(spec: Any) -> bool:
     """Only the aligned, unclamped A3 BF16 implementation consumes complete tiles."""
-    activation = spec.activation_parameters
+    activation = getattr(spec, "activation_parameters", None)
     full_tiles = ((isinstance(activation, SwiGLUParameters) and activation.clamp_limit is None)
                   or (getattr(activation, "piecewise", False) and spec.intermediate_size == 1408))
-    return (spec.architecture == 2201 and spec.dispatch_mode == "push" and not spec.apply_probs_before_fc2
-            and spec.route_mode == "bounded_device" and spec.intermediate_size % 32 == 0
-            and full_tiles)
+    return (full_tiles and spec.architecture == 2201 and spec.dispatch_mode == "push"
+            and not spec.apply_probs_before_fc2 and spec.route_mode == "bounded_device"
+            and spec.intermediate_size % 32 == 0)
 
 
 def _can_reuse_up_proj(ctx, up, grad_output):
-    """Only the last BF16 joint backward can overwrite the private FC1 rows."""
-    if getattr(ctx, "has_frozen_bank", False) is not True or torch.is_grad_enabled():
+    """Only the last BF16 Push backward can overwrite the private FC1 rows."""
+    if torch.is_grad_enabled():
         return False
     spec = ctx.plan.spec
     if not _supports_inplace_swiglu(spec):

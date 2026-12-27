@@ -334,7 +334,7 @@ class Resources(_MXResources):
         if plan is not None:
             self._plans.move_to_end(key)
             return plan
-        spec = self._plan_spec(coverage, capacity) if plan is None else plan.spec
+        spec = self._plan_spec(coverage, capacity)
         if replay_route:
             spec = replace(spec, fuse_route_metadata=False)
         replay = input_replay(spec)
@@ -377,8 +377,14 @@ def prepare_weights(module: MegaMoeExperts, weights: tuple[torch.Tensor, torch.T
         first = binding(weights[0], (e, h, 2 * width), block_fp8=block_fp8)
         second = binding(weights[1], (e, width, h), block_fp8=block_fp8)
     else:
-        first = binding(weights[0], (e, h, 2 * width))
-        second = binding(weights[1], (e, width, h))
+        eoi = (tuple(weights[0].shape) == (e, 2 * width, h)
+               and tuple(weights[1].shape) == (e, h, width))
+        if eoi:
+            first = binding(weights[0], (e, 2 * width, h))
+            second = binding(weights[1], (e, h, width))
+        else:
+            first = binding(weights[0], (e, h, 2 * width))
+            second = binding(weights[1], (e, width, h))
     return _forward_weights(first, second, hidden)
 
 
