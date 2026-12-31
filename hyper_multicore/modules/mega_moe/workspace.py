@@ -68,6 +68,7 @@ def _workspace_allocation_specs(
     dtype: torch.dtype,
     apply_probs_before_fc2: bool = False,
     compute_stages: int = 3,
+    joint_replay_buffers: bool = False,
 ) -> tuple[tuple[str, _lifecycle._AllocationSpec], ...]:  # pylint: disable=protected-access
     """Return the single ordered physical Allocation description for a workspace."""
     data_field = "source_buffer" if dispatch_mode == "pull" else "expert_buffer"
@@ -80,6 +81,9 @@ def _workspace_allocation_specs(
         ("forward_event_counters", allocation_spec((event_bytes,), torch.uint8, _WORKSPACE_ALIGNMENT)),
         ("backward_event_counters", allocation_spec((event_bytes,), torch.uint8, _WORKSPACE_ALIGNMENT)),
     )
+    if joint_replay_buffers:
+        allocations += (("backward_expert_buffer", allocation_spec(
+            (receive_capacity, hidden_size), dtype, _WORKSPACE_ALIGNMENT)),)
     if apply_probs_before_fc2:
         # Cover every lossless destination before expert placement changes rows.
         allocations += (("probability_workspace", allocation_spec(
@@ -112,6 +116,7 @@ def _spec_workspace_bytes(
         compute_stages=6 if specification.get("precision") == 'mxfp8' else 3,
         dtype=dtype,
         apply_probs_before_fc2=specification.get("apply_probs_before_fc2", False),
+        joint_replay_buffers=specification.get("joint_replay_buffers", False),
     )
     return sum(spec.dtype.itemsize * math.prod(spec.shape) + spec.alignment_bytes - 1 for _, spec in allocations)
 
@@ -156,6 +161,8 @@ class MegaMoeWorkspace:
     transport_engine: str = "mte"
     source_buffer: Any | None = None
     expert_buffer: Any | None = None
+    backward_expert_buffer: Any | None = None
+    replay_owner: object | None = field(default=None, init=False, repr=False)
     routed_buffer: Any | None = None
     forward_event_counters: Any | None = None
     backward_event_counters: Any | None = None
@@ -194,6 +201,7 @@ class MegaMoeWorkspace:
             compute_stages=6 if precision == "mxfp8" else 3,
             dtype=dtype,
             apply_probs_before_fc2=spec.apply_probs_before_fc2,
+            joint_replay_buffers=getattr(spec, "joint_replay_buffers", False),
         )
         return allocations
 
@@ -230,7 +238,7 @@ class MegaMoeWorkspace:
         replacements: tuple[_lifecycle._AllocationReplacement, ...],  # pylint: disable=protected-access
     ) -> bool:
         """Validate the read-only workspace state captured for restart preflight."""
-        if self.in_use:
+        if self.in_use or self.replay_owner is not None:
             raise RuntimeError("active workspace lease prevents heap growth")
         if self.closing:
             raise RuntimeError("closing workspace prevents heap growth")
@@ -263,6 +271,7 @@ class MegaMoeWorkspace:
         self.probability_views = None
         self.source_buffer = None
         self.expert_buffer = None
+        self.backward_expert_buffer = None
         for tensor, (field_name, _) in zip(tensors, targets):
             setattr(self, field_name, tensor)
         self.completion_stream = None
@@ -302,7 +311,7 @@ class MegaMoeWorkspace:
 
     def can_close(self) -> bool:
         """Check active calls and weak graph leases without unpacking saved tensors."""
-        return not self.in_use and not self.graphs
+        return not self.in_use and self.replay_owner is None and not self.graphs
 
     def release_graph(self, context: Any) -> None:
         """Retire this context's lease after successful non-retained backward.
@@ -429,16 +438,32 @@ class MegaMoeWorkspace:
         with self._access(), self.lock:
             self._wait_for_completion(stream)
 
-    def claim(self) -> None:
+    def reserve_replay(self, owner: object) -> None:
+        """Protect replay views across release until the triggering backward claims them."""
+        with self.lock:
+            if not self.in_use or self.replay_owner is not None or owner is None:
+                raise RuntimeError("Replay requires one active MegaMoe workspace lease")
+            self.replay_owner = owner
+
+    def cancel_replay(self, owner: object) -> None:
+        """Drop an unconsumed handoff if checkpoint unpack failed."""
+        with self.lock:
+            if self.replay_owner is owner:
+                self.replay_owner = None
+
+    def claim(self, *, replay_owner: object | None = None) -> None:
         """Claim serial storage without re-waiting on its own stream."""
         with self._access(), self.lock:
             if self.closing:
                 raise RuntimeError("cannot claim a closing MegaMoe workspace.")
+            if self.replay_owner is not replay_owner:
+                raise RuntimeError("MegaMoe workspace replay ownership mismatch")
             if self.in_use:
                 raise RuntimeError("MegaMoe execution resources do not support concurrent calls.")
             self.lease_stream = (torch.npu.current_stream(self.device)
                                  if getattr(self.device, "type", None) == "npu" else None)
             self._wait_for_completion(self.lease_stream)
+            self.replay_owner = None
             self.in_use = True
 
     def release(self, *, stream: Any = None) -> None:
@@ -457,7 +482,7 @@ class MegaMoeWorkspace:
     def _free_symmetric_tensors(self) -> None:
         """Free each unique SHMEM allocation and invalidate its tensor view."""
         self.probability_views = None
-        fields = ("source_buffer", "expert_buffer", "routed_buffer", "forward_event_counters",
+        fields = ("source_buffer", "expert_buffer", "backward_expert_buffer", "routed_buffer", "forward_event_counters",
                   "backward_event_counters", "probability_workspace")
         if self.closing:
             remaining = tuple(getattr(self, field) is not None for field in fields)
@@ -498,6 +523,7 @@ class MegaMoeWorkspace:
             empty = all(tensor is None for tensor in (
                 self.source_buffer,
                 self.expert_buffer,
+                self.backward_expert_buffer,
                 self.routed_buffer,
                 self.forward_event_counters,
                 self.backward_event_counters,
